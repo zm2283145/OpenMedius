@@ -110,4 +110,11 @@ if(BUILD_TESTING)
     add_test(NAME openmedius_tests COMMAND openmedius_tests)
     add_test(NAME openmedius_web_export
         COMMAND ${CMAKE_COMMAND} -DSERVER=$<TARGET_FILE:omega_server> -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/web_export.cmake)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME openmedius_original_routing
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/original_routing_test.py $<TARGET_FILE:omega_server>)
+        add_test(NAME openmedius_shared_medius
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_medius_test.py $<TARGET_FILE:omega_server>)
+    endif()
 endif()

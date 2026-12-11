@@ -8,19 +8,26 @@
 #include "online_server.hpp"
 #include "online_tcp.hpp"
 #include "online_web_admin.hpp"
+#include "online_web_players.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -185,7 +192,11 @@ void test_hello_platform_field() {
     for (auto byte : ExtWriter().str("a<b").bytes()) evil.push_back(byte);
     require(decode_hello(evil)->os.empty(), "an os with other characters is dropped");
 
-    require(platform_label(ClientKind::Original, false, Platform::Ps2, "") == "PS2 (original disc)", "original label");
+    require(platform_label(ClientKind::Original, false, Platform::Ps2, "") == "Original disc (platform unknown)" &&
+                platform_label(ClientKind::Original, false, Platform::Ps2, "pcsx2") == "PCSX2" &&
+                platform_label(ClientKind::Original, false, Platform::Ps2, "ps2") == "PS2 (hardware)" &&
+                platform_label(ClientKind::Original, false, Platform::Ps2, "ps3") == "PS3 (BC)",
+            "connected player platform uses hardware detection, not a PS2 guess");
     require(platform_label(ClientKind::Port, true, Platform::Pc, "") == "port (unknown)", "an older port client");
     require(platform_label(ClientKind::Port, false, Platform::Unknown, "") == "port (unknown)", "no hello");
     require(platform_label(ClientKind::Port, true, Platform::Pc, "windows") == "PC (Windows)", "PC Windows");
@@ -470,13 +481,14 @@ void test_web_admin_json_and_actions() {
             "the Windows player");
     require(has(s, "\"platform\":\"port (unknown)\",\"platform_reported\":\"pc\",\"os\":\"\""), "the older client");
     require(has(s, "\"platform\":\"PS Vita\",\"platform_reported\":\"vita\""), "the Vita player");
-    require(has(s, "\"platform\":\"PS2 (original disc)\",\"platform_reported\":\"ps2\"") && has(s, "\"kind\":\"original\"") &&
+    require(has(s, "\"platform\":\"Original disc (platform unknown)\",\"platform_reported\":\"ps2\"") && has(s, "\"kind\":\"original\"") &&
                 has(s, "\"note\":\"RT client 1.8.132, target 1, software id 10411\""),
             "the original session");
     require(has(s, "\"address\":\"10.0.0.1\"") && has(s, "\"lobby\":\"in game\"") && has(s, "\"game\":\"Room\\t4\\t0\\t1\\t0\""), "address, where, game");
     require(has(s, "\"world_id\":" + std::to_string(world) + ",\"name\":\"Room\"") && has(s, "\"name_fields\":[4,0,1,0]") &&
                 has(s, "\"host\":\"Winnie\"") && has(s, "{\"name\":\"Vito\",\"platform\":\"PS Vita\"}"),
             "the game with its players' platforms: " + s);
+    require(has(s, "\"world_ids\":[" + std::to_string(world) + "]"), "the module exposes its native match IDs");
 
     // Actions, each through admin_command with the web admin's name.
     require(has(h.act("action=message&name=Oldie&text=hello+there").body, "message sent to Oldie"), "message");
@@ -561,6 +573,10 @@ void test_web_admin_accounts() {
     require(found.status == 200 && has(found.body, "\"total\":10") &&
                 has(found.body, "\"name\":\"Player40\"") && !has(found.body, "\"name\":\"Player39\""),
             "case-insensitive substring search");
+    require(h.act("action=user_game&name=Player40&game_id=sfdm").status == 200, "assign native game scope");
+    const auto scoped = h.http("GET", "/api/accounts?game=sfdm&q=player4&limit=1");
+    require(scoped.status == 200 && has(scoped.body, "\"total\":1") && has(scoped.body, "\"name\":\"Player40\""),
+            "native account game scope is applied before pagination");
     require(h.http("GET", "/api/accounts?q=missing").status == 200 &&
                 has(h.http("GET", "/api/accounts?q=missing").body, "\"total\":0,\"accounts\":[]"),
             "empty search result");
@@ -731,11 +747,84 @@ void test_web_policy_editor() {
             "web admin saves custom Discord card layout");
     require(h.server.config().discord_card == custom_card, "custom Discord card config applied in memory");
     const auto status_after_card = h.http("GET", "/api/status").body;
-    require(has(status_after_card, "\"bot_username\":\"Agency Dispatch\"") &&
+    require(has(status_after_card, "\"discord\":{\"webhook\":\"\",\"webhooks\":[],\"card\":{") &&
+                !has(status_after_card, "\"discord_card\":") &&
+                has(status_after_card, "\"bot_username\":\"Agency Dispatch\"") &&
                 has(status_after_card, "\"image_pal\":\"https://cdn.discordapp.com/attachments/1/2/pal_custom.png\"") &&
                 has(status_after_card, "\"icon_xbox\":\"\\u003c:xbox:888\\u003e\"") &&
                 has(status_after_card, "\"player_show_platform\":true"),
             "status JSON exposes custom Discord card settings");
+    const std::string sfos_h1 = "https://discord.com/api/webhooks/111111111111111111/sfostoken1";
+    const std::string sfos_h2 = "https://discord.com/api/webhooks/222222222222222222/sfostoken2";
+    const std::string uya_h1 = "https://discord.com/api/webhooks/333333333333333333/uyatoken1";
+    const std::string uya_h2 = "https://discord.com/api/webhooks/444444444444444444/uyatoken2";
+    require(h.act("action=discord&game_id=sfos&operation=add&url=" + encode_form(sfos_h1)).status == 200 &&
+                h.act("action=discord&game_id=sfos&operation=add&url=" + encode_form(sfos_h2)).status == 200 &&
+                h.act("action=discord&game_id=rcuya&operation=add&url=" + encode_form(uya_h1)).status == 200 &&
+                h.act("action=discord&game_id=rcuya&operation=add&url=" + encode_form(uya_h2)).status == 200,
+            "each game module can add multiple independent Discord webhooks");
+    require(h.server.discord_webhooks_for_module("sfos") == std::vector<std::string>{sfos_h1, sfos_h2} &&
+                h.server.discord_webhooks_for_module("rcuya") == std::vector<std::string>{uya_h1, uya_h2},
+            "sfos and rcuya maintain separate multi-webhook lists");
+    ServerConfig::DiscordCardConfig custom_uya_card = ServerConfig::default_uya_discord_card_config();
+    custom_uya_card.bot_username = "Phoenix Dispatch";
+    require(has(h.act("action=discord&game_id=rcuya&operation=set_card&spec=" +
+                      encode_form(format_discord_card_config(custom_uya_card))).body, "\"ok\":true") &&
+                h.server.config().uya_discord_card.bot_username == "Phoenix Dispatch" &&
+                h.server.config().discord_card.bot_username == "Agency Dispatch",
+            "UYA card layout saves independently of SFOS card layout");
+    std::vector<std::pair<std::string, std::string>> uya_notifies;
+    h.server.set_discord_notify([&](std::uint32_t wid, OmegaServer::DiscordAction act_kind,
+                                    const std::string& url, const std::string& payload) -> std::string {
+        (void)wid;
+        (void)act_kind;
+        uya_notifies.emplace_back(url, payload);
+        return "queued";
+    });
+    UyaMatchState uya_g;
+    uya_g.world_id = 7;
+    uya_g.name = "Bakisi Room";
+    uya_g.region = "NTSC-U/C";
+    uya_g.city = "Aquatos";
+    uya_g.map = "Bakisi Isles";
+    uya_g.mode = "Siege";
+    uya_g.rules = "15 min, Base Destroyed, Vehicles";
+    uya_g.weapons = "All 8 Enabled";
+    uya_g.status = "open";
+    uya_g.host = "Ratchet";
+    uya_g.player_count = 1;
+    uya_g.max_players = 2;
+    uya_g.players = {{"Ratchet", "PS2"}};
+    h.server.sync_uya_discord_games({uya_g});
+    require(uya_notifies.size() == 2 && uya_notifies[0].first == uya_h1 && uya_notifies[1].first == uya_h2 &&
+                has(uya_notifies[0].second, "Open to join") && has(uya_notifies[0].second, "Map: Bakisi Isles"),
+            "UYA match creation broadcasts Open to join to all configured UYA webhooks");
+    uya_notifies.clear();
+    uya_g.status = "full";
+    uya_g.player_count = 2;
+    uya_g.players = {{"Ratchet", "PS2"}, {"Clank", "PCSX2"}};
+    h.server.sync_uya_discord_games({uya_g});
+    require(uya_notifies.size() == 2 && has(uya_notifies[0].second, "Full") &&
+                !has(uya_notifies[0].second, "In Progress") && has(uya_notifies[0].second, "[PCSX2] **Clank**"),
+            "UYA staging lobby filling up broadcasts Full (not In Progress) with platform badges");
+    uya_notifies.clear();
+    uya_g.status = "in_progress";
+    h.server.sync_uya_discord_games({uya_g});
+    require(uya_notifies.size() == 2 && has(uya_notifies[0].second, "In Progress"),
+            "UYA match launch broadcasts In Progress to all UYA webhooks");
+    uya_notifies.clear();
+    h.server.sync_uya_discord_games({});
+    require(uya_notifies.size() == 2 && has(uya_notifies[0].second, "Ended"),
+            "UYA match closing broadcasts Ended to all UYA webhooks");
+    require(h.act("action=discord&game_id=rcuya&operation=remove&url=" + encode_form(uya_h1)).status == 200 &&
+                h.server.discord_webhooks_for_module("rcuya") == std::vector<std::string>{uya_h2} &&
+                h.act("action=discord&game_id=rcuya&operation=clear").status == 200 &&
+                h.server.discord_webhooks_for_module("rcuya").empty() &&
+                h.server.discord_webhooks_for_module("sfos").size() == 2,
+            "clearing UYA webhooks does not affect SFOS webhooks");
+    require(h.act("action=discord&game_id=sfos&operation=clear").status == 200 &&
+                h.server.discord_webhooks_for_module("sfos").empty(),
+            "Omega Strain can clear its match webhooks");
 
     std::ifstream input(file, std::ios::binary);
     std::ostringstream buffer;
@@ -748,16 +837,168 @@ void test_web_policy_editor() {
                 reloaded.privacy_policy == h.server.config().privacy_policy &&
                 reloaded.announcements == h.server.config().announcements &&
                 reloaded.discord_card == custom_card &&
+                reloaded.uya_discord_card == custom_uya_card &&
                 std::filesystem::exists(file.string() + ".bak.1"),
             "the web edits use the existing atomic policy file and rotating backups; reload reproduces them");
     require(has(h.act("action=discord&operation=reset_card").body, "\"ok\":true") &&
                 h.server.config().discord_card == ServerConfig::default_discord_card_config(),
             "reset_card restores default Discord card config");
+    const std::string legacy = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz";
+    parse_server_config("discord_webhook=" + legacy, reloaded);
+    require(reloaded.discord_webhook_url == legacy, "legacy startup webhook is loaded before policy");
+    parse_policy_file(saved, reloaded);
+    require(reloaded.discord_webhook_url.empty(), "an empty saved webhook does not restore a legacy config webhook");
     input.close();
     std::filesystem::remove(file);
     std::filesystem::remove(file.string() + ".bak.1");
     std::filesystem::remove(file.string() + ".bak.2");
     std::filesystem::remove(dir);
+}
+
+void test_uya_web_control() {
+    namespace fs = std::filesystem;
+    struct ControlDirectory {
+        const char* key = "OPENMEDIUS_UYA_CONTROL_DIR";
+        const fs::path path = fs::absolute("web-uya-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::string original;
+        ControlDirectory() {
+            if (const char* value = std::getenv(key)) original = value;
+            fs::create_directories(path / "reset");
+        }
+        ~ControlDirectory() {
+            set(original);
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+        void set(const std::string& value) const {
+#ifdef _WIN32
+            _putenv_s(key, value.c_str());
+#else
+            if (value.empty()) unsetenv(key);
+            else setenv(key, value.c_str(), 1);
+#endif
+        }
+    } dir;
+    const auto menu = dir.path / "menu.json", status = dir.path / "status.json";
+    auto write = [](const fs::path& path, std::string_view text) {
+        std::ofstream out(path, std::ios::binary);
+        out << text;
+        require(out.good(), "write UYA fixture");
+    };
+    auto read = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        std::ostringstream s;
+        s << in.rdbuf();
+        return s.str();
+    };
+    WebHarness h;
+    WebPlayers portal({}, {}, {}, {}, [&] { return h.now; });
+    portal.attach(&h.server);
+    auto public_request = [&](std::string path) {
+        HttpRequest req;
+        req.method = "GET";
+        req.path = std::move(path);
+        req.headers.emplace_back("host", "127.0.0.1:10082");
+        std::optional<HttpResponse> response;
+        portal.handle(req, 0x7f000001, [&](HttpResponse r) { response = std::move(r); });
+        require(response.has_value(), "anonymous UYA response completes");
+        return *response;
+    };
+    const std::string edit = "action=uya_menu&part=eula&title=New+EULA&body=One%0ATwo%3C%26%3E";
+    const std::string reset = "action=uya_reset_stale&account_id=";
+    dir.set(dir.path.filename().string());
+    require(public_request("/api/uya/menu").status == 404, "relative control path does not opt in");
+    dir.set(dir.path.string());
+    require(h.http("GET", "/api/status").status == 401 && h.http("POST", "/api/action", edit).status == 401,
+            "anonymous admin requests cannot see Horizon snapshot or edit menu");
+    const auto defaults = public_request("/api/uya/menu");
+    require(defaults.status == 200 && has(defaults.body, "\"UyaEulaTitle\":\"OpenMedius UYA Test Terms\"") &&
+                has(defaults.body, "\"UyaAnnouncementTitle\":\"Welcome to OpenMedius UYA\"") && !fs::exists(menu),
+            "public UYA policy loads defaults without changing storage");
+    const auto public_page = public_request("/");
+    require(has(public_page.body, "UYA and Omega Strain accounts are separate") &&
+                has(public_page.body, "id=\"uyaRegisterForm\"") && has(public_page.body, "/api/uya/menu"),
+            "the public page offers separate UYA registration and menu information");
+    require(h.sign_in_web("", "tok-secret").status == 200, "sign in to UYA admin");
+    require(h.http("POST", "/api/action", edit).status == 403 &&
+                h.http("POST", "/api/action", reset + "42").status == 403,
+            "UYA mutations require existing CSRF protection");
+    require(has(h.http("GET", "/api/status").body, "\"can_queue_reset\":false,\"snapshot\":null"),
+            "no snapshot is unavailable, not zero stats");
+
+    write(menu, R"({"UyaAnnouncementTitle":"Current \u004Eotice","UyaAnnouncementBody":null,"OtherSetting":{"keep":[1,true]}})");
+#ifndef _WIN32
+    const auto previous_mask = umask(0077);
+#endif
+    const auto save = h.act(edit);
+#ifndef _WIN32
+    umask(previous_mask);
+    const auto probe = dir.path / "permission-probe";
+    write(probe, "");
+    const auto owner_rw = fs::perms::owner_read | fs::perms::owner_write;
+    std::error_code permissions_error;
+    fs::permissions(probe, owner_rw, permissions_error);
+    if (!permissions_error && (fs::status(probe).permissions() & fs::perms::mask) == owner_rw) {
+        require((fs::status(menu).permissions() & fs::perms::mask) == (owner_rw | fs::perms::group_read),
+                "replacement menu grants group read even with umask 0077");
+    }
+#endif
+    require(save.status == 200 && has(read(menu), R"("OtherSetting": {"keep":[1,true]})") &&
+                has(read(menu), R"("UyaEulaTitle": "New EULA")"), "save updates only the selected UYA menu pair");
+    const auto current = public_request("/api/uya/menu");
+    require(current.status == 200 && has(current.body, R"("UyaEulaBody":"One\nTwo\u003c\u0026\u003e")") &&
+                has(current.body, R"("UyaAnnouncementTitle":"Current Notice")") &&
+                has(current.body, "Two-player online matches are working in staging.") &&
+                !has(current.body, "OtherSetting") && h.server.config().policy_version == 1,
+            "public menu reloads, escapes content and leaves native policy unchanged");
+    require(h.act("action=uya_menu&part=eula&title=T&body=" + std::string(253, 'x')).status == 200 &&
+                h.act("action=uya_menu&part=announcement&title=A&body=" + std::string(995, 'x')).status == 200,
+            "exact byte limits include the EULA's one-byte or notice's two-byte separator");
+    const auto saved = read(menu);
+    for (const auto& bad : {
+             "action=uya_menu&part=eula&title=T&body=" + std::string(254, 'x'),
+             "action=uya_menu&part=announcement&title=A&body=" + std::string(996, 'x'),
+             std::string("action=uya_menu&part=eula&title=break%0Atitle&body="),
+             std::string("action=uya_menu&part=eula&title=Title&body=%C3%A9"),
+             std::string("action=uya_menu&part=eula&title=Title&body=%09")}) {
+        require(h.act(bad).status == 400 && read(menu) == saved, "invalid UYA edits preserve the existing menu");
+    }
+    write(menu, R"({"UyaEulaTitle":1})");
+    require(public_request("/api/uya/menu").status == 503 && h.act(edit).status == 503 &&
+                read(menu) == R"({"UyaEulaTitle":1})", "invalid stored menu is not silently replaced");
+    write(menu, saved);
+
+    constexpr std::string_view snapshot = R"({"players":[{"account_id":42,"name":"Stuck \u003C","state":"stale"},{"account_id":1,"name":"Playing","state":"active"}],"active_matches":1,"connections":3})";
+    write(status, snapshot);
+    const auto dashboard = h.http("GET", "/api/status");
+    require(has(dashboard.body, R"(]},"uya":{"configured":true)") &&
+                has(dashboard.body, R"("snapshot":{"connections":3,"active_matches":1)") &&
+                has(dashboard.body, R"("account_id":42,"name":"Stuck \u003c","state":"stale")") &&
+                !has(public_request("/api/uya/menu").body, "Stuck"), "Horizon names and counts are admin-only");
+
+    WebHarness moderator;
+    require(moderator.accounts.create("LocalMod", "pw-test", moderator.now) == CreateResult::Created &&
+                moderator.accounts.set_moderator("LocalMod", true) &&
+                moderator.sign_in_web("LocalMod", "pw-test").status == 200 &&
+                moderator.act(edit).status == 403 && moderator.act(reset + "42").status == 403 &&
+                !has(moderator.http("GET", "/api/status").body, "\"uya\":"), "moderators cannot operate Horizon control");
+
+    for (const auto id : {"1", "99", "0", "042", "%2B42", "..%2F42", "2147483648"})
+        require(h.act(reset + id).status == 400, "reject active, unknown or invalid reset IDs");
+    require(fs::is_empty(dir.path / "reset"), "bad requests never write a queue file");
+    const auto queued = h.act(reset + "42");
+    const auto request = dir.path / "reset" / "42.request";
+    require(queued.status == 202 && has(queued.body, "Reset request queued") && fs::file_size(request) == 0 &&
+                has(h.http("GET", "/api/session").body, "\"signed_in\":true"),
+            "queue an empty canonical request without signing out the web admin");
+    require(has(h.act(reset + "42").body, "already queued") &&
+                has(h.http("GET", "/api/status").body, "\"reset_queued\":true"), "do not duplicate or claim completion");
+    fs::remove(request);
+    fs::last_write_time(status, fs::file_time_type::clock::now() - std::chrono::seconds(11));
+    require(has(h.http("GET", "/api/status").body, "\"snapshot\":null") && h.act(reset + "42").status == 503 &&
+                !fs::exists(request), "expired Horizon snapshot cannot authorize reset");
+    write(status, R"({"players":[{"account_id":42,"name":"Now active","state":"active"}],"active_matches":1,"connections":1})");
+    require(h.act(reset + "42").status == 400 && !fs::exists(request), "reset rechecks the latest snapshot on submit");
 }
 
 // ---- Loopback end to end: omega_server's two listeners and a port client --------------------------------------------
@@ -835,7 +1076,8 @@ void test_web_admin_loopback() {
             return *r;
         };
         const std::string page = exchange("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
-        require(has(page, "HTTP/1.1 200 OK") && has(page, "omega_server admin"), "the page over TCP");
+        require(has(page, "HTTP/1.1 200 OK") && has(page, "OpenMedius | Control Room") &&
+                has(page, "Module workspace"), "the control room and module navigation over TCP");
         const std::string body = "name=&password=loop-token";
         const std::string login = exchange("POST /api/login HTTP/1.1\r\nHost: " + host +
                                            "\r\nX-Omega-Admin: 1\r\nOrigin: http://" + host +
@@ -973,6 +1215,46 @@ void test_moderator_and_mfa() {
     r = h.act("action=clear_mfa&name=ModUser");
     require(r.status == 200 && has(r.body, "\"ok\":true") && h.accounts.find("ModUser")->totp_secret.empty(),
             "admin clear_mfa removes TOTP secret: " + r.body);
+
+    require(h.act("action=set_role&name=ModUser&role=mod:unknown").status == 400 &&
+                h.accounts.find("ModUser")->moderator,
+            "invalid module does not remove the existing global role");
+    require(h.act("action=set_role&name=ModUser&role=mod:sfos").status == 200 &&
+                !h.accounts.find("ModUser")->moderator && !h.accounts.find("ModUser")->admin &&
+                h.accounts.find("ModUser")->mod_games == std::set<std::string>{"sfos"},
+            "selecting a game replaces the global role with only that scope");
+    require(h.act("action=create_account&name=OtherGame&password=pass-123&game_id=socom2").status == 200,
+            "create account outside moderator scope");
+    h.connect(31, Platform::Pc, "linux");
+    h.sign_in_player(31, "ScopedTarget");
+    const auto scoped = h.sign_in_web("ModUser", "mod-pass-1");
+    require(scoped.status == 200 && has(scoped.body, "\"role\":\"game_moderator\""),
+            "game moderators can sign in without gaining a global role");
+    const auto status = h.http("GET", "/api/status");
+    require(status.status == 200 && has(status.body, "\"id\":\"sfos\"") && !has(status.body, "\"id\":\"socom2\"") &&
+                !has(status.body, "\"discord\"") && !has(status.body, "\"uya\"") &&
+                !has(status.body, "\"connections\"") && !has(status.body, "\"usage\"") &&
+                !has(status.body, "\"stats\""),
+            "scoped moderator receives only their module, without global or private configuration");
+    const auto directory = h.http("GET", "/api/accounts");
+    require(directory.status == 200 && has(directory.body, "RegPlayer") && !has(directory.body, "OtherGame") &&
+                h.http("GET", "/api/accounts?game=socom2").status == 403,
+            "game account directory enforces moderator scope");
+    require(h.http("GET", "/api/log").status == 403 && h.act("action=announce&text=Global").status == 403 &&
+                h.act("action=ban&name=OtherGame&duration=1h").status == 403,
+            "scoped moderator cannot see logs or apply cross-game moderation");
+    require(h.act("action=kick&name=ScopedTarget&reason=scope-test").status == 200 &&
+                h.closed.contains(31),
+            "scoped moderator can kick a connected player in their own module");
+
+    const auto scoped_cookie = h.cookie;
+    h.cookie = admin_cookie;
+    h.csrf = admin_csrf;
+    require(h.act("action=set_role&name=ModUser&role=player").status == 200 &&
+                h.accounts.find("ModUser")->mod_games.empty(),
+            "player selection removes scoped access");
+    h.cookie = scoped_cookie;
+    require(h.http("GET", "/api/status").status == 401, "demotion revokes an existing scoped session");
     std::filesystem::remove_all(dir);
 }
 
@@ -987,6 +1269,7 @@ void test_online_web_admin() {
     test_web_admin_accounts();
     test_account_deletion();
     test_web_policy_editor();
+    test_uya_web_control();
     test_moderator_and_mfa();
     test_web_admin_loopback();
 }

@@ -499,7 +499,7 @@ constexpr std::size_t kMaxHelloOs = 16;
 std::vector<std::uint8_t> encode_hello(const HelloInfo& h);
 std::optional<HelloInfo> decode_hello(std::span<const std::uint8_t> body);
 // PORT-ONLY (134web1): the platform an admin sees for a session (the web admin page, ONLINE_DEPLOY.md §14):
-//   an original (SCE-RT) session: "PS2 (original disc)" (a real PS2 and PCSX2 send the same bytes, ONLINE.md §7.1);
+//   an original (SCE-RT) session: the detected platform, or "Original disc (platform unknown)";
 //   a port session whose hello carried `os`: "PC (Windows)", "PC (Linux)", "PS Vita", "PS5", ...;
 //   a port session without `os` (a client older than 134web1, whose platform byte said pc on every target) or
 //   without a hello: "port (unknown)".

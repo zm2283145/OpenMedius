@@ -63,6 +63,7 @@
 #include "online_server.hpp"
 #include "online_social.hpp"
 #include "online_tcp.hpp"
+#include "online_uya_gateway.hpp"
 #include "online_web_admin.hpp"
 #include "online_web_players.hpp"
 #include "online_web_players_page.hpp"
@@ -571,6 +572,8 @@ int usage() {
                  "               [--original-rt-key FILE] [--original-rt-elf FILE] [--dns PORT] [--dns-upstream IP]\n"
                  "               [--nat-port N|any|off] [--web-admin] [--web-port N] [--web-bind IP]\n"
                  "  omega_server check [the server's options]   (validate the config and the stores, change nothing)\n"
+                 "  omega_server uya-transport-probe --bind IP --original-port N --original-rt-key FILE [--run-seconds N]\n"
+                 "  omega_server shared-transport-probe --bind IP --original-port N --original-rt-key FILE [--run-seconds N]\n"
                  "  omega_server import-player-data --config FILE --data-dir DIR [--empty]\n"
                  "  omega_server export-player-data --config FILE --data-dir DIR --export-dir EMPTY_DIR\n"
                  "  omega_server export-web player|admin OUTPUT_DIR\n"
@@ -607,6 +610,7 @@ struct Settings {
     // (original_rt_elf=), and whether the session's own messages are encrypted after the key exchange.
     std::string rt_key_path, rt_elf_path;
     bool rt_encrypt_replies = true;
+    std::uint16_t uya_backend_mas = 0, uya_backend_mls = 0, uya_lobby_port = 0;
     // 134on5 (online_dns.hpp): the optional DNS responder. dns_port -1: off. dns_ip: the address our names answer
     // with (default public_ip); dns_dnas_ip: the DNAS replacement's address (empty: the DNAS names are not ours);
     // dns_upstream: IP[:port] for every other name (empty: refused); dns_names: more "name[=ip]" entries, commas.
@@ -684,6 +688,17 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
         }
         take("original_rt_key", s.rt_key_path);
         take("original_rt_elf", s.rt_elf_path);
+        auto uya_port = [&](const char* key) -> std::uint16_t {
+            const auto it = extra.find(key);
+            if (it == extra.end()) return 0;
+            const auto& value = it->second;
+            if (value.empty() || value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos ||
+                std::stoul(value) > 65535) throw std::runtime_error(std::string("bad ") + key);
+            return static_cast<std::uint16_t>(std::stoul(value));
+        };
+        s.uya_backend_mas = uya_port("uya_backend_mas_port");
+        s.uya_backend_mls = uya_port("uya_backend_mls_port");
+        s.uya_lobby_port = uya_port("uya_lobby_port");
         if (auto it = extra.find("original_rt_encrypt_replies"); it != extra.end()) s.rt_encrypt_replies = it->second != "0";
         if (auto it = extra.find("dns_port"); it != extra.end()) {
             const int p = std::atoi(it->second.c_str());
@@ -771,6 +786,15 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
     if (cl.port_override >= 0 && cl.port_override < 65536) cfg.port = static_cast<std::uint16_t>(cl.port_override);
     if (cl.relay_port_override > 65535) throw std::runtime_error("bad relay port " + std::to_string(cl.relay_port_override));
     if (cl.relay_port_override >= 0) cfg.relay_port = static_cast<std::uint16_t>(cl.relay_port_override);
+    if (s.role != "web" && (s.uya_backend_mas || s.uya_backend_mls || s.uya_lobby_port)) {
+        if (!s.uya_backend_mas || !s.uya_backend_mls || !s.uya_lobby_port || s.original_port < 0 ||
+            s.uya_backend_mas == s.uya_backend_mls || s.uya_lobby_port == s.original_port ||
+            s.uya_backend_mas == s.original_port || s.uya_backend_mls == s.original_port ||
+            s.uya_backend_mas == s.uya_lobby_port || s.uya_backend_mls == s.uya_lobby_port ||
+            s.uya_lobby_port == cfg.port ||
+            s.uya_backend_mas == cfg.port || s.uya_backend_mls == cfg.port)
+            throw std::runtime_error("shared UYA routing requires an original port and three distinct UYA listener ports");
+    }
     bool have_policy = false;
     const std::string policy_text = read_file(s.policy_path, &have_policy);
     if (have_policy) parse_policy_file(policy_text, cfg);
@@ -902,7 +926,80 @@ std::string ip_text(std::uint32_t ip) {
            "." + std::to_string(ip & 0xff);
 }
 
-enum class ServerMode { Run, Check, Import, Export };
+enum class ServerMode { Run, Check, Import, Export, UyaProbe, SharedProbe };
+
+int run_transport_probe(const Settings& s, int run_seconds, bool include_sfos) {
+    const auto ip = resolve_ipv4(s.bind_text);
+    if (!ip || !*ip || s.original_port < 0 || !s.postgres_service.empty() || !s.dns_upstream.empty())
+        throw std::runtime_error("Transport probe requires a dedicated IPv4 bind and original-client port; no PostgreSQL or DNS upstream");
+    std::string key_detail;
+    const auto key = load_rt_key(s, &key_detail);
+    if (!key || !s.rt_encrypt_replies)
+        throw std::runtime_error("Transport probe requires an original-client key and encrypted replies");
+    if (run_seconds < 0 || run_seconds > 1500)
+        throw std::runtime_error("Transport probe can run for at most 1500 seconds");
+    TcpServer tcp;
+    std::string error;
+    if (!tcp.listen(*ip, static_cast<std::uint16_t>(s.original_port), &error))
+        throw std::runtime_error("Transport probe TCP listener: " + error);
+    UdpSocket dns;
+    std::optional<DnsSetup> dns_config;
+    if (s.dns_port > 0) {
+        dns_config = make_dns(s);
+        if (!dns.open(*ip, static_cast<std::uint16_t>(s.dns_port), &error))
+            throw std::runtime_error("Transport probe DNS listener: " + error);
+    }
+
+    using Clock = std::chrono::steady_clock;
+    struct Peer {
+        RtSession rt;
+        Clock::time_point last_activity;
+    };
+    std::map<std::uint32_t, Peer> peers;
+    TcpServer::Events events;
+    events.connected = [&](std::uint32_t conn, std::uint32_t peer_ip) {
+        if (peers.size() >= 32) {
+            std::cout << "Transport probe: connection limit reached\n" << std::flush;
+            tcp.close(conn);
+            return;
+        }
+        auto it = peers.emplace(conn, Peer{RtSession(0, RtSession::TransportProbe{peer_ip, include_sfos}), Clock::now()}).first;
+        it->second.rt.set_security(key);
+    };
+    events.raw = [&](std::uint32_t conn, std::span<const std::uint8_t> bytes) {
+        const auto it = peers.find(conn);
+        if (it == peers.end()) return;
+        it->second.last_activity = Clock::now();
+        auto out = it->second.rt.feed(bytes);
+        for (const auto& line : out.log)
+            std::cout << timestamp() << " probe conn " << conn << ": " << line << "\n" << std::flush;
+        if (!out.to_client.empty()) tcp.send(conn, std::move(out.to_client));
+        if (out.close) tcp.close(conn);
+    };
+    events.disconnected = [&](std::uint32_t conn) { peers.erase(conn); };
+    std::signal(SIGINT, [](int) { g_stop = true; });
+    std::signal(SIGTERM, [](int) { g_stop = true; });
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    std::cout << (include_sfos ? "Shared" : "UYA") << " transport probe listening on " << s.bind_text << ":"
+              << tcp.port() << "\n" << std::flush;
+    const auto deadline = Clock::now() + std::chrono::seconds(run_seconds ? run_seconds : 1500);
+    while (!g_stop && Clock::now() < deadline) {
+        tcp.poll(20, events, dns_config ? &dns : nullptr);
+        const auto now = Clock::now();
+        for (const auto& [conn, peer] : peers)
+            if (now - peer.last_activity > std::chrono::seconds(30)) tcp.close(conn);
+        if (!dns_config) continue;
+        for (int n = 0; n < 64; ++n) {
+            const auto request = dns.receive();
+            if (!request) break;
+            const auto answer = dns_config->rules.handle(request->bytes, false);
+            if (!answer.reply.empty()) dns.send_to(request->ip, request->port, answer.reply);
+        }
+    }
+    return 0;
+}
 
 int export_web(int argc, char** argv) try {
     if (argc != 4 || (std::string_view(argv[2]) != "player" && std::string_view(argv[2]) != "admin") || !argv[3][0])
@@ -1032,6 +1129,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         std::cerr << "omega_server: " << e.what() << "\n";
         return 1;
     }
+    if (mode == ServerMode::UyaProbe || mode == ServerMode::SharedProbe)
+        return run_transport_probe(s, run_seconds, mode == ServerMode::SharedProbe);
     if (mode == ServerMode::Import || mode == ServerMode::Export) {
         if (s.postgres_service.empty()) throw std::runtime_error("set postgres_service in the server configuration");
         if (mode == ServerMode::Import) {
@@ -1193,6 +1292,15 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         return 1;
     }
     std::map<std::uint32_t, RtSession> rt_sessions;
+    TcpServer uya_lobby;
+    Sha256Digest uya_secret{};
+    std::optional<UyaGateway> uya_mas_gateway, uya_mls_gateway;
+    struct UyaLobbyPeer {
+        RtSession rt;
+        std::uint32_t peer_ip;
+        std::uint64_t started;
+    };
+    std::map<std::uint32_t, UyaLobbyPeer> uya_lobby_peers;
     // The original client refuses a connect accept whose client index is not below the connection's MaxClients
     // (MsgClientConnectCallback 0x002dfcd8: slot < ctx->x444, else error 0x1c). The MGCL host connection's MaxClients
     // is D_0048c404 = 32, so with the ever-growing connection id as the index, "Failed to create mission" follows once
@@ -1201,6 +1309,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
     // console does not keep its index.
     struct RtLive {
         std::uint16_t index = 0;
+        std::uint32_t peer_ip = 0;
         std::uint64_t last_ms = 0;
         bool closing = false;
     };
@@ -1290,6 +1399,29 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         std::string detail;
         rt_key = load_rt_key(s, &detail);
         if (rt_key) log("original clients: RT security key " + detail);
+        if (s.role != "web" && s.uya_lobby_port) {
+            if (!rt_key || !s.rt_encrypt_replies)
+                throw std::runtime_error("shared UYA routing requires encrypted original RT with a verified key");
+            const char* configured = std::getenv("OPENMEDIUS_UYA_HANDOFF_SECRET_FILE");
+            const std::filesystem::path secret_path = configured ? configured : "";
+            if (!secret_path.is_absolute() || !std::filesystem::is_regular_file(secret_path))
+                throw std::runtime_error("set OPENMEDIUS_UYA_HANDOFF_SECRET_FILE to a private 32-byte file");
+#ifndef _WIN32
+            using std::filesystem::perms;
+            const auto mode = std::filesystem::status(secret_path).permissions();
+            if ((mode & (perms::group_write | perms::others_all)) != perms::none)
+                throw std::runtime_error("the UYA handoff secret must not be group-writable or accessible to others");
+#endif
+            std::ifstream secret(secret_path, std::ios::binary);
+            if (!secret.read(reinterpret_cast<char*>(uya_secret.data()), uya_secret.size()) ||
+                secret.peek() != std::char_traits<char>::eof())
+                throw std::runtime_error("the UYA handoff secret file must contain exactly 32 raw bytes");
+            if (!uya_lobby.listen(*bind_ip, s.uya_lobby_port, &error))
+                throw std::runtime_error("shared UYA lobby listener could not start: " + error);
+            uya_mas_gateway.emplace(s.uya_backend_mas, uya_secret);
+            uya_mls_gateway.emplace(s.uya_backend_mls, uya_secret);
+            log("UYA gateway: shared original-client ingress, with lobby on TCP " + std::to_string(uya_lobby.port()));
+        }
         if (s.dns_port > 0) dns_setup = make_dns(s);
     } catch (const std::exception& e) {
         std::cerr << "omega_server: " << e.what() << "\n";
@@ -1382,7 +1514,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
 
         WorkerPool discord_workers(1);
         std::mutex discord_map_mutex;
-        std::map<std::uint32_t, std::string> discord_world_messages;
+        std::map<std::pair<std::uint32_t, std::string>, std::string> discord_world_messages;
         std::map<std::uint32_t, std::string> discord_world_cdn_urls;
 #ifndef _WIN32
         std::string dnas_state = "checking";
@@ -1483,12 +1615,16 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         });
         server.set_discord_notify([&](std::uint32_t world_id, OmegaServer::DiscordAction action,
                                       const std::string& webhook_url, const std::string& payload) -> std::string {
-            const auto card_snap = server.config().discord_card;
+            const auto uya_urls = server.discord_webhooks_for_module("rcuya");
+            const bool is_uya = (world_id & 0x80000000u) != 0 ||
+                                std::find(uya_urls.begin(), uya_urls.end(), webhook_url) != uya_urls.end();
+            const auto card_snap = is_uya ? server.config().uya_discord_card : server.config().discord_card;
             discord_workers.submit([&, world_id, action, url = webhook_url, body = payload, card_snap]() -> std::function<void()> {
                 std::string existing_msg_id;
+                const auto key = std::make_pair(world_id, url);
                 if (world_id != 0 && (action == OmegaServer::DiscordAction::Update || action == OmegaServer::DiscordAction::End)) {
                     std::lock_guard<std::mutex> lock(discord_map_mutex);
-                    if (const auto it = discord_world_messages.find(world_id); it != discord_world_messages.end()) {
+                    if (const auto it = discord_world_messages.find(key); it != discord_world_messages.end()) {
                         existing_msg_id = it->second;
                         if (action == OmegaServer::DiscordAction::End) discord_world_messages.erase(it);
                     }
@@ -1504,7 +1640,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                         const std::string new_id = extract_discord_message_id(response_body);
                         if (!new_id.empty()) {
                             std::lock_guard<std::mutex> lock(discord_map_mutex);
-                            discord_world_messages[world_id] = new_id;
+                            discord_world_messages[key] = new_id;
                         }
                     }
                 }
@@ -1580,21 +1716,43 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 if (std::none_of(rt_live.begin(), rt_live.end(), [i](const auto& e) { return e.second.index == i; }))
                     index = i;
             if (!index) index = static_cast<std::uint16_t>(1 + ((conn - 1) % 31));
-            rt_live[conn] = RtLive{index, steady_ms(), false};
+            rt_live[conn] = RtLive{index, ip, steady_ms(), false};
             rt_sessions.emplace(conn, RtSession(index));
             rt_sessions.at(conn).set_security(rt_key, s.rt_encrypt_replies);
+            if (uya_mas_gateway) rt_sessions.at(conn).enable_uya_handoff();
             log("rt conn " + std::to_string(conn) + " connected from " + from + " (original client, index " +
                 std::to_string(index) + ")");
             server.on_connect(conn | kOriginalConn, ip, ClientKind::Original);
         };
         rt_events.raw = [&](std::uint32_t conn, std::span<const std::uint8_t> bytes) {
+            if (uya_mas_gateway && uya_mas_gateway->contains(conn)) {
+                if (!uya_mas_gateway->queue(conn, bytes, steady_ms())) {
+                    log("UYA gateway: backend send queue limit exceeded");
+                    original.abort(conn);
+                }
+                return;
+            }
             auto it = rt_sessions.find(conn);
             if (it == rt_sessions.end()) return;
             if (auto lv = rt_live.find(conn); lv != rt_live.end()) lv->second.last_ms = steady_ms();
-            log("rt conn " + std::to_string(conn) + " -> " + std::to_string(bytes.size()) + " byte(s): " +
-                hex_preview(bytes, 64));
+            if (!uya_mas_gateway)
+                log("rt conn " + std::to_string(conn) + " -> " + std::to_string(bytes.size()) + " byte(s): " +
+                    hex_preview(bytes, 64));
             auto out = it->second.feed(bytes);
             for (const auto& line : out.log) log("rt conn " + std::to_string(conn) + ": " + line);
+            if (out.uya) {
+                const auto ip = rt_live.at(conn).peer_ip;
+                if (!uya_mas_gateway->attach(conn, ip, std::move(*out.uya), steady_ms())) {
+                    log("UYA gateway: could not open the private authentication backend");
+                    original.abort(conn);
+                    return;
+                }
+                if (!out.to_client.empty()) original.send(conn, std::move(out.to_client));
+                rt_sessions.erase(it);
+                rt_live.erase(conn);
+                update_player_data([&] { server.on_disconnect(conn | kOriginalConn); });
+                return;
+            }
             if (out.connected && !server.accept_original_client(conn | kOriginalConn, out.app_id, it->second.client_info())) {
                 original.close(conn);
                 return;
@@ -1611,10 +1769,47 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         };
         rt_events.frame = [](std::uint32_t, const Frame&) {};
         rt_events.disconnected = [&](std::uint32_t conn) {
+            if (uya_mas_gateway && uya_mas_gateway->detach(conn)) return;
             rt_sessions.erase(conn);
-            rt_live.erase(conn);
+            if (!rt_live.erase(conn)) return;
             log("rt conn " + std::to_string(conn) + " closed");
             update_player_data([&] { server.on_disconnect(conn | kOriginalConn); });
+        };
+        TcpServer::Events uya_lobby_events;
+        uya_lobby_events.connected = [&](std::uint32_t conn, std::uint32_t ip) {
+            if (uya_lobby.connection_count() > 256) {
+                uya_lobby.abort(conn);
+                return;
+            }
+            auto& peer = uya_lobby_peers.emplace(conn, UyaLobbyPeer{RtSession(0), ip, steady_ms()}).first->second;
+            peer.rt.set_security(rt_key);
+            peer.rt.enable_uya_handoff(true);
+        };
+        uya_lobby_events.raw = [&](std::uint32_t conn, std::span<const std::uint8_t> bytes) {
+            if (uya_mls_gateway->contains(conn)) {
+                if (!uya_mls_gateway->queue(conn, bytes, steady_ms())) {
+                    log("UYA gateway: lobby backend send queue limit exceeded");
+                    uya_lobby.abort(conn);
+                }
+                return;
+            }
+            const auto peer = uya_lobby_peers.find(conn);
+            if (peer == uya_lobby_peers.end()) return;
+            auto out = peer->second.rt.feed(bytes);
+            if (!out.to_client.empty()) uya_lobby.send(conn, std::move(out.to_client));
+            if (out.uya) {
+                if (!uya_mls_gateway->attach(conn, peer->second.peer_ip, std::move(*out.uya), steady_ms())) {
+                    log("UYA gateway: could not open the private lobby backend");
+                    uya_lobby.abort(conn);
+                }
+                uya_lobby_peers.erase(peer);
+            } else if (out.close) {
+                uya_lobby.abort(conn);
+            }
+        };
+        uya_lobby_events.disconnected = [&](std::uint32_t conn) {
+            uya_mls_gateway->detach(conn);
+            uya_lobby_peers.erase(conn);
         };
         auto admin_events = web_events;
         auto portal_events = player_web_events;
@@ -1653,6 +1848,14 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                     log("rt conn " + std::to_string(conn) + " idle for " + std::to_string(kRtIdleMs / 1000) +
                         " s: closed (frees client index " + std::to_string(lv.index) + ")");
                     original.close(conn);
+                }
+                if (uya_mas_gateway) {
+                    uya_mas_gateway->poll(original, now_ms, log);
+                    uya_lobby.poll(0, uya_lobby_events);
+                    const auto lobby_now = steady_ms();
+                    for (const auto& [conn, peer] : uya_lobby_peers)
+                        if (lobby_now - peer.started >= 5000) uya_lobby.abort(conn);
+                    uya_mls_gateway->poll(uya_lobby, lobby_now, log);
                 }
             }
             if (web_open) {  // 134web1
@@ -1793,6 +1996,13 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         log("omega_server restarting (in-process)");
         try {
             Settings next = load_settings(cl);
+            if (next.uya_backend_mas != s.uya_backend_mas || next.uya_backend_mls != s.uya_backend_mls ||
+                next.uya_lobby_port != s.uya_lobby_port) {
+                log("omega_server: changing UYA gateway ports requires a process restart");
+                next.uya_backend_mas = s.uya_backend_mas;
+                next.uya_backend_mls = s.uya_backend_mls;
+                next.uya_lobby_port = s.uya_lobby_port;
+            }
             if (next.postgres_service != s.postgres_service || next.postgres_shared != s.postgres_shared) {
                 log("omega_server: changing PostgreSQL settings requires a process restart");
                 next.postgres_service = s.postgres_service;
@@ -2214,6 +2424,10 @@ int run_login(int argc, char** argv) {
 int run_load(int argc, char** argv);  // omega_server_load.cpp
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string_view(argv[1]) == "shared-transport-probe")
+        return run_server(argc - 1, argv + 1, false, ServerMode::SharedProbe);
+    if (argc >= 2 && std::string_view(argv[1]) == "uya-transport-probe")
+        return run_server(argc - 1, argv + 1, false, ServerMode::UyaProbe);
     if (argc >= 2 && std::string_view(argv[1]) == "check")
         return run_server(argc - 1, argv + 1, false, ServerMode::Check);
     if (argc >= 2 && std::string_view(argv[1]) == "import-player-data")

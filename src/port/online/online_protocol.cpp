@@ -205,7 +205,7 @@ std::string platform_label(ClientKind kind, bool helloed, Platform platform, std
         if (os == "pcsx2") return "PCSX2";
         if (os == "ps3") return "PS3 (BC)";
         if (os == "ps2") return "PS2 (hardware)";
-        return "PS2 (original disc)";
+        return "Original disc (platform unknown)";
     }
     if (!helloed || os.empty()) return "port (unknown)";
     if (os == "windows") return "PC (Windows)";

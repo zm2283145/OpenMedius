@@ -92,8 +92,10 @@ public:
     // socket, which the caller then drains). Callbacks run inside.
     void poll(int timeout_ms, const Events& events, const UdpSocket* also_wait = nullptr);
     void send(std::uint32_t conn, std::vector<std::uint8_t> bytes);
+    bool queue_raw(std::uint32_t conn, std::span<const std::uint8_t> bytes, std::size_t limit);
     // Closes after the queued bytes are written (or at once if the peer is gone); `disconnected` follows.
     void close(std::uint32_t conn);
+    void abort(std::uint32_t conn);
     std::size_t connection_count() const { return conns_.size(); }
     // 132on2h: how long the last poll() waited for activity (microseconds); the rest of a loop iteration is work.
     std::uint64_t last_wait_us() const { return last_wait_us_; }
@@ -105,6 +107,24 @@ private:
     std::uint32_t next_id_ = 1;
     std::uint64_t last_wait_us_ = 0;
     std::map<std::uint32_t, std::unique_ptr<Conn>> conns_;
+};
+
+// Nonblocking, bounded stream for a local backend; bytes retain their original framing.
+class TcpRawClient {
+public:
+    TcpRawClient();
+    ~TcpRawClient();
+    TcpRawClient(const TcpRawClient&) = delete;
+    TcpRawClient& operator=(const TcpRawClient&) = delete;
+
+    bool start_loopback(std::uint16_t port);
+    bool queue(std::span<const std::uint8_t> bytes, std::size_t limit);
+    bool poll(std::vector<std::uint8_t>& received);
+
+private:
+    std::intptr_t sock_ = -1;
+    bool connecting_ = false;
+    std::vector<std::uint8_t> out_;
 };
 
 class TcpClient {

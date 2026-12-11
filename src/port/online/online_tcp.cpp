@@ -108,6 +108,18 @@ constexpr int kDontWait = 0;
 constexpr int kSendFlags = kNoSignal | kDontWait;
 constexpr int kRecvFlags = kDontWait;
 
+#ifdef _WIN32
+using pollfd_t = WSAPOLLFD;
+int poll_sockets(pollfd_t* fds, std::size_t count, int wait_ms) {
+    return WSAPoll(fds, static_cast<ULONG>(count), wait_ms);
+}
+#else
+using pollfd_t = pollfd;
+int poll_sockets(pollfd_t* fds, std::size_t count, int wait_ms) {
+    return ::poll(fds, static_cast<nfds_t>(count), wait_ms);
+}
+#endif
+
 // PORT-ONLY (134p5n1): the PS5 build never trusts the descriptor's non-blocking state (research/PS5.md: libc calls
 // there resolve and can still do something else inside); the other targets guard only a socket whose fcntl /
 // ioctlsocket did not take.
@@ -197,6 +209,7 @@ bool drain(std::intptr_t s, FrameReader& reader, std::vector<std::uint8_t>* raw 
             if (info) info->bytes += static_cast<std::size_t>(n);
             if (raw) raw->insert(raw->end(), buf, buf + n);
             else reader.feed(std::span<const std::uint8_t>(buf, static_cast<std::size_t>(n)));
+            if (raw && raw->size() >= 65536) return true;
             continue;
         }
         if (n == 0) {
@@ -472,19 +485,28 @@ void TcpServer::send(std::uint32_t conn, std::vector<std::uint8_t> bytes) {
     out.insert(out.end(), bytes.begin(), bytes.end());
 }
 
+bool TcpServer::queue_raw(std::uint32_t conn, std::span<const std::uint8_t> bytes, std::size_t limit) {
+    auto it = conns_.find(conn);
+    if (it == conns_.end() || it->second->dead || it->second->closing) return false;
+    auto& out = it->second->out;
+    if (bytes.size() > limit || out.size() > limit - bytes.size()) return false;
+    out.insert(out.end(), bytes.begin(), bytes.end());
+    return true;
+}
+
 void TcpServer::close(std::uint32_t conn) {
     auto it = conns_.find(conn);
     if (it != conns_.end()) it->second->closing = true;
 }
 
+void TcpServer::abort(std::uint32_t conn) {
+    auto it = conns_.find(conn);
+    if (it != conns_.end()) it->second->dead = true;
+}
+
 void TcpServer::poll(int timeout_ms, const Events& events, const UdpSocket* also_wait) {
     // 132on2h: poll() / WSAPoll() instead of select(): Winsock's fd_set holds at most FD_SETSIZE (64) sockets and
     // FD_SET silently skips the rest, so past ~62 clients some connections were never read (the load test's 128).
-#ifdef _WIN32
-    using pollfd_t = WSAPOLLFD;
-#else
-    using pollfd_t = pollfd;
-#endif
     std::vector<pollfd_t> fds;
     std::vector<std::uint32_t> fd_ids;  // per fds entry: the connection (0: the listener / the relay socket)
     fds.reserve(conns_.size() + 2);
@@ -500,11 +522,7 @@ void TcpServer::poll(int timeout_ms, const Events& events, const UdpSocket* also
     if (also_wait && also_wait->is_open()) add(also_wait->native(), POLLIN, 0);
     for (auto& [id, c] : conns_) add(c->sock, static_cast<short>(POLLIN | (c->out.empty() ? 0 : POLLOUT)), id);
     const auto wait_start = std::chrono::steady_clock::now();
-#ifdef _WIN32
-    WSAPoll(fds.data(), static_cast<ULONG>(fds.size()), timeout_ms);
-#else
-    ::poll(fds.data(), static_cast<nfds_t>(fds.size()), timeout_ms);
-#endif
+    poll_sockets(fds.data(), fds.size(), timeout_ms);
     last_wait_us_ = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - wait_start).count());
     const bool listener_ready = listener_ != kNone && (fds[0].revents & POLLIN);
@@ -564,6 +582,59 @@ void TcpServer::poll(int timeout_ms, const Events& events, const UdpSocket* also
             if (events.disconnected) events.disconnected(id);
         }
     }
+}
+
+TcpRawClient::TcpRawClient() { ensure_sockets(); }
+TcpRawClient::~TcpRawClient() {
+    if (sock_ != kNone) close_native(sock_);
+}
+
+bool TcpRawClient::start_loopback(std::uint16_t port) {
+    if (sock_ != kNone || !port) return false;
+    const auto sock = static_cast<std::intptr_t>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (sock == kNone) return false;
+    if (!set_nonblocking_native(sock, nullptr)) {
+        close_native(sock);
+        return false;
+    }
+    const auto addr = make_addr(0x7f000001u, port);
+    const int result = ::connect(as_native(sock), reinterpret_cast<const sockaddr*>(&addr), sizeof addr);
+    if (result != 0 && !would_block()) {
+        close_native(sock);
+        return false;
+    }
+    set_nodelay(sock);
+    sock_ = sock;
+    connecting_ = result != 0;
+    return true;
+}
+
+bool TcpRawClient::queue(std::span<const std::uint8_t> bytes, std::size_t limit) {
+    if (sock_ == kNone || bytes.size() > limit || out_.size() > limit - bytes.size()) return false;
+    out_.insert(out_.end(), bytes.begin(), bytes.end());
+    return true;
+}
+
+bool TcpRawClient::poll(std::vector<std::uint8_t>& received) {
+    received.clear();
+    if (sock_ == kNone) return false;
+    pollfd_t p{};
+    p.fd = as_native(sock_);
+    p.events = static_cast<short>(POLLIN | (connecting_ || !out_.empty() ? POLLOUT : 0));
+    const int n = poll_sockets(&p, 1, 0);
+    if (n <= 0) return n == 0;
+    if (p.revents & (POLLERR | POLLNVAL)) return false;
+    if (connecting_) {
+        int error = 0;
+        sock_len size = sizeof error;
+        if (getsockopt(as_native(sock_), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) != 0 ||
+            error != 0 || (p.revents & POLLHUP)) return false;
+        connecting_ = false;
+    }
+    if ((p.revents & POLLOUT) && !flush(sock_, out_)) return false;
+    if (!(p.revents & (POLLIN | POLLHUP))) return true;
+    FrameReader unused;
+    return drain(sock_, unused, &received);
 }
 
 TcpClient::TcpClient() { ensure_sockets(); }

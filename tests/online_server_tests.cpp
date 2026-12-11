@@ -2821,6 +2821,80 @@ void test_original_security() {
     }
 }
 
+void test_uya_transport_probe() {
+    using namespace sec_test;
+    const auto server = std::make_shared<rtcrypto::RsaKey>(rtcrypto::parse_rsa_key(kServerKeyText));
+    const auto client = rtcrypto::parse_rsa_key(kClientKeyText);
+    rtcrypto::Block rc{};
+    rc.fill(0x43);
+    const auto public_frame = encrypted_message(rtmsg::ClientCryptKeyPublic, {client.n.begin(), client.n.end()},
+                                                rtcrypto::kCtxRsa, rc, &server->n);
+    const auto make_connect = [](std::uint16_t app, std::uint8_t version = 1) {
+        std::vector<std::uint8_t> body = {1, 8, version, 1, 0, static_cast<std::uint8_t>(app),
+                                          static_cast<std::uint8_t>(app >> 8), 0, 0};
+        body.resize(73);
+        return body;
+    };
+    for (const auto app : {10684, 10683, 10411}) {
+        RtSession probe(0, RtSession::TransportProbe{0xc0000207});
+        probe.set_security(server, true, [&] { return rc; });
+        const auto key = probe.feed(public_frame);
+        require(probe.secure() && !key.close, "UYA probe takes an RSA-encrypted key");
+        const auto connect = probe.feed(encrypted_message(rtmsg::ClientConnectTcp, make_connect(app), 3, rc));
+        if (app == 10411) {
+            require(connect.close && !connect.connected && connect.to_client.empty(), "UYA probe refuses Omega Strain");
+            continue;
+        }
+        require(connect.connected && connect.app_id == app && connect.medius.empty() && !connect.close,
+                "UYA probe accepts only the transport for a UYA region");
+        const auto messages = open_messages(connect.to_client, rc);
+        std::vector<std::uint8_t> accept = {1, 8, 0x10, 0, 0, 1, 0, '1', '9', '2', '.', '0', '.', '2', '.', '7'};
+        accept.resize(23);
+        require(messages.size() == 3 && messages[0].encrypted && messages[0].type == 0x14 &&
+                    messages[0].data == std::vector<std::uint8_t>(rc.begin(), rc.end()) &&
+                    messages[1].encrypted && messages[1].type == 0x07 && messages[1].data == accept &&
+                    messages[2].encrypted && messages[2].type == 0x1a &&
+                    messages[2].data == std::vector<std::uint8_t>{1, 0},
+                "UYA legacy game-key, accept, and complete have the reference wire layout");
+        const auto ready = probe.feed(encrypted_message(0x21, {0, 0, 0, 0, 0}, 3, rc));
+        const auto ready_messages = open_messages(ready.to_client, rc);
+        require(ready_messages.size() == 1 && ready_messages[0].type == 0x1a, "legacy ready also receives complete");
+        const auto app_frame = probe.feed(encrypted_message(rtmsg::ClientAppToServer, {1, 18, 'p', 'w'}, 3, rc));
+        require(app_frame.close && app_frame.medius.empty() && app_frame.to_client.empty() && app_frame.log.size() == 1 &&
+                    app_frame.log[0].find("class 1, ID 18") != std::string::npos,
+                "the probe reports only application metadata and never forwards application traffic");
+    }
+    RtSession plain(0, RtSession::TransportProbe{0xc0000207});
+    plain.set_security(server, true, [&] { return rc; });
+    const auto out = plain.feed(rt_message(rtmsg::ClientConnectTcp, make_connect(10684)));
+    require(out.close && !out.connected && out.to_client.empty(), "UYA probe requires the negotiated cipher");
+
+    for (const auto app : {10411, 10414, 10412, 10794, 10684, 10683, 10685}) {
+        RtSession probe(3, RtSession::TransportProbe{0xc0000207, true});
+        probe.set_security(server, true, [&] { return rc; });
+        require(!probe.feed(std::span(public_frame).first(2)).close && !probe.secure(), "wait for complete RT key header");
+        require(!probe.feed(std::span(public_frame).subspan(2)).close && probe.secure(), "shared encrypted key exchange");
+        const bool legacy_uya = app == 10684 || app == 10683;
+        const auto connect = probe.feed(encrypted_message(rtmsg::ClientConnectTcp,
+                                                           make_connect(app, legacy_uya ? 1 : 0x84), 3, rc));
+        if (app == 10685) {
+            require(connect.close && !connect.connected && connect.to_client.empty(), "shared probe rejects unknown application");
+            continue;
+        }
+        require(connect.connected && connect.app_id == app && !connect.close, "shared transport selects declared application");
+        const auto replies = open_messages(connect.to_client, rc);
+        const auto accept = legacy_uya ? 1u : 0u;
+        require(replies.size() == accept + 2 && replies[accept].type == rtmsg::ServerConnectAccept &&
+                    replies[accept].data[2] == (legacy_uya ? 0x10 : 0x84) &&
+                    (!legacy_uya || replies[0].type == rtmsg::ServerCryptKeyGame) &&
+                    replies.back().type == rtmsg::ServerConnectComplete,
+                "shared listener acknowledges with the selected game's wire dialect");
+        const auto app_frame = probe.feed(encrypted_message(rtmsg::ClientAppToServer, {1, 7, 'p', 'w'}, 3, rc));
+        require(app_frame.close && app_frame.medius.empty() && app_frame.to_client.empty(),
+                "neither shared probe route forwards account authentication");
+    }
+}
+
 // 134on5 (online_dns.hpp): the optional DNS responder and its forwarder.
 void test_dns_responder() {
     DnsResponder dns;
@@ -4262,8 +4336,26 @@ void test_discord_and_mission_decode() {
     require(h.server.admin_command("discord set https://example.com/bad", "console").find("discord:") != std::string::npos,
             "rejects non-Discord webhook URL");
     const std::string hook = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789";
+    const std::string hook2 = "https://discord.com/api/webhooks/223456789012345678/secondwebhooktoken0123456789abcdef";
+    const std::string uya_hook1 = "https://discord.com/api/webhooks/323456789012345678/uyawebhooktoken11111111111111111";
+    const std::string uya_hook2 = "https://discord.com/api/webhooks/423456789012345678/uyawebhooktoken22222222222222222";
     require(h.server.admin_command("discord set " + hook, "console").find("saved") != std::string::npos,
             "accepts valid Discord webhook URL");
+    require(h.server.config().discord_webhook_url.empty() &&
+                h.server.find_game_module("sfos")->discord_webhook_url == hook &&
+                h.server.discord_webhooks_for_module("rcuya").empty(),
+            "Omega Strain webhook is isolated from UYA");
+    require(h.server.admin_command("discord add " + hook2, "console").find("added") != std::string::npos &&
+                h.server.discord_webhooks_for_module("sfos").size() == 2 &&
+                h.server.admin_command("discord remove " + hook2, "console").find("removed") != std::string::npos &&
+                h.server.discord_webhooks_for_module("sfos").size() == 1,
+            "multiple webhooks can be added and removed per game module");
+    require(h.server.admin_command("gamemodule webhook rcuya " + uya_hook1, "console").find("saved") != std::string::npos &&
+                h.server.admin_command("discord mod rcuya add " + uya_hook2, "console").find("added") != std::string::npos &&
+                h.server.discord_webhooks_for_module("rcuya").size() == 2 &&
+                h.server.discord_webhooks_for_module("sfos").size() == 1 &&
+                h.server.discord_webhooks_for_module("sfos")[0] == hook,
+            "UYA has its own multi-webhook list independent of Omega Strain");
     require(h.server.admin_command("discord test", "web:Daniel").find("sent") != std::string::npos &&
                 events.size() == 1 && events[0].action == OmegaServer::DiscordAction::Test && events[0].world_id == 0 &&
                 events[0].payload.find("\"username\":\"Omega Server\"") != std::string::npos &&
@@ -4505,6 +4597,7 @@ void test_online_server() {
     test_protocol_fuzz();
     test_original_wire();
     test_original_security();
+    test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();
     test_original_channels();

@@ -65,11 +65,13 @@ constexpr std::uint8_t ServerApp = 0x0a, ClientAppToServer = 0x0b;
 constexpr std::uint8_t ServerDisconnect = 0x11;
 constexpr std::uint8_t ClientCryptKeyPublic = 0x12;
 constexpr std::uint8_t ServerCryptKeyPeer = 0x13;  // 134on5: the RC key for the client (0x00300248)
+constexpr std::uint8_t ServerCryptKeyGame = 0x14;
 constexpr std::uint8_t ClientConnectUdp = 0x15;
 constexpr std::uint8_t ServerConnectComplete = 0x1a;
 constexpr std::uint8_t ServerSystemMessage = 0x1c;
 constexpr std::uint8_t ServerCheatQuery = 0x1d;
 constexpr std::uint8_t ServerMemoryPoke = 0x1e;
+constexpr std::uint8_t ClientConnectReadyTcp = 0x21;
 constexpr std::uint8_t kEncrypted = 0x80;
 constexpr std::uint8_t kMediusChannel = 1;
 constexpr std::uint8_t kMediusClass4Channel = 4;  // 134on4: RegisterPackets' class-4 entries (mid::kClass4Base)
@@ -81,6 +83,10 @@ std::vector<std::uint8_t> rt_message(std::uint8_t type, std::span<const std::uin
 // One original client's TCP stream.
 class RtSession {
 public:
+    struct UyaHandoff {
+        rtcrypto::Block session_key;
+        std::vector<std::uint8_t> wire;
+    };
     struct Output {
         std::vector<std::uint8_t> to_client;  // RT bytes to write back
         std::vector<Frame> medius;            // Medius requests for OmegaServer (type = the sub-type)
@@ -88,8 +94,15 @@ public:
         bool connected = false;               // a complete TCP connect was decoded just now
         std::int32_t app_id = 0;               // the software ID declared by that RT connect
         bool close = false;
+        std::optional<UyaHandoff> uya;
     };
     explicit RtSession(std::uint16_t client_index) : index_(client_index) {}
+    struct TransportProbe {
+        std::uint32_t peer_ip;
+        bool include_sfos = false;
+    };
+    RtSession(std::uint16_t client_index, TransportProbe probe) : index_(client_index), transport_probe_(probe) {}
+    void enable_uya_handoff(bool uya_only = false) { uya_handoff_ = true; uya_only_ = uya_only; }
     // 134on5: the operator's key for the disc's Medius public key (nullptr: no security; an encrypting client is
     // refused). encrypt_replies false sends the session's messages plain after the key exchange (the client takes
     // both: rt_msg_client_process_message 0x002ff4d8 decrypts only a type with bit 7).
@@ -112,15 +125,21 @@ public:
 
 private:
     void message(std::uint8_t type, std::span<const std::uint8_t> payload, Output& out);
+    void probe_message(std::uint8_t type, std::span<const std::uint8_t> payload, bool session_encrypted, Output& out);
+    void connect_sfos(std::span<const std::uint8_t> payload, Output& out);
     void crypt_key_public(std::span<const std::uint8_t> client_key, Output& out);
     void reply(std::vector<std::uint8_t>& to, std::uint8_t type, std::span<const std::uint8_t> payload) const;
     std::shared_ptr<const rtcrypto::RsaKey> server_key_;
     bool encrypt_replies_ = true;
     KeySource keys_;
     bool secure_ = false;  // the RC key was sent
+    bool rsa_key_exchange_ = false;
     rtcrypto::Block rc_key_{};
     std::vector<std::uint8_t> buffer_;
     std::uint16_t index_ = 0;
+    std::optional<TransportProbe> transport_probe_;
+    bool uya_handoff_ = false;
+    bool uya_only_ = false;
     bool connected_ = false;
     bool bad_ = false;
     std::string client_info_;

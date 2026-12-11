@@ -83,6 +83,7 @@ std::string url_decode(std::string_view text, bool plus_is_space, bool* ok);
 std::map<std::string, std::string> parse_form(std::string_view text, bool* ok);
 std::string cookie_value(std::string_view cookie_header, std::string_view name);  // "" when absent
 std::string json_escape(std::string_view text);  // with the quotes; <, >, & and controls as \u00XX
+HttpResponse uya_public_menu();  // no Horizon connection or account details
 
 // A compact JSON writer (commas placed for the caller).
 class JsonWriter {
@@ -162,9 +163,10 @@ public:
     std::size_t connection_count() const { return conns_.size(); }
     const WebAdminConfig& config() const { return cfg_; }
     // The status document /api/status answers (the tests check its shape).
-    std::string status_json() const;
+    std::string status_json(bool include_admin, const std::set<std::string>& games = {}) const;
     // Authenticated, explicitly requested account page; never includes password material.
-    std::string accounts_json(std::string_view search, std::size_t page, std::size_t limit) const;
+    std::string accounts_json(std::string_view search, std::string_view game, std::size_t page, std::size_t limit,
+                              const std::set<std::string>& scope = {}) const;
     std::string log_json(std::uint64_t after) const;
     // The page (HTML with its CSS and script inline; `nonce` goes into the CSP and the two tags).
     static std::string page(std::string_view nonce);
@@ -172,6 +174,7 @@ public:
 private:
     struct Session {
         std::string who, csrf, role = "admin";
+        std::set<std::string> mod_games;
         std::uint32_t account_id = 0;
         std::uint32_t ip = 0;
         std::uint64_t created = 0, last = 0;

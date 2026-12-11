@@ -10,7 +10,7 @@ namespace {
 // Keep each literal below MSVC's 16 KB single-literal limit.
 constexpr std::string_view head = R"PORTAL(<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#101722"><title>Agency Network · Player Portal</title>
+<meta name="theme-color" content="#0a101a"><title>OpenMedius | Player Portal</title>
 <style nonce="{{NONCE}}">
 :root{color-scheme:dark;--bg:#0b111a;--surface:#14202d;--raised:#1a2a38;--line:#334756;--ink:#f1f5f7;--muted:#b4c4ce;--accent:#6dd8bb;--focus:#f8d778;--bad:#ff9d92;--good:#a8e4c5}
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:radial-gradient(circle at 80% -5%,#1c3541,transparent 38%),var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
@@ -24,14 +24,39 @@ main{padding-top:28px;padding-bottom:60px}.intro{display:flex;justify-content:sp
 .game-card:hover{border-color:var(--accent);transform:translateY(-2px)}
 .game-card-top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
 .game-card-meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+:root{--bg:#0a101a;--surface:#121d2a;--raised:#17283d;--line:#2d4156;--ink:#edf4fc;--muted:#a9b9cb;--accent:#85c9ff}
+body{background:radial-gradient(ellipse at 75% 0,#19324d,transparent 42rem),var(--bg)}
+.mast{background:#101926}.mark{transform:none;border-radius:9px;letter-spacing:normal}.mark span{transform:none}
+main.shell{padding-top:26px;padding-bottom:48px}
+.intro{padding:clamp(20px,4vw,38px);border:1px solid var(--line);border-radius:14px;background:linear-gradient(120deg,#172940,#101925)}
+.intro h2{font-size:clamp(1.7rem,5vw,3.2rem);max-width:26ch}
+.game-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,290px),1fr))}
+.game-card{display:block;padding:0;overflow:hidden;background:var(--bg);min-height:150px}.game-card:hover{transform:none}
+.game-open{display:flex;flex-direction:column;gap:7px;text-align:left;align-items:flex-start;width:100%;height:100%;border:0;border-radius:0;padding:17px;background:transparent;color:var(--ink)}
+.game-open:hover{background:var(--raised)}.game-open:focus-visible{outline-offset:-4px}
+.game-open .game-title{font-size:1.06rem;font-weight:750}.game-open .muted{font-weight:400}.game-open .game-link{color:var(--accent);margin-top:auto;padding-top:6px}
+.section-gap{margin-bottom:18px}.portal-focus{scroll-margin-top:12px}
 @media(max-width:720px){.cols{grid-template-columns:1fr}.mast .shell,.intro{align-items:start;flex-direction:column}.panel{padding:17px}.session{width:100%}.toolbar button{width:100%}}@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 </style></head><body>
-<header class="mast"><div class="shell"><div class="brand"><div class="mark" aria-hidden="true"><span>Ω</span></div><div><p class="eyebrow">OpenMedius // PS2 &amp; PSP Online Network</p><h1>OpenMedius Online Servers</h1></div></div><div class="session"><button id="backToHubBtn" class="secondary hidden" type="button">← All Games Hub</button><span id="sessionLabel" class="muted" aria-live="polite">Checking session…</span><button id="logout" class="secondary hidden" type="button">Sign out</button></div></div></header>
-<main class="shell"><div class="intro"><div><p id="portalEyebrow" class="eyebrow">Multi-Game Medius Server Hub</p><h2 id="portalHeroTitle">Welcome to OpenMedius</h2><p id="portalHeroDesc">Open-source emulated online servers for PlayStation 2, PSP, and cross-play ports. Select a game below to enter its dedicated portal.</p></div></div>
-<section id="liveServerPanel" class="panel" aria-label="Live server status" style="margin-bottom:18px"><div class="result-head"><h2>Live Network Status</h2><span id="livePulse" class="badge online">Online</span></div><div id="liveServerMetrics" class="metric-grid"><div class="metric"><strong id="statOnlinePlayers">0</strong><span>Players Online</span></div><div class="metric"><strong id="statActiveMatches">0</strong><span>Active Matches</span></div><div class="metric"><strong id="statInGamePlayers">0</strong><span>In Mission</span></div><div class="metric"><strong id="statCompletedMatches">0</strong><span>Completed Matches</span></div></div></section>
-<section id="gamesHubPanel" class="panel" aria-label="Available Games" style="margin-bottom:18px"><div class="result-head"><h2>Available Games</h2><span id="gamesHubCount" class="badge online">6 Supported Modules</span></div><p class="small muted" style="margin-top:4px">Click any game below to open its dedicated player portal, live match browser, leaderboards, and account login.</p><div id="gamesHubGrid" class="game-grid"></div></section>
+<header class="mast"><div class="shell"><div class="brand"><div class="mark" aria-hidden="true"><span>OM</span></div><div><p class="eyebrow">PlayStation online network</p><h1>OpenMedius Player Portal</h1></div></div><div class="session"><button id="backToHubBtn" class="secondary hidden" type="button">All games</button><span id="sessionLabel" class="muted" aria-live="polite">Checking session…</span><button id="logout" class="secondary hidden" type="button">Sign out</button></div></div></header>
+<main class="shell"><div class="intro"><div><p id="portalEyebrow" class="eyebrow">Multiplayer hub</p><h2 id="portalHeroTitle" class="portal-focus" tabindex="-1">Choose your game</h2><p id="portalHeroDesc">Find your game, see live activity, and open its player portal.</p></div></div>
+<section id="gamesHubPanel" class="panel section-gap" aria-label="Games"><div class="result-head"><h2>Games</h2><span id="gamesHubCount" class="badge"></span></div><div id="gamesHubGrid" class="game-grid"></div></section>
+<section id="liveServerPanel" class="panel section-gap" aria-label="Native server status"><div class="result-head"><h2>Native network activity</h2><span id="livePulse" class="badge">Checking</span></div><div id="liveServerMetrics" class="metric-grid"><div class="metric"><strong id="statOnlinePlayers">—</strong><span>Players online</span></div><div class="metric"><strong id="statActiveMatches">—</strong><span>Active rooms</span></div><div class="metric"><strong id="statInGamePlayers">—</strong><span>In game</span></div><div class="metric"><strong id="statCompletedMatches">—</strong><span>Completed matches</span></div></div></section>
+<section id="uyaPanel" class="panel hidden" aria-label="UYA accounts and notices">
+<h2>UYA accounts</h2>
+<p>Use the same UYA account here and in either the NTSC-U/C or PAL game. UYA and Omega Strain accounts are separate.</p>
+<p id="uyaAccountState" class="muted" role="status"></p>
+<div id="uyaForms" class="cols hidden">
+<form id="uyaLoginForm"><h3>Sign in</h3><label>UYA username<input name="name" autocomplete="section-uya username" required maxlength="31"></label><label>Password<input name="password" type="password" autocomplete="section-uya current-password" required maxlength="31"></label><div class="actions"><button type="submit">Sign in to UYA</button></div><p id="uyaLoginMessage" class="message" role="status"></p></form>
+<form id="uyaRegisterForm"><h3>Create an account</h3><label>UYA username<input name="name" autocomplete="section-uya username" required maxlength="31"></label><label>Password<input name="password" type="password" autocomplete="section-uya new-password" required maxlength="31"></label><p class="hint">Use a unique password. Both fields allow 1-31 printable ASCII characters without leading or trailing spaces.</p><label class="check"><input name="accept" type="checkbox" required> I accept the UYA EULA below.</label><div class="actions"><button type="submit">Create UYA account</button></div><p id="uyaRegisterMessage" class="message" role="status"></p></form>
+</div>
+<p id="uyaMenuState" class="muted" role="status"></p>
+<div id="uyaMenuCopy" class="stack hidden">
+<div><h3 id="publicUyaEulaTitle">EULA</h3><div id="publicUyaEulaBody" class="policy-copy"></div></div>
+<div><h3 id="publicUyaNoticeTitle">Announcement</h3><div id="publicUyaNoticeBody" class="policy-copy"></div></div>
+</div></section>
 <div id="gameSubPortal" class="hidden">
-<section class="panel" style="margin-bottom:18px;border-color:var(--accent)"><div class="result-head"><h2 id="subGameTitle">Syphon Filter: The Omega Strain</h2><span id="subGameStatusBadge" class="badge online">Online</span></div><p id="subGameRegions" class="small muted" style="margin:4px 0 0">NTSC-U/C (10411) · PAL (10414) · KOR (10794)</p><div class="actions" style="margin-top:10px"><button id="backToHubBtn2" class="secondary" type="button">← Back to Available Games</button><span id="subGamePoolInfo" class="small muted"></span></div></section>
+<section class="panel section-gap"><div class="result-head"><h2>Game information</h2><span id="subGameStatusBadge" class="badge">Unknown</span></div><p id="subGameRegions" class="small muted"></p><div class="actions"><span id="subGamePoolInfo" class="small muted"></span></div></section>
 <p id="globalMessage" class="message" role="status" aria-live="polite"></p>
 <section id="auth" class="panel" aria-label="Account access"><div class="tabs" role="tablist" aria-label="Account access"><button id="loginTab" type="button" role="tab" aria-selected="true" aria-controls="loginPanel">Sign in</button><button id="registerTab" type="button" role="tab" aria-selected="false" aria-controls="registerPanel">Create account</button><button id="resetTab" type="button" role="tab" aria-selected="false" aria-controls="resetPanel">Reset password (MFA)</button></div>
 <div id="loginPanel" role="tabpanel" aria-labelledby="loginTab"><form id="loginForm"><label>Agent name<input name="name" autocomplete="username" required minlength="1" maxlength="31" pattern="[^\x00-\x1F\x7F-\xFF]+" title="1–31 printable ASCII characters; no leading or trailing space"></label><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="31"></label><label>Authenticator 6-digit MFA code (if enabled)<input id="loginTotp" name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="Optional unless MFA is enabled"></label><div class="actions"><button type="submit">Sign in</button></div><p id="loginMessage" class="message" role="status" aria-live="polite"></p></form></div>
@@ -51,6 +76,7 @@ main{padding-top:28px;padding-bottom:60px}.intro{display:flex;justify-content:sp
 constexpr std::string_view script = R"PORTAL('use strict';
 const $=id=>document.getElementById(id);
 const state={csrf:'',policy:null,mfaEnabled:false,pendingSecret:'',currentGame:'sfos',inHub:true,modules:[],players:{offset:0,q:'',total:0},cells:{offset:0,q:'',total:0},limit:25};
+const moduleStatus=status=>status==='online'?'Online':status==='maintenance'?'Maintenance':status==='disabled'?'Offline':'Status unknown';
 function fmtSecret(s){return String(s||'').replace(/(.{4})/g,'$1 ').trim();}
 function message(id,text,error=false){const el=$(id);el.textContent=text||'';el.className='message'+(text?(error?' error':' success'):'');}
 function node(tag,klass,text){const el=document.createElement(tag);if(klass)el.className=klass;if(text!==undefined)el.textContent=String(text);return el;}
@@ -59,79 +85,112 @@ function labelStatus(status){return status==='in_game'?'In game':status==='onlin
 function statusBadge(status){return node('span','badge '+(status==='online'||status==='in_game'?status:''),labelStatus(status));}
 function fmtDur(s){s=Number(s)||0;const m=Math.floor(s/60),sec=s%60;return m?`${m}m ${sec}s`:`${sec}s`;}
 function renderGamesHub(mods){
- if(Array.isArray(mods)&&mods.length)state.modules=mods;
+ if(Array.isArray(mods))state.modules=mods;
  const grid=$('gamesHubGrid');if(!grid)return;
+ const list=[...state.modules];
+ if(!list.length)list.push({id:'sfos',name:'Syphon Filter: The Omega Strain',platform_family:'PS2 / Cross-play'});
+ if(!list.some(m=>m.id==='rcuya'))list.push({id:'rcuya'});
+ const signature=JSON.stringify(list);
+ if(grid.dataset.signature===signature)return;
+ grid.dataset.signature=signature;
+ const focused=grid.contains(document.activeElement)?document.activeElement.dataset.game:'';
  clear(grid);
- const list=state.modules.length?state.modules:[{id:'sfos',name:'Syphon Filter: The Omega Strain',platform_family:'PS2 / Cross-Play',status:'online',pool_mode:'local',regions_label:'NTSC-U/C (10411) · PAL (10414) · KOR (10794)',online_players:0,active_matches:0}];
  $('gamesHubCount').textContent=list.length+' Game Module'+(list.length===1?'':'s');
  for(const m of list){
-  const card=node('div','game-card');
-  const topWrap=node('div','');
-  const head=node('div','game-card-top');
-  head.append(node('h3','',m.name||m.id));
-  const stClass=m.status==='online'?'online':(m.status==='maintenance'?'in_game':'');
-  const stLabel=m.status==='online'?'Online':(m.status==='maintenance'?'Maintenance':'Offline');
-  head.append(node('span','badge '+stClass,stLabel));
-  topWrap.append(head);
-  topWrap.append(node('p','small muted',m.regions_label||('Game ID: '+m.id)));
-  const meta=node('div','game-card-meta');
-  meta.append(node('span','badge',m.platform_family||'PS2'));
-  meta.append(node('span','badge',(m.online_players??0)+' Players'));
-  meta.append(node('span','badge',(m.active_matches??0)+' Active Rooms'));
-  if(m.pool_mode==='remote'&&m.pool_endpoint)meta.append(node('span','badge','Pool: '+m.pool_endpoint));
-  topWrap.append(meta);
-  card.append(topWrap);
-  const actions=node('div','actions');
-  const openBtn=node('button',m.status==='online'?'':'secondary',m.status==='disabled'?'Module Offline':'Open Game Portal →');
-  openBtn.type='button';
-  openBtn.disabled=(m.status==='disabled');
-  openBtn.addEventListener('click',()=>openGamePortal(m.id));
-  actions.append(openBtn);
-  card.append(actions);
-  grid.append(card);
+  const uya=m.id==='rcuya',card=node('article','game-card'),open=node('button','game-open');
+  open.type='button';open.dataset.game=m.id;
+  open.append(node('span','badge '+(m.status==='online'&&!uya?'online':m.status==='maintenance'&&!uya?'in_game':''),
+   uya?'Horizon / PS2':moduleStatus(m.status)),
+   node('span','game-title',uya?'Ratchet & Clank: Up Your Arsenal':m.name||m.id),
+   node('span','small muted',uya?'NTSC-U/C and PAL · Separate accounts':m.regions_label||m.platform_family||'PlayStation'));
+  if(!uya&&Number.isFinite(m.online_players)&&Number.isFinite(m.active_matches)){
+   open.append(node('span','small muted',`${m.online_players} online · ${m.active_matches} active rooms`));
+  }
+  open.append(node('span','game-link','Open player portal →'));
+  open.addEventListener('click',()=>openGamePortal(m.id,true));
+  card.append(open);grid.append(card);
+  if(focused===m.id)open.focus();
  }
 }
-function openGamePortal(gid){
+function openGamePortal(gid,focus=false){
  state.currentGame=gid||'sfos';
  state.inHub=false;
- const mod=state.modules.find(m=>m.id===state.currentGame)||{id:state.currentGame,name:'Syphon Filter: The Omega Strain',status:'online',regions_label:'NTSC-U/C (10411) · PAL (10414) · KOR (10794)',pool_mode:'local'};
+ const mod=state.modules.find(m=>m.id===state.currentGame)||{id:state.currentGame,name:'Syphon Filter: The Omega Strain'};
  $('gamesHubPanel').classList.add('hidden');
- $('gameSubPortal').classList.remove('hidden');
  $('backToHubBtn').classList.remove('hidden');
- $('subGameTitle').textContent=mod.name||mod.id;
+ const uya=state.currentGame==='rcuya';
+ $('gameSubPortal').classList.toggle('hidden',uya);
+ $('uyaPanel').classList.toggle('hidden',!uya);
+ $('liveServerPanel').classList.add('hidden');
+ if(focus)$('portalHeroTitle').focus();
+ if(uya){
+  $('portalEyebrow').textContent='PS2 // Horizon';
+  $('portalHeroTitle').textContent='Up Your Arsenal';
+  $('portalHeroDesc').textContent='Create or sign in to your console account and read the latest notices.';
+  loadUyaMenu();
+  return;
+ }
  $('subGameRegions').textContent=mod.regions_label||'';
  const stClass=mod.status==='online'?'online':(mod.status==='maintenance'?'in_game':'');
  $('subGameStatusBadge').className='badge '+stClass;
- $('subGameStatusBadge').textContent=mod.status==='online'?'Online':(mod.status==='maintenance'?'Maintenance':'Offline');
- $('subGamePoolInfo').textContent=(mod.pool_mode==='remote'&&mod.pool_endpoint)?('Pooled Server Node: '+mod.pool_endpoint):'Hosted on Local OpenMedius Node';
+ $('subGameStatusBadge').textContent=moduleStatus(mod.status);
+ $('subGamePoolInfo').textContent=mod.pool_mode==='remote'&&mod.pool_endpoint?'Listed pool endpoint: '+mod.pool_endpoint:'';
  $('portalEyebrow').textContent=(mod.platform_family||'PS2')+' // Game Portal';
  $('portalHeroTitle').textContent=mod.name||mod.id;
- $('portalHeroDesc').textContent='Sign in or register an account for '+(mod.name||mod.id)+', view live rooms, and browse leaderboards.';
+ $('portalHeroDesc').textContent='Manage your account, view live rooms, and find players.';
+ if(focus&&state.account&&state.account.game_id!=='rcuya')loadActivity();
 }
 function showAllGamesHub(){
  state.inHub=true;
  $('gamesHubPanel').classList.remove('hidden');
  $('gameSubPortal').classList.add('hidden');
+ $('uyaPanel').classList.add('hidden');
+ $('liveServerPanel').classList.remove('hidden');
  $('backToHubBtn').classList.add('hidden');
- $('portalEyebrow').textContent='Multi-Game Medius Server Hub';
- $('portalHeroTitle').textContent='Welcome to OpenMedius';
- $('portalHeroDesc').textContent='Open-source emulated online servers for PlayStation 2, PSP, and cross-play ports. Select a game below to enter its dedicated portal.';
+ $('portalEyebrow').textContent='Multiplayer hub';
+ $('portalHeroTitle').textContent='Choose your game';
+ $('portalHeroDesc').textContent='Find your game, see live activity, and open its player portal.';
+ $('portalHeroTitle').focus();
 }
-function renderServerCounts(srv,mods){if(mods)renderGamesHub(mods);if(!srv)return;$('statOnlinePlayers').textContent=String(srv.online_players??0);$('statActiveMatches').textContent=String(srv.active_matches??0);$('statInGamePlayers').textContent=String(srv.in_game_players??0);$('statCompletedMatches').textContent=String(srv.completed_matches??0);}
+function renderServerCounts(srv,mods){if(mods)renderGamesHub(mods);$('livePulse').textContent=srv?'Reporting':'Unavailable';$('livePulse').className='badge'+(srv?' online':'');for(const [id,key] of [['statOnlinePlayers','online_players'],['statActiveMatches','active_matches'],['statInGamePlayers','in_game_players'],['statCompletedMatches','completed_matches']])$(id).textContent=String(srv?.[key]??'—');}
 async function refreshAnonymousSession(){try{const r=await fetch('/api/session',{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json','X-Omega-Player':'1'}});if(r.ok){const data=await r.json();state.csrf=data.csrf||'';renderServerCounts(data.server,data.modules);}}catch{state.csrf='';}}
 async function api(path,options={}){const headers={'Accept':'application/json','X-Omega-Player':'1',...(options.headers||{})};if(options.body!==undefined)headers['Content-Type']='application/x-www-form-urlencoded';if(options.method&&options.method!=='GET')headers['X-CSRF-Token']=state.csrf;
  let response;try{response=await fetch(path,{credentials:'same-origin',cache:'no-store',...options,body:options.body===undefined?undefined:new URLSearchParams(options.body),headers});}catch{throw new Error('Network unavailable. Try again.');}
  let data={};try{data=await response.json();}catch{if(response.ok)throw new Error('The server returned an unreadable response.');}
  if(response.status===401){showSignedOut();if(path!=='/api/session')await refreshAnonymousSession();throw new Error('Your session ended. Sign in again.');}
  if(!response.ok)throw new Error(typeof data.error==='string'?data.error:'Request failed ('+response.status+').');return data;}
+async function loadUyaMenu(){
+ state.uyaPolicy='';
+ renderUyaAccount();
+ $('uyaMenuState').textContent='Loading UYA menu…';
+ $('uyaMenuCopy').classList.add('hidden');
+ try{
+  const menu=await api('/api/uya/menu');
+  $('publicUyaEulaTitle').textContent=menu.UyaEulaTitle||'EULA';
+  $('publicUyaEulaBody').textContent=menu.UyaEulaBody;
+  $('publicUyaNoticeTitle').textContent=menu.UyaAnnouncementTitle||'Announcement';
+  $('publicUyaNoticeBody').textContent=menu.UyaAnnouncementBody;
+  state.uyaPolicy=menu.auth_available?menu.uya_policy:'';
+  $('uyaRegisterForm').elements.accept.checked=false;
+  $('uyaMenuCopy').classList.remove('hidden');
+  $('uyaMenuState').textContent='';
+ }catch(e){$('uyaMenuState').textContent=/^not found$/i.test(e.message)?'UYA menu is not published on this endpoint yet.':e.message;}
+ renderUyaAccount();
+}
 function busy(form,on){for(const el of form.elements)el.disabled=on;}
+function renderUyaAccount(){
+ const account=state.account?.game_id==='rcuya'?state.account:null;
+ $('uyaForms').classList.toggle('hidden',Boolean(account)||!state.uyaPolicy);
+ $('uyaAccountState').textContent=account?'Signed in to UYA as '+account.name:
+  state.uyaPolicy?'':'Web account access is currently unavailable. You can still sign in from the game.';
+}
 function renderMfa(){
  $('mfaStatus').textContent=state.mfaEnabled?'Authenticator App MFA is active on your account. You can use it when signing in on the web and to reset your password if forgotten.':'Enable an Authenticator App (Google Authenticator, Microsoft Authenticator, Authy, 1Password) to protect your web login and allow self-service password resets.';
  $('mfaSetupBox').classList.toggle('hidden',state.mfaEnabled);
  $('mfaDisableForm').classList.toggle('hidden',!state.mfaEnabled);
 }
-function showSignedOut(){state.csrf=state.csrf||'';$('auth').classList.remove('hidden');$('dashboard').classList.add('hidden');$('logout').classList.add('hidden');$('sessionLabel').textContent='Not signed in';}
-function showSignedIn(account){state.mfaEnabled=Boolean(account?.mfa_enabled);renderMfa();$('auth').classList.add('hidden');$('dashboard').classList.remove('hidden');$('logout').classList.remove('hidden');$('sessionLabel').textContent='Signed in as '+(account?.name||'agent');}
+function showSignedOut(){state.account=null;state.csrf=state.csrf||'';$('auth').classList.remove('hidden');$('dashboard').classList.add('hidden');$('logout').classList.add('hidden');$('sessionLabel').textContent='Not signed in';renderUyaAccount();}
+function showSignedIn(account){const uya=account?.game_id==='rcuya';state.account=account;state.mfaEnabled=Boolean(account?.mfa_enabled);renderMfa();$('auth').classList.toggle('hidden',!uya);$('dashboard').classList.toggle('hidden',uya);$('logout').classList.remove('hidden');$('sessionLabel').textContent=(uya?'UYA: ':'Signed in as ')+(account?.name||'agent');renderUyaAccount();}
 function tab(which){
  for(const [k,t,p] of [['login','loginTab','loginPanel'],['register','registerTab','registerPanel'],['reset','resetTab','resetPanel']]){
   $(t).setAttribute('aria-selected',String(which===k));
@@ -148,11 +207,15 @@ function cellLine(c){const card=node('div','result');card.append(node('h3','',c.
 async function loadMe(){const p=await api('/api/me');const me=$('me');clear(me);me.append(node('strong','',p.name||'Unnamed agent'),' ',statusBadge(p.status));me.append(node('p','small muted',p.cell?'Cell: '+p.cell.name:'No Cell'));const box=$('myStats');clear(box);if(p.stats)for(const [k,v] of [['Rank',p.stats.rank],['Games',p.stats.games],['Kills',p.stats.kills],['Deaths',p.stats.deaths],['Accuracy',p.stats.accuracy]])metric(box,k,v);else box.append(node('p','muted','No stats reported yet.'));}
 async function openPlayer(id){const panel=$('detailPanel');panel.classList.remove('hidden');const target=$('detail');clear(target);target.append(node('p','muted','Loading agent…'));panel.scrollIntoView({block:'start'});try{const p=await api('/api/player?id='+encodeURIComponent(id));clear(target);const head=node('div','result-head');head.append(node('h3','',p.name||'Unnamed agent'),statusBadge(p.status));target.append(head,node('p','muted',p.cell?'Cell: '+p.cell.name:'No Cell'));stats(target,p.stats);}catch(e){clear(target);target.append(node('p','message error',e.message));}}
 async function loadList(kind){const s=state[kind],out=$(kind+'Results'),page=$(kind+'Page');clear(out);out.append(node('p','muted','Loading…'));const query=new URLSearchParams({offset:String(s.offset),limit:String(state.limit),q:s.q});try{const data=await api('/api/'+kind+'?'+query);s.total=Number(data.total)||0;s.offset=Number(data.offset)||0;const rows=Array.isArray(data[kind])?data[kind]:[];clear(out);if(!rows.length)out.append(node('div','empty',kind==='players'?'No players found.':'No Cells found.'));else for(const row of rows)out.append(kind==='players'?playerLine(row):cellLine(row));page.textContent=s.total?`${s.offset+1}–${Math.min(s.offset+rows.length,s.total)} of ${s.total}`:'0 results';$(kind+'Prev').disabled=s.offset===0;$(kind+'Next').disabled=s.offset+rows.length>=s.total;}catch(e){clear(out);out.append(node('p','message error',e.message));page.textContent='';$(kind+'Prev').disabled=true;$(kind+'Next').disabled=true;}}
-async function loadActivity(){
+)PORTAL";
+
+constexpr std::string_view activity_script = R"PORTAL(async function loadActivity(){
  const gamesOut=$('liveGamesList'),resOut=$('recentMissionsList');
+ const module=state.currentGame;
  try{
   const data=await api('/api/activity');
-  const games=Array.isArray(data.games)?data.games:[];
+  if(module!==state.currentGame)return;
+  const games=(Array.isArray(data.games)?data.games:[]).filter(g=>g.game_id===module);
   $('liveGamesBadge').textContent=games.length+' active';
   $('liveGamesBadge').className='badge'+(games.length?' online':'');
   clear(gamesOut);
@@ -204,9 +267,9 @@ async function loadActivity(){
    }
    gamesOut.append(card);
   }
-  const results=Array.isArray(data.results)?data.results:[];
+  const results=module==='sfos'&&Array.isArray(data.results)?data.results:[];
   clear(resOut);
-  if(!results.length)resOut.append(node('div','empty','No completed missions recorded yet.'));
+  if(!results.length)resOut.append(node('div','empty',module==='sfos'?'No completed missions recorded yet.':'Mission reports are not available for this game.'));
   else for(const r of results){
    const card=node('div','result'),head=node('div','result-head');
    const endedStr=r.ended?new Date(r.ended*1000).toLocaleString():'Recently';
@@ -225,18 +288,41 @@ async function loadActivity(){
    resOut.append(card);
   }
  }catch(e){
+  if(module!==state.currentGame)return;
   clear(gamesOut);gamesOut.append(node('p','message error',e.message));
  }
 }
 async function loadDashboard(){const jobs=[loadMe(),loadActivity(),loadList('players'),loadList('cells')];const results=await Promise.allSettled(jobs);if(results[0].status==='rejected')message('globalMessage',results[0].reason.message,true);}
-async function session(){try{const data=await api('/api/session');state.csrf=data.csrf||'';renderServerCounts(data.server,data.modules);if(data.authenticated){showSignedIn(data.account);if(state.inHub)openGamePortal(data.account?.game_id||'sfos');await loadDashboard();}else showSignedOut();}catch(e){showSignedOut();message('globalMessage',e.message,true);}}
-setInterval(async()=>{try{const r=await fetch('/api/session',{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json','X-Omega-Player':'1'}});if(r.ok){const d=await r.json();renderServerCounts(d.server,d.modules);if(d.authenticated&&!$('dashboard').classList.contains('hidden'))loadActivity();}}catch{}},10000);
+async function session(){try{const data=await api('/api/session');state.csrf=data.csrf||'';renderServerCounts(data.server,data.modules);if(data.authenticated){showSignedIn(data.account);if(state.inHub)openGamePortal(data.account?.game_id||'sfos');if(data.account?.game_id!=='rcuya')await loadDashboard();}else showSignedOut();}catch(e){showSignedOut();renderServerCounts();message('globalMessage',e.message,true);}}
+setInterval(async()=>{try{const r=await fetch('/api/session',{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json','X-Omega-Player':'1'}});if(!r.ok){renderServerCounts();return;}const d=await r.json();renderServerCounts(d.server,d.modules);if(d.authenticated&&d.account?.game_id!=='rcuya'&&!state.inHub&&state.currentGame!=='rcuya')loadActivity();}catch{renderServerCounts();}},10000);
 function formData(form){return new FormData(form);}
 $('backToHubBtn').addEventListener('click',showAllGamesHub);
-$('backToHubBtn2').addEventListener('click',showAllGamesHub);
 $('loginTab').addEventListener('click',()=>tab('login'));$('registerTab').addEventListener('click',()=>tab('register'));$('resetTab').addEventListener('click',()=>tab('reset'));
 $('loginForm').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget,d=formData(f),name=String(d.get('name')||''),password=String(d.get('password')||''),totp=String(d.get('totp')||'').trim();if(!validAccount(name,password)){message('loginMessage','Use a printable ASCII name and a password of 1–31 characters.',true);return;}busy(f,true);message('loginMessage','');try{await api('/api/login',{method:'POST',body:{name,password,totp,game_id:state.currentGame}});f.reset();await session();}catch(x){message('loginMessage',x.message,true);}finally{busy(f,false);}});
 $('registerForm').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget,d=formData(f),name=String(d.get('name')||''),password=String(d.get('password')||'');if(!validAccount(name,password)){message('registerMessage','Use a printable ASCII name and a password of 1–31 characters.',true);return;}if(!state.policy){message('registerMessage','Wait for the current policy to load.',true);return;}busy(f,true);message('registerMessage','');try{await api('/api/register',{method:'POST',body:{name,password,policy_version:state.policy.version,accept:'yes',game_id:state.currentGame}});f.reset();tab('login');message('loginMessage','Account created. Sign in to continue.');}catch(x){message('registerMessage',x.message,true);}finally{busy(f,false);}});
+for(const mode of ['Login','Register']){
+ $('uya'+mode+'Form').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const f=e.currentTarget,d=formData(f),msg='uya'+mode+'Message',register=mode==='Register';
+  const body={game_id:'rcuya',name:d.get('name'),password:d.get('password')};
+  if(!validAccount(body.name,body.password)||body.password!==body.password.trim()||!/^[\x20-\x7e]+$/.test(body.password)){
+   message(msg,'Use 1-31 printable ASCII characters without leading or trailing spaces.',true);return;
+  }
+  if(register){body.accept=d.has('accept')?'yes':'no';body.uya_policy=state.uyaPolicy;}
+  busy(f,true);message(msg,'');
+  try{
+   await api(register?'/api/register':'/api/login',{method:'POST',body});
+   f.reset();
+   if(register){
+    $('uyaLoginForm').elements.name.value=body.name;
+    message(msg,'Account created. Sign in here or use these credentials in the game.');
+   }else await session();
+  }catch(x){
+   message(msg,x.message,true);
+   if(register&&x.message.includes('current UYA EULA'))await loadUyaMenu();
+  }finally{busy(f,false);}
+ });
+}
 $('resetForm').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget,d=formData(f),name=String(d.get('name')||'').trim(),totp=String(d.get('totp')||'').trim(),password=String(d.get('password')||'');if(!validAccount(name,password)||!totp){message('resetMessage','Enter your agent name, 6-digit MFA code, and a new password of 1–31 characters.',true);return;}busy(f,true);message('resetMessage','');try{await api('/api/reset-password-mfa',{method:'POST',body:{name,password,totp}});f.reset();tab('login');message('loginMessage','Password reset complete. Sign in with your new password.');}catch(x){message('resetMessage',x.message,true);}finally{busy(f,false);}});
 $('mfaStartBtn').addEventListener('click',async()=>{message('mfaMessage','');try{const r=await api('/api/mfa',{method:'POST',body:{operation:'setup'}});state.pendingSecret=r.secret||'';$('mfaQrPath').setAttribute('d',r.qr_path||'');$('mfaSecretText').textContent=fmtSecret(state.pendingSecret);$('mfaUriText').textContent=r.uri||'';$('mfaEnrollStep').classList.remove('hidden');$('mfaEnableCode').focus();}catch(x){message('mfaMessage',x.message,true);}});
 $('mfaEnableForm').addEventListener('submit',async e=>{e.preventDefault();message('mfaMessage','');try{await api('/api/mfa',{method:'POST',body:{operation:'enable',secret:state.pendingSecret,code:$('mfaEnableCode').value.trim()}});state.mfaEnabled=true;state.pendingSecret='';$('mfaEnableCode').value='';$('mfaEnrollStep').classList.add('hidden');renderMfa();message('mfaMessage','Authenticator App MFA enabled.');}catch(x){message('mfaMessage',x.message,true);}});
@@ -245,6 +331,7 @@ function validAccount(name,password){return name.length>=1&&name.length<=31&&nam
 $('logout').addEventListener('click',async()=>{const b=$('logout');b.disabled=true;try{await api('/api/logout',{method:'POST',body:{}});await session();message('globalMessage','Signed out.');}catch(e){message('globalMessage',e.message,true);}finally{b.disabled=false;}});
 for(const kind of ['players','cells']){$(kind+'Form').addEventListener('submit',e=>{e.preventDefault();state[kind].q=$(kind+'Query').value.trim();state[kind].offset=0;loadList(kind);});$(kind+'Prev').addEventListener('click',()=>{state[kind].offset=Math.max(0,state[kind].offset-state.limit);loadList(kind);});$(kind+'Next').addEventListener('click',()=>{state[kind].offset+=state.limit;loadList(kind);});}
 $('detailClose').addEventListener('click',()=>{$('detailPanel').classList.add('hidden');$('detail').replaceChildren();});
+renderGamesHub();
 session();
 </script></body></html>)PORTAL";
 
@@ -259,9 +346,10 @@ std::string player_portal_page(std::string_view nonce) {
               (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_' || c == '='))
             throw std::invalid_argument("player portal: invalid CSP nonce");
     std::string out;
-    out.reserve(head.size() + script.size());
+    out.reserve(head.size() + script.size() + activity_script.size());
     out.append(head);
     out.append(script);
+    out.append(activity_script);
     const std::string mark = "{{NONCE}}";
     for (std::size_t at = out.find(mark); at != std::string::npos; at = out.find(mark, at + nonce.size()))
         out.replace(at, mark.size(), nonce);

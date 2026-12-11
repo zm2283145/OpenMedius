@@ -3,6 +3,8 @@
 
 #include "online_hash.hpp"
 #include "online_stats.hpp"
+#include "online_web_uya.hpp"
+#include "online_web_uya_auth.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -218,6 +220,7 @@ bool HttpParser::parse_head(std::string_view head) {
 std::string_view http_reason(int status) {
     switch (status) {
     case 200: return "OK";
+    case 202: return "Accepted";
     case 400: return "Bad Request";
     case 401: return "Unauthorized";
     case 403: return "Forbidden";
@@ -550,8 +553,12 @@ WebAdmin::Session* WebAdmin::session_of(const HttpRequest& req) {
     }
     if (it->second.account_id) {
         const auto* a = server_ ? server_->accounts_view().find(it->second.account_id) : nullptr;
-        if (!a || (!a->admin && !a->moderator) || a->banned_at(now)) { sessions_.erase(it); return nullptr; }
-        it->second.role = a->admin ? "admin" : "moderator";
+        if (!a || (!a->admin && !a->moderator && a->mod_games.empty()) || a->banned_at(now)) {
+            sessions_.erase(it);
+            return nullptr;
+        }
+        it->second.role = a->admin ? "admin" : (a->moderator ? "moderator" : "game_moderator");
+        it->second.mod_games = it->second.role == "game_moderator" ? a->mod_games : std::set<std::string>{};
     }
     it->second.last = now;
     return &it->second;
@@ -630,6 +637,7 @@ void WebAdmin::handle(const HttpRequest& req, std::uint32_t peer_ip, std::functi
             Session s;
             s.who = r.who;
             s.role = r.role.empty() ? "admin" : r.role;
+            if (s.role == "game_moderator") s.mod_games = std::move(r.mod_games);
             bool mfa_enabled = false;
             if (!name.empty()) {
                 if (const auto* a = server_->accounts_view().find(r.who)) {
@@ -680,7 +688,7 @@ void WebAdmin::handle(const HttpRequest& req, std::uint32_t peer_ip, std::functi
     }
     if (req.path == "/api/status") {
         if (!get) return respond(error_json(405, "GET expected"));
-        return respond(json_response(200, status_json()));
+        return respond(json_response(200, status_json(s->role == "admin", s->mod_games)));
     }
     if (req.path == "/api/accounts") {
         if (!get) return respond(error_json(405, "GET expected"));
@@ -691,18 +699,21 @@ void WebAdmin::handle(const HttpRequest& req, std::uint32_t peer_ip, std::functi
             const auto it = q.find(key);
             return it == q.end() ? std::string() : it->second;
         };
-        const std::string search = std::string(trim(value("q")));
+        const std::string search = std::string(trim(value("q"))), game = value("game");
+        if (!s->mod_games.empty() && !game.empty() && !s->mod_games.contains(game))
+            return respond(error_json(403, "game is outside your moderator scope"));
         const std::string page_text = value("page"), limit_text = value("limit");
-        if (search.size() > 64 || (!page_text.empty() && (!all_digits(page_text) || page_text.size() > 7)) ||
+        if (search.size() > 64 || game.size() > 24 || (!page_text.empty() && (!all_digits(page_text) || page_text.size() > 7)) ||
             (!limit_text.empty() && (!all_digits(limit_text) || limit_text.size() > 2)))
             return respond(error_json(400, "bad account query"));
         const std::size_t page = page_text.empty() ? 0 : static_cast<std::size_t>(std::strtoul(page_text.c_str(), nullptr, 10));
         const std::size_t limit = limit_text.empty() ? 25 : static_cast<std::size_t>(std::strtoul(limit_text.c_str(), nullptr, 10));
         if (page > 1000000 || limit < 1 || limit > 50) return respond(error_json(400, "bad account page or limit"));
-        return respond(json_response(200, accounts_json(search, page, limit)));
+        return respond(json_response(200, accounts_json(search, game, page, limit, s->mod_games)));
     }
     if (req.path == "/api/log") {
         if (!get) return respond(error_json(405, "GET expected"));
+        if (!s->mod_games.empty()) return respond(error_json(403, "server logs require a global staff role"));
         bool ok = true;
         const auto q = parse_form(req.query, &ok);
         std::uint64_t after = 0;
@@ -762,11 +773,116 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
         *status = 403;
         return why;
     };
+    const auto native_game = [&](std::string_view game) {
+        return !game.empty() && game != "rcuya" && server_->find_game_module(game);
+    };
+    if (!s.mod_games.empty()) {
+        if (act == "close" || act == "game_chat") {
+            const auto world = field("world");
+            if (world.empty() || world.size() > 9 || !all_digits(world)) return bad("valid world ID required");
+            const auto room = server_->games().find(static_cast<std::uint32_t>(std::strtoul(world.c_str(), nullptr, 10)));
+            if (room == server_->games().end() ||
+                !s.mod_games.contains(server_->game_id_for_app(room->second.app_id)))
+                return forbidden("room is outside your moderator scope");
+        } else if (act == "kick" || act == "message") {
+            const auto* target = server_->accounts_view().find(name);
+            if (!target || target->admin || target->moderator) return forbidden("target is outside your moderator scope");
+            bool found = false;
+            for (const auto& player : server_->admin_sessions()) {
+                if (player.account_id != target->id) continue;
+                if (!s.mod_games.contains(player.game_id)) return forbidden("target is outside your moderator scope");
+                found = true;
+            }
+            if (!found) return forbidden("target is outside your moderator scope");
+        } else if (act != "mfa_setup" && act != "mfa_enable" && act != "mfa_disable") {
+            return forbidden("action requires a global staff role");
+        }
+    }
     if (!is_admin && (act == "delete_account" || act == "shutdown" || act == "restart" || act == "cancel" ||
                       act == "dnas" || act == "policy_text" || act == "policy_announcement" ||
                       act == "discord" || act == "set_role" || act == "clear_mfa" ||
-                      act == "game_module" || act == "user_game" || act == "mod_game")) {
+                      act == "game_module" || act == "user_game" || act == "mod_game" ||
+                      act == "uya_menu" || act == "uya_reset_stale" || act == "uya_kick" ||
+                      act == "uya_message" || act == "uya_close_game")) {
         return forbidden(act + ": admin role required");
+    }
+    if (act == "uya_menu" || act == "uya_reset_stale" || act == "uya_kick" ||
+        act == "uya_message" || act == "uya_close_game") {
+        namespace uya = web_uya;
+        const auto dir = uya::directory();
+        auto unavailable = [&](const char* why) {
+            *status = 503;
+            return why;
+        };
+        if (!uya::local_directory(dir)) return unavailable("UYA control storage is unavailable.");
+        if (act == "uya_menu") {
+            const auto part = field("part"), title = field("title"), body = field("body");
+            if ((part != "eula" && part != "announcement") || !form.count("title") || !form.count("body"))
+                return bad("Expected a UYA menu part, title and body.");
+            const bool eula = part == "eula";
+            if (!uya::valid_pair(title, body, eula))
+                return bad("Use printable ASCII, with line breaks only in the body. The title, separator and body must fit " +
+                           std::string(eula ? "255" : "998") + " bytes.");
+            auto menu = uya::load_menu(dir);
+            if (!menu) return unavailable("UYA menu file cannot be read. No changes were made.");
+            try {
+                uya::write_menu(dir, *menu, eula ? 0 : 2, title, body);
+            } catch (const std::runtime_error&) {
+                return unavailable("UYA menu could not be saved.");
+            }
+            if (log_) log_("web:" + who + " saved UYA " + part);
+            *ok = true;
+            return "Saved UYA " + part + ". Horizon reads it on the next menu request.";
+        }
+        const auto snapshot = uya::load_snapshot(dir);
+        if (!snapshot) return unavailable("UYA connection snapshot is unavailable or too old.");
+        if (act == "uya_close_game") {
+            const auto wid = uya::account_id(field("world_id"));
+            if (!wid) return bad("Expected a positive decimal Horizon world ID.");
+            const auto git = std::find_if(snapshot->games.begin(), snapshot->games.end(),
+                                          [&](const auto& g) { return g.world_id == *wid; });
+            if (git == snapshot->games.end()) return bad("No open UYA match with that world ID in the current snapshot.");
+            if (!uya::write_control_request(dir, *wid, ".close")) return unavailable("Could not queue the UYA match close request.");
+            if (log_) log_("web:" + who + " queued UYA match close for world " + std::to_string(*wid));
+            *ok = true;
+            *status = 202;
+            return "Match close queued for UYA world " + std::to_string(*wid) + ".";
+        }
+        const auto account = uya::account_id(field("account_id"));
+        if (!account) return bad("Expected a positive decimal Horizon account ID.");
+        const auto player = std::find_if(snapshot->players.begin(), snapshot->players.end(),
+                                         [&](const auto& p) { return p.id == *account; });
+        if (player == snapshot->players.end())
+            return bad("Only a player in the current Horizon snapshot can be targeted.");
+        if (act == "uya_kick") {
+            const std::string reason = std::string(trim(field("reason")));
+            if (!uya::write_control_request(dir, *account, ".kick", reason))
+                return unavailable("Could not queue the UYA kick request.");
+            if (log_) log_("web:" + who + " queued UYA kick for account " + std::to_string(*account));
+            *ok = true;
+            *status = 202;
+            return "Disconnect queued for UYA player " + player->name + ".";
+        }
+        if (act == "uya_message") {
+            const std::string text = std::string(trim(field("text")));
+            if (text.empty() || text.size() > 200) return bad("Enter a printable ASCII message up to 200 characters.");
+            if (player->stale) return bad("Cannot send an in-game message to a stale session.");
+            if (!uya::write_control_request(dir, *account, ".msg", text))
+                return unavailable("Could not queue the UYA message.");
+            if (log_) log_("web:" + who + " queued UYA message for account " + std::to_string(*account));
+            *ok = true;
+            *status = 202;
+            return "Message queued for UYA player " + player->name + ".";
+        }
+        if (!player->stale)
+            return bad("Only a stale connection in the current Horizon snapshot can be reset.");
+        const auto reset = uya::queue_reset(dir, *account);
+        if (reset == uya::Reset::failed) return unavailable("Could not queue the UYA reset request.");
+        if (reset == uya::Reset::queued && log_) log_("web:" + who + " queued UYA stale reset for account " + std::to_string(*account));
+        *ok = true;
+        *status = 202;
+        return reset == uya::Reset::pending ? "A reset request is already queued. Horizon still needs to verify it."
+                                          : "Reset request queued. Horizon will check the connection again before acting.";
     }
     if (act == "create_account") {
         const std::string password = field("password");
@@ -778,6 +894,9 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             return bad("create_account: valid name (1..31 chars) and password (1..64 chars, no spaces) expected");
         if (role != "player" && role != "moderator" && role != "admin" && !is_game_mod)
             return bad("create_account: role must be player, moderator, admin, or mod:<game_id>");
+        if ((!game_id.empty() && game_id != "all" && !native_game(game_id)) ||
+            (is_game_mod && !native_game(role.substr(4))))
+            return bad("select a current native game module");
         if (!is_admin && role != "player")
             return forbidden("create_account: moderators can only create player accounts");
         const std::string out = server_->admin_command("create " + name + " " + password, "web:" + who);
@@ -814,33 +933,21 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
         if (!is_admin && (target->admin || target->moderator) && !same_account_name(target->name, who))
             return forbidden("set_password: moderators can only reset player passwords (or their own)");
         line = "password " + name + " " + password;
-    } else if (act == "set_role") {
-        const std::string role = lower(trim(field("role")));
+    } else if (act == "set_role" || act == "mod_game") {
+        std::string role = act == "mod_game" ? "game_moderator" : lower(trim(field("role")));
+        std::string game = lower(trim(field("game_id")));
+        if (role.starts_with("mod:")) { game = role.substr(4); role = "game_moderator"; }
+        if (act == "mod_game" && (game == "none" || game == "clear")) role = "player";
         if (!valid_player_name(name)) return bad("set_role: valid name expected");
-        const Account* target = server_->accounts_view().find(name);
-        if (!target) return bad("set_role: no account '" + name + "'");
-        if (role == "admin") {
-            server_->admin_command("modgame " + name + " clear", "web:" + who);
-            line = "admin " + name + " on";
-        } else if (role == "moderator") {
-            server_->admin_command("modgame " + name + " clear", "web:" + who);
-            line = "moderator " + name + " on";
-        } else if (role.rfind("mod:", 0) == 0 && role.size() > 4) {
-            if (target->admin) server_->admin_command("admin " + name + " off", "web:" + who);
-            if (target->moderator) server_->admin_command("moderator " + name + " off", "web:" + who);
-            line = "modgame " + name + " " + role.substr(4);
-        } else if (role == "player") {
-            server_->admin_command("modgame " + name + " clear", "web:" + who);
-            line = std::string(target->admin ? "admin " : "moderator ") + name + " off";
-        } else return bad("set_role: role must be player, moderator, admin, or mod:<game_id>");
+        std::string failure;
+        if (!server_->set_account_staff_role(name, role, game, "web:" + who, failure)) return bad(failure);
+        *ok = true;
+        return "Saved role for " + name + (role == "game_moderator" ? " (" + game + " only)." : ".");
     } else if (act == "user_game") {
         const std::string gid = lower(trim(field("game_id")));
-        if (!valid_player_name(name) || gid.empty()) return bad("user_game: valid name and game_id expected");
+        if (!valid_player_name(name) || (gid != "all" && !native_game(gid)))
+            return bad("select a valid account and native game module");
         line = "usergame " + name + " " + gid;
-    } else if (act == "mod_game") {
-        const std::string gid = lower(trim(field("game_id")));
-        if (!valid_player_name(name) || gid.empty()) return bad("mod_game: valid name and game_id expected");
-        line = "modgame " + name + " " + gid;
     } else if (act == "game_module") {
         const std::string op = lower(trim(field("operation")));
         const std::string gid = lower(trim(field("game_id")));
@@ -861,6 +968,7 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             const std::string sep = std::string(trim(field("separate_users")));
             line = "gamemodule separate_users " + gid + " " + (sep == "0" || sep == "false" || sep == "off" ? "0" : "1");
         } else if (op == "set_webhook") {
+            if (gid != "sfos") return bad("Only the Omega Strain module supports a match webhook.");
             const std::string url = std::string(trim(field("url")));
             line = "gamemodule webhook " + gid + " " + (url.empty() ? "clear" : url);
         } else if (op == "add") {
@@ -1031,21 +1139,31 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             return bad("announcement: add, set, del or clear expected");
         }
     } else if (act == "discord") {
+        const std::string gid = field("game_id").empty() ? std::string("sfos") : std::string(trim(field("game_id")));
+        if (!server_->find_game_module(gid))
+            return bad("discord: unknown game module '" + one_line(gid, 32) + "'");
+        const std::string mod_pfx = (gid == "sfos") ? std::string("discord ") : ("discord mod " + gid + " ");
         const std::string op = std::string(trim(field("operation")));
-        if (op == "set") {
+        if (op == "set" || op == "add") {
             const std::string url = std::string(trim(field("url")));
-            if (!valid_discord_webhook_url(url))
+            const auto parsed_urls = parse_discord_webhook_list(url);
+            if (parsed_urls.empty())
                 return bad("discord: valid https://discord.com/api/webhooks/<id>/<token> URL expected");
-            line = "discord set " + url;
+            line = mod_pfx + op + " " + join_discord_webhook_list(parsed_urls);
+        } else if (op == "remove") {
+            const std::string target = std::string(trim(field("url").empty() ? field("index") : field("url")));
+            if (target.empty())
+                return bad("discord: webhook URL or index expected");
+            line = mod_pfx + "remove " + target;
         } else if (op == "clear") {
-            line = "discord clear";
+            line = mod_pfx + "clear";
         } else if (op == "test") {
             const std::string spec = std::string(trim(field("spec")));
             if (!spec.empty()) {
                 ServerConfig::DiscordCardConfig parsed;
-                if (!parse_discord_card_config(spec, parsed))
+                if (!parse_module_discord_card_config(gid, spec, parsed))
                     return bad("discord: valid card layout specification expected");
-                server_->admin_command("discord card " + format_discord_card_config(parsed), "web:" + who);
+                server_->admin_command(mod_pfx + "card " + format_discord_card_config(parsed), "web:" + who);
             }
             const std::string pst = std::string(trim(field("preview_state")));
             const std::string preg = std::string(trim(field("preview_region")));
@@ -1053,20 +1171,20 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             const std::string pflt = std::string(trim(field("preview_filter")));
             if (!pst.empty() && (pst == "open" || pst == "full" || pst == "progress" || pst == "in_progress" || pst == "ended") &&
                 (preg == "us" || preg == "pal" || preg == "jp") && all_digits(pmis)) {
-                line = "discord test " + pst + " " + preg + " " + pmis + (all_digits(pflt) ? (" " + pflt) : " 0");
+                line = mod_pfx + "test " + pst + " " + preg + " " + pmis + (all_digits(pflt) ? (" " + pflt) : " 0");
             } else {
-                line = "discord test";
+                line = mod_pfx + "test";
             }
         } else if (op == "set_card") {
             const std::string spec = std::string(trim(field("spec")));
             ServerConfig::DiscordCardConfig parsed;
-            if (spec.empty() || !parse_discord_card_config(spec, parsed))
+            if (spec.empty() || !parse_module_discord_card_config(gid, spec, parsed))
                 return bad("discord: valid card layout specification expected");
-            line = "discord card " + format_discord_card_config(parsed);
+            line = mod_pfx + "card " + format_discord_card_config(parsed);
         } else if (op == "reset_card") {
-            line = "discord card reset";
+            line = mod_pfx + "card reset";
         } else {
-            return bad("discord: set, clear, test, set_card, or reset_card expected");
+            return bad("discord: set, add, remove, clear, test, set_card, or reset_card expected");
         }
     } else {
         return bad("unknown action '" + one_line(act, 32) + "'");
@@ -1095,11 +1213,14 @@ std::string WebAdmin::log_json(std::uint64_t after) const {
     return w.text();
 }
 
-std::string WebAdmin::accounts_json(std::string_view search, std::size_t page, std::size_t limit) const {
+std::string WebAdmin::accounts_json(std::string_view search, std::string_view game, std::size_t page, std::size_t limit,
+                                   const std::set<std::string>& scope) const {
     const std::string needle = lower(search);
     std::vector<const Account*> matches;
     for (const auto& a : server_->accounts_view().accounts())
-        if (needle.empty() || lower(a.name).find(needle) != std::string::npos) matches.push_back(&a);
+        if ((scope.empty() || scope.contains(a.game_id.empty() ? "sfos" : a.game_id)) &&
+            (game.empty() || game == (a.game_id.empty() ? "sfos" : a.game_id)) &&
+            (needle.empty() || lower(a.name).find(needle) != std::string::npos)) matches.push_back(&a);
     std::sort(matches.begin(), matches.end(), [](const Account* a, const Account* b) {
         return a->id < b->id || (a->id == b->id && a->name < b->name);
     });
@@ -1107,7 +1228,7 @@ std::string WebAdmin::accounts_json(std::string_view search, std::size_t page, s
     const std::size_t end = first + std::min(limit, matches.size() - first);
     const std::uint64_t now = clock_ ? clock_() : 0;
     JsonWriter w;
-    w.begin_object().key("query").str(search).key("page").num(page).key("limit").num(limit)
+    w.begin_object().key("query").str(search).key("game_id").str(game).key("page").num(page).key("limit").num(limit)
         .key("total").num(matches.size()).key("accounts").begin_array();
     for (std::size_t i = first; i < end; ++i) {
         const Account& a = *matches[i];
@@ -1128,13 +1249,32 @@ std::string WebAdmin::accounts_json(std::string_view search, std::size_t page, s
     return w.text();
 }
 
-std::string WebAdmin::status_json() const {
+HttpResponse uya_public_menu() {
+    const auto dir = web_uya::directory();
+    if (dir.empty()) return error_json(404, "UYA menu integration is not configured");
+    const auto menu = web_uya::load_menu(dir);
+    if (!menu) return error_json(503, "UYA menu is unavailable");
+    JsonWriter w;
+    w.begin_object();
+    web_uya::menu_fields(w, *menu);
+#ifdef __linux__
+    w.key("auth_available").boolean(web_uya::file_type(dir / web_uya::auth_socket_path) == std::filesystem::file_type::socket);
+#else
+    w.key("auth_available").boolean(false);
+#endif
+    w.key("uya_policy").str(menu->eula_revision()).end_object();
+    return json_response(200, w.text());
+}
+
+std::string WebAdmin::status_json(bool include_admin, const std::set<std::string>& games) const {
     const OmegaServer& srv = *server_;
     const std::uint64_t now = clock_ ? clock_() : 0;
     const auto sessions = srv.admin_sessions();
+    const bool global_scope = games.empty();
     std::map<std::uint32_t, const OmegaServer::AdminSessionView*> by_account;
     std::size_t port = 0, original = 0, logged_in = 0;
     for (const auto& v : sessions) {
+        if (!global_scope && (!v.account_id || !games.contains(v.game_id))) continue;
         (v.kind == ClientKind::Original ? original : port)++;
         if (v.account_id) {
             ++logged_in;
@@ -1150,39 +1290,49 @@ std::string WebAdmin::status_json() const {
     // -- server
     w.key("server").begin_object();
     w.key("name").str(srv.config().server_name).key("version").str(version_);
-    w.key("now").num(now).key("started_at").num(srv.started_at()).key("uptime_s").num(now > srv.started_at() ? now - srv.started_at() : 0);
-    w.key("connections").begin_object().key("total").num(sessions.size()).key("port").num(port).key("original").num(original).end_object();
-    w.key("logged_in").num(logged_in).key("games").num(srv.games().size()).key("channels").num(srv.channel_count());
-    std::size_t banned = 0;
-    for (const auto& a : srv.accounts_view().accounts())
-        if (a.banned_at(now)) ++banned;
-    w.key("accounts").num(srv.accounts_view().accounts().size()).key("banned").num(banned);
-    w.key("memory").str(process_info_ ? process_info_() : std::string());
-    w.key("dnas").str(srv.dnas_status());
-    const auto t = srv.tick_summary();
-    w.key("tick").begin_object().key("iterations").num(t.ticks).key("p50_ms").real(t.p50_ms).key("p99_ms").real(t.p99_ms).key("max_ms").real(t.max_ms).end_object();
-    w.key("password_jobs_pending").num(srv.password_jobs_pending());
-    if (srv.lifecycle_pending() == OmegaServer::Lifecycle::None) {
-        w.key("pending").null();
-    } else {
-        w.key("pending").begin_object()
-            .key("kind").str(srv.lifecycle_pending() == OmegaServer::Lifecycle::Restart ? "restart" : "shutdown")
-            .key("seconds_left").num(srv.stop_due() > now ? srv.stop_due() - now : 0)
-            .key("reason").str(srv.stop_reason())
-            .end_object();
+    if (global_scope) {
+        w.key("now").num(now).key("started_at").num(srv.started_at()).key("uptime_s").num(now > srv.started_at() ? now - srv.started_at() : 0);
+        w.key("connections").begin_object().key("total").num(sessions.size()).key("port").num(port).key("original").num(original).end_object();
+        w.key("logged_in").num(logged_in).key("games").num(srv.games().size()).key("channels").num(srv.channel_count());
+        std::size_t banned = 0;
+        for (const auto& a : srv.accounts_view().accounts())
+            if (a.banned_at(now)) ++banned;
+        w.key("accounts").num(srv.accounts_view().accounts().size()).key("banned").num(banned);
+        w.key("memory").str(process_info_ ? process_info_() : std::string());
+        w.key("dnas").str(srv.dnas_status());
+        const auto t = srv.tick_summary();
+        w.key("tick").begin_object().key("iterations").num(t.ticks).key("p50_ms").real(t.p50_ms).key("p99_ms").real(t.p99_ms).key("max_ms").real(t.max_ms).end_object();
+        w.key("password_jobs_pending").num(srv.password_jobs_pending());
+        if (srv.lifecycle_pending() == OmegaServer::Lifecycle::None) {
+            w.key("pending").null();
+        } else {
+            w.key("pending").begin_object()
+                .key("kind").str(srv.lifecycle_pending() == OmegaServer::Lifecycle::Restart ? "restart" : "shutdown")
+                .key("seconds_left").num(srv.stop_due() > now ? srv.stop_due() - now : 0)
+                .key("reason").str(srv.stop_reason())
+                .end_object();
+        }
+        w.key("allow_cheats").boolean(srv.config().allow_cheats).key("mod_policy").str(mod_policy_name(srv.config().mod_policy));
+        w.key("web_sessions").num(sessions_.size());
     }
-    w.key("allow_cheats").boolean(srv.config().allow_cheats).key("mod_policy").str(mod_policy_name(srv.config().mod_policy));
-    w.key("web_sessions").num(sessions_.size());
     w.end_object();
     // Authenticated /api/status only: exact current texts, so an editor can
     // load them without parsing the console's human-readable `policy` output.
-    w.key("policy").begin_object()
-        .key("version").num(srv.config().policy_version)
-        .key("usage").str(srv.config().usage_policy)
-        .key("privacy").str(srv.config().privacy_policy)
-        .key("discord_webhook").str(srv.config().discord_webhook_url);
-    const auto& dc = srv.config().discord_card;
-    w.key("discord_card").begin_object()
+    w.key("policy").begin_object();
+    if (global_scope) {
+        w.key("version").num(srv.config().policy_version)
+            .key("usage").str(srv.config().usage_policy)
+            .key("privacy").str(srv.config().privacy_policy);
+    }
+    const auto write_discord = [&](std::string_view gid) {
+    const auto& dc = srv.discord_card_for_module(gid);
+    const auto hooks = srv.discord_webhooks_for_module(gid);
+    w.key("discord").begin_object()
+        .key("webhook").str(srv.module_discord_webhook_text(gid))
+        .key("webhooks").begin_array();
+    for (const auto& h : hooks) w.str(h);
+    w.end_array();
+    w.key("card").begin_object()
         .key("spec").str(format_discord_card_config(dc))
         .key("bot_username").str(dc.bot_username)
         .key("title_us").str(dc.title_us)
@@ -1192,7 +1342,7 @@ std::string WebAdmin::status_json() const {
         .key("image_pal").str(dc.image_pal)
         .key("image_jp").str(dc.image_jp)
         .key("logo_url").str(dc.logo_url)
-        .key("default_logo").str(default_discord_logo_data_uri())
+        .key("default_logo").str(gid == "sfos" ? default_discord_logo_data_uri() : std::string_view{})
         .key("show_title_region").boolean(dc.show_title_region)
         .key("show_title_status_prefix").boolean(dc.show_title_status_prefix)
         .key("show_mission_subtitle").boolean(dc.show_mission_subtitle)
@@ -1262,22 +1412,24 @@ std::string WebAdmin::status_json() const {
         w.begin_object()
             .key("id").str(f.id)
             .key("label").str(f.label)
-            .key("default_label").str(default_discord_field_label(f.id))
+            .key("default_label").str(default_module_discord_field_label(gid, f.id))
             .key("enabled").boolean(f.enabled)
             .key("inline").boolean(f.is_inline)
             .end_object();
     }
-    w.end_array().end_object();
+    w.end_array().end_object().end_object();
+    };
     w.key("game_modules").begin_array();
-    std::map<std::string, std::size_t> mod_players, mod_matches;
+    std::map<std::string, std::size_t> mod_players;
+    std::map<std::string, std::vector<std::uint32_t>> mod_worlds;
     for (const auto& v : sessions) {
         if (v.account_id) mod_players[v.game_id.empty() ? "sfos" : v.game_id]++;
     }
     for (const auto& [wid, g] : srv.games()) {
-        (void)wid;
-        mod_matches[srv.game_id_for_app(g.app_id)]++;
+        mod_worlds[srv.game_id_for_app(g.app_id)].push_back(wid);
     }
     for (const auto& gm : srv.config().game_modules) {
+        if (!games.empty() && !games.contains(gm.id)) continue;
         w.begin_object()
             .key("id").str(gm.id)
             .key("name").str(gm.name)
@@ -1288,21 +1440,111 @@ std::string WebAdmin::status_json() const {
             .key("separate_users").boolean(gm.separate_users)
             .key("regions_label").str(gm.regions_label)
             .key("cover_url").str(gm.cover_url)
-            .key("discord_webhook_url").str(gm.discord_webhook_url)
             .key("supported_fields").str(gm.supported_fields)
             .key("online_players").num(mod_players[gm.id])
-            .key("active_matches").num(mod_matches[gm.id])
-            .key("app_ids").begin_array();
+            .key("authenticated_connections").num(mod_players[gm.id])
+            .key("active_matches").num(mod_worlds[gm.id].size())
+            .key("world_ids").begin_array();
+        for (const auto wid : mod_worlds[gm.id]) w.num(wid);
+        w.end_array().key("app_ids").begin_array();
         for (std::int32_t aid : gm.app_ids) w.num(static_cast<std::uint64_t>(aid));
-        w.end_array().end_object();
+        w.end_array();
+        if (include_admin) write_discord(gm.id);
+        w.end_object();
     }
     w.end_array();
-    w.key("announcements").begin_array();
-    for (const auto& a : srv.config().announcements) w.str(a);
-    w.end_array().end_object();
+    if (global_scope) {
+        w.key("announcements").begin_array();
+        for (const auto& a : srv.config().announcements) w.str(a);
+        w.end_array();
+    }
+    w.end_object();
+    if (include_admin) {
+        namespace uya = web_uya;
+        const auto dir = uya::directory();
+        const auto snapshot = uya::load_snapshot(dir);
+        const bool can_queue = snapshot.has_value() && uya::local_directory(dir / "reset");
+        w.key("uya").begin_object().key("configured").boolean(!dir.empty()).key("menu");
+        uya::menu_json(w, uya::load_menu(dir));
+        w.key("can_queue_reset").boolean(can_queue).key("snapshot");
+        if (snapshot) {
+            w.begin_object()
+                .key("connections").num(snapshot->connections)
+                .key("active_matches").num(snapshot->matches)
+                .key("custom_rooms").num(snapshot->custom_rooms);
+            w.key("players").begin_array();
+            for (const auto& p : snapshot->players) {
+                w.begin_object().key("account_id").num(p.id).key("name").str(p.name)
+                    .key("state").str(p.stale ? "stale" : "active").key("reset_queued")
+                    .boolean(can_queue && p.stale && uya::reset_pending(uya::reset_path(dir, p.id)))
+                    .key("platform").str(p.platform)
+                    .key("os").str(p.os)
+                    .key("romver").str(p.romver)
+                    .key("kind").str(p.kind)
+                    .key("region").str(p.region)
+                    .key("address").str(p.address)
+                    .key("where").str(p.where)
+                    .key("game").str(p.game)
+                    .key("world_id").num(p.world_id)
+                    .key("channel_id").num(p.channel_id)
+                    .key("connected_s").num(p.connected_s)
+                    .end_object();
+            }
+            w.end_array();
+            w.key("channels").begin_array();
+            for (const auto& ch : snapshot->channels) {
+                w.begin_object()
+                    .key("id").num(ch.id)
+                    .key("name").str(ch.name)
+                    .key("display_name").str(ch.display_name)
+                    .key("kind").str(ch.kind)
+                    .key("player_count").num(ch.player_count)
+                    .key("max_players").num(ch.max_players)
+                    .key("game_count").num(ch.game_count)
+                    .key("password").boolean(ch.password)
+                    .end_object();
+            }
+            w.end_array();
+            w.key("games").begin_array();
+            for (const auto& g : snapshot->games) {
+                w.begin_object()
+                    .key("world_id").num(g.world_id)
+                    .key("name").str(g.name)
+                    .key("region").str(g.region)
+                    .key("city").str(g.city)
+                    .key("map").str(g.map)
+                    .key("mode").str(g.mode)
+                    .key("rules").str(g.rules)
+                    .key("time_limit").str(g.time_limit)
+                    .key("score_limit").str(g.score_limit)
+                    .key("vehicles").str(g.vehicles)
+                    .key("friendly_fire").str(g.friendly_fire)
+                    .key("nodes").str(g.nodes)
+                    .key("base_defenses").str(g.base_defenses)
+                    .key("unlimited_ammo").str(g.unlimited_ammo)
+                    .key("spawn_weapons").str(g.spawn_weapons)
+                    .key("weapons").str(g.weapons)
+                    .key("status").str(g.status)
+                    .key("host").str(g.host)
+                    .key("host_address").str(g.host_address)
+                    .key("player_count").num(g.player_count)
+                    .key("max_players").num(g.max_players)
+                    .key("password").boolean(g.password)
+                    .key("age_s").num(g.age_s)
+                    .key("players").begin_array();
+                for (const auto& slot : g.players) {
+                    w.begin_object().key("name").str(slot.name).key("platform").str(slot.platform).end_object();
+                }
+                w.end_array().end_object();
+            }
+            w.end_array().end_object();
+        } else w.null();
+        w.end_object();
+    }
     // -- players (every connection; logged_in false for one that has not logged in yet)
     w.key("players").begin_array();
     for (const auto& v : sessions) {
+        if (!games.empty() && (!v.account_id || !games.contains(v.game_id))) continue;
         w.begin_object();
         w.key("conn").num(v.conn).key("logged_in").boolean(v.account_id != 0).key("name").str(v.name).key("account_id").num(v.account_id);
         w.key("platform").str(v.platform_label).key("platform_reported").str(platform_name(v.platform)).key("os").str(v.os);
@@ -1327,6 +1569,7 @@ std::string WebAdmin::status_json() const {
     // -- games
     w.key("games").begin_array();
     for (const auto& [id, g] : srv.games()) {
+        if (!games.empty() && !games.contains(srv.game_id_for_app(g.app_id))) continue;
         w.begin_object().key("world_id").num(id);
         const auto fields = parse_game_name(g.game_name);
         w.key("name").str(fields ? fields->name : g.game_name).key("game_name_raw").str(g.game_name);
@@ -1364,7 +1607,7 @@ std::string WebAdmin::status_json() const {
     w.key("results").begin_array();
     const auto& results = srv.stats_view().results();
     std::size_t shown = 0;
-    for (auto it = results.rbegin(); it != results.rend() && shown < 20; ++it, ++shown) {
+    for (auto it = results.rbegin(); games.empty() && it != results.rend() && shown < 20; ++it, ++shown) {
         w.begin_object().key("ended").num(it->ended).key("world").num(it->world).key("seconds").num(it->seconds);
         w.key("host").str(account_name(it->host)).key("game_name").str(it->game_name)
             .key("game_display").str(format_game_display(it->game_name)).key("why").str(it->why);
@@ -1374,11 +1617,12 @@ std::string WebAdmin::status_json() const {
         w.end_array().end_object();
     }
     w.end_array();
-    w.key("stats").begin_object().key("records").num(srv.stats_view().records().size()).key("results").num(results.size()).end_object();
+    if (global_scope)
+        w.key("stats").begin_object().key("records").num(srv.stats_view().records().size()).key("results").num(results.size()).end_object();
     // -- bans
     w.key("bans").begin_array();
     for (const auto& a : srv.accounts_view().accounts()) {
-        if (!a.banned_at(now)) continue;
+        if (!games.empty() || !a.banned_at(now)) continue;
         w.begin_object().key("name").str(a.name);
         if (a.ban_until == kBanForever) w.key("until").null();
         else w.key("until").num(a.ban_until);

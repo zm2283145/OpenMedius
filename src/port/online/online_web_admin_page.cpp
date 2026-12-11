@@ -13,7 +13,7 @@ constexpr const char* kHead = R"HTML(<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>omega_server admin</title>
+<title>OpenMedius | Control Room</title>
 <style nonce="{{NONCE}}">
 :root{--bg:#f6f7f9;--panel:#fff;--ink:#1b1f24;--mute:#5d6673;--line:#dde1e6;--accent:#1f6feb;--warn:#b54708;--bad:#c4302b;--ok:#1a7f37;--chip:#eef1f5}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1216;--panel:#171b21;--ink:#e6e9ed;--mute:#98a2ae;--line:#2a313a;--accent:#4c8dff;--warn:#e3a008;--bad:#ff6b63;--ok:#3fb950;--chip:#222831}}
@@ -26,6 +26,14 @@ main{max-width:1280px;margin:0 auto;padding:16px;display:grid;gap:16px}
 section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px;min-width:0}
 section h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute);margin:0 0 10px;font-weight:600}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.module-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:10px;margin:10px 0}
+.module-card{border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+.module-card h3{margin:0 0 4px;font-size:15px}
+.module-card p{margin:6px 0;overflow-wrap:anywhere}
+.module-card button{margin:2px 0}
+.module-card label{display:block;margin:6px 0}
+.module-card input{width:100%}
+#nativeModuleCards{display:contents}
 .stat{border:1px solid var(--line);border-radius:6px;padding:8px 10px}
 .stat b{display:block;font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
 .stat span{color:var(--mute);font-size:12px}
@@ -56,33 +64,34 @@ form.row input[type=text]{flex:1 1 220px}
 #login label{display:grid;gap:4px;font-size:12px;color:var(--mute)}
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:16px}
 @media (max-width:520px){.two{grid-template-columns:1fr}}
-.dc-studio{display:grid;grid-template-columns:minmax(340px,1.15fr) minmax(340px,1fr);gap:16px;margin-top:12px;align-items:start}
-@media (max-width:920px){.dc-studio{grid-template-columns:1fr}}
+.dc-studio{display:grid;grid-template-columns:1fr;gap:14px;margin-top:12px;align-items:start}
+.dc-opts-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:12px;align-items:start}
 .dc-box{border:1px solid var(--line);border-radius:7px;padding:10px 12px;background:var(--bg);margin-bottom:10px}
+.dc-opts-grid .dc-box{margin-bottom:0}
 .dc-box h3{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute);margin:0 0 8px;display:flex;justify-content:space-between;align-items:center}
 .dc-grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px}
 .dc-grid2 label,.dc-lbl{display:grid;gap:3px;font-size:12px;color:var(--mute)}
 .dc-checks{display:flex;flex-wrap:wrap;gap:6px 14px;margin:6px 0}
 .dc-checks label{display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;user-select:none}
-.dc-flist{display:grid;gap:5px;max-height:420px;overflow-y:auto;padding-right:4px}
+.dc-flist{display:grid;grid-template-columns:repeat(auto-fill,minmax(285px,1fr));gap:6px}
 .dc-frow{display:flex;align-items:center;gap:6px;padding:5px 8px;border:1px solid var(--line);border-radius:5px;background:var(--panel);cursor:grab}
 .dc-frow.dragging,.dc-pfield.dragging,.dc-psec.dragging{opacity:.45;border-style:dashed}
 .dc-frow.drag-over,.dc-pfield.drag-over,.dc-psec.drag-over{border-color:var(--accent);box-shadow:0 0 0 2px rgba(76,141,255,.35)}
 .dc-handle{cursor:grab;color:var(--mute);font-size:15px;line-height:1;user-select:none;padding:0 2px}
-.dc-frow input[type=text]{flex:1;min-width:90px;padding:2px 6px;font-size:12px}
-.dc-frow .dc-fid{font-size:11px;color:var(--mute);min-width:78px}
-.dc-plat-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px;margin-top:6px}
+.dc-frow input[type=text]{flex:1;min-width:80px;padding:2px 6px;font-size:12px}
+.dc-frow .dc-fid{font-size:11px;color:var(--mute);min-width:70px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dc-plat-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:6px;margin-top:6px}
 .dc-plat-item{display:flex;align-items:center;gap:6px;padding:5px 7px;border:1px solid var(--line);border-radius:5px;background:var(--panel);font-size:12px}
 .dc-plat-item input[type=text]{width:92px;padding:2px 5px;font-size:12px}
 .dc-plat-ico{width:20px;height:20px;border-radius:3px;object-fit:contain;background:#2b2d31;display:inline-grid;place-items:center;font-size:10px;color:#fff;flex-shrink:0}
-.dc-prev-sticky{position:sticky;top:12px}
-.dc-discord-chat{background:#313338;color:#dbdee1;border-radius:8px;padding:14px;font-family:"gg sans","Noto Sans","Helvetica Neue",Helvetica,Arial,sans-serif;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
+.dc-prev-sticky{width:100%}
+.dc-discord-chat{background:#313338;color:#dbdee1;border-radius:8px;padding:18px;font-family:"gg sans","Noto Sans","Helvetica Neue",Helvetica,Arial,sans-serif;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);overflow-x:auto}
 .dc-msg-head{display:flex;align-items:center;gap:10px;margin-bottom:6px}
 .dc-bot-av{width:36px;height:36px;border-radius:50%;background:#5865f2;color:#fff;display:grid;place-items:center;font-weight:700;font-size:14px;flex-shrink:0}
 .dc-bot-name{font-weight:600;color:#f2f3f5;font-size:15px}
 .dc-app-tag{background:#5865f2;color:#fff;font-size:10px;font-weight:700;padding:1px 4px;border-radius:3px;margin-left:5px;vertical-align:middle}
 .dc-msg-time{color:#949ba4;font-size:11px;margin-left:6px}
-.dc-embed{background:#2b2d31;border-left:4px solid #2ecc71;border-radius:4px;padding:12px 14px;max-width:520px;margin-left:46px;position:relative}
+.dc-embed{background:#2b2d31;border-left:4px solid #2ecc71;border-radius:4px;padding:14px 16px;max-width:600px;width:100%;margin-left:46px;position:relative}
 .dc-embed-body{display:grid;grid-template-columns:1fr auto;gap:12px;align-items:start}
 .dc-embed-main{min-width:0;display:grid;gap:8px}
 .dc-psec{border:1px dashed transparent;border-radius:4px;padding:3px 4px;transition:border-color .12s;cursor:grab;position:relative}
@@ -110,6 +119,27 @@ form.row input[type=text]{flex:1 1 220px}
 .dc-free-item{box-shadow:0 2px 8px rgba(0,0,0,.35);border-color:rgba(88,101,242,.45)!important;background:rgba(43,45,49,.92)!important}
 .dc-embed-foot{color:#949ba4;font-size:11px;margin-top:8px;padding-top:4px}
 .dc-inl-ico{width:15px;height:15px;vertical-align:-2px;margin-right:4px;border-radius:2px;object-fit:contain}
+:root{color-scheme:dark;--bg:#0a101a;--panel:#121d2a;--ink:#edf4fc;--mute:#a9b9cb;--line:#2d4156;--accent:#85c9ff;--warn:#f4cf82;--bad:#ff9e99;--ok:#9ae4bb;--chip:#1b2c40}
+body{background:radial-gradient(ellipse at 75% 0,#19324d,transparent 42rem),var(--bg)}
+header{padding:18px max(20px,calc((100vw - 1240px)/2));background:#101926}
+header h1{font-size:19px}.eyebrow{color:var(--accent);text-transform:uppercase;letter-spacing:.16em;font-size:11px;font-weight:750;margin:0 0 5px}
+main{padding:22px 20px 48px}section{border-radius:12px;padding:16px}
+button{padding:6px 11px}button.primary{color:#091929}button:disabled{opacity:.55;cursor:not-allowed}
+:focus-visible{outline:2px solid var(--warn);outline-offset:3px}
+.control-hero{padding:24px;border:1px solid var(--line);border-radius:14px;background:linear-gradient(120deg,#172940,#101925)}
+.control-hero h2{font-size:clamp(24px,4vw,38px);margin:0;line-height:1.12}.control-hero p:last-child{margin-bottom:0}
+.portal-nav,.module-tabs{display:flex;gap:8px;flex-wrap:wrap}
+.portal-nav button[aria-current=true],.module-tabs button[aria-current=true]{border-color:var(--accent);color:var(--accent)}
+.module-grid{gap:14px}.module-card{padding:0;background:var(--bg);overflow:hidden;border-radius:10px}
+.module-open{display:block;text-align:left;width:100%;border:0;border-radius:0;background:transparent;padding:16px;min-height:100%;margin:0!important}
+.module-open:hover{background:var(--chip)}.module-open:focus-visible{outline-offset:-3px}
+.module-card h3{font-size:17px;margin:7px 0}.module-card .module-open span{display:block}
+.module-open .module-name{font-size:17px;font-weight:750;margin:7px 0}
+.module-open .module-status{display:inline-block;color:var(--accent);font-size:11px;text-transform:uppercase;letter-spacing:.1em}
+.module-open .module-metrics{margin:12px 0 8px;font-variant-numeric:tabular-nums}
+.module-tabs{margin-top:14px}.module-actions{display:flex;flex-wrap:wrap;gap:8px}
+#login section{padding:24px}#login form{display:grid;gap:12px}#login input{width:100%}
+@media(max-width:520px){main{padding:14px 12px 32px}header,.control-hero{padding:16px}.dc-embed{margin-left:0}.dc-grid2{grid-template-columns:1fr}}
 </style>
 </head>
 )HTML";
@@ -117,7 +147,7 @@ form.row input[type=text]{flex:1 1 220px}
 constexpr const char* kBody = R"HTML(<body>
 <div id="login" class="hidden">
   <section>
-    <h2>omega_server admin <span class="mute">(port-only)</span></h2>
+    <p class="eyebrow">OpenMedius</p><h1>Control Room</h1>
     <form id="loginForm" class="row" autocomplete="off">
       <label>Admin / Moderator account (empty = admin token)<input id="lname" type="text" maxlength="31" autocomplete="username"></label>
       <label>Password or admin token<input id="lpass" type="password" maxlength="256" autocomplete="current-password" required></label>
@@ -129,11 +159,15 @@ constexpr const char* kBody = R"HTML(<body>
 </div>
 <div id="app" class="hidden">
 <header>
-  <div><h1 id="title">omega_server<span class="tag">PORT-ONLY admin</span></h1><div class="mute" id="subtitle"></div></div>
+  <div><p class="eyebrow">OpenMedius / Control Room</p><h1 id="title">omega_server<span class="tag">Admin</span></h1><div class="mute" id="subtitle"></div></div>
   <div><span class="mute" id="who"></span> <button id="mfaToggleBtn" type="button" class="hidden">MFA Security</button> <button id="logout" type="button">Sign out</button></div>
 </header>
 <main>
   <div id="pending" class="banner hidden"></div>
+  <nav class="portal-nav" aria-label="Control Room"><button id="navModules" type="button" aria-current="true">Game modules</button><button id="navServer" type="button">Server operations</button></nav>
+  <div class="control-hero"><p id="viewLabel" class="eyebrow">Operations dashboard</p><h2 id="viewTitle" tabindex="-1">Game modules</h2><p id="viewCopy" class="mute">Select a game to manage its players, rooms, and supported settings.</p>
+    <nav id="moduleTabs" class="module-tabs hidden" aria-label="Module workspace"></nav>
+  </div>
   <section id="secMfa" class="hidden">
     <h2>Authenticator App MFA (TOTP)</h2>
     <div id="mfaStatusText" class="mute"></div>
@@ -149,11 +183,15 @@ constexpr const char* kBody = R"HTML(<body>
     </div>
     <form class="row hidden" id="fMfaDisable"><input type="text" id="mfaDisableCode" inputmode="numeric" maxlength="8" placeholder="Current 6-digit MFA code" required><button class="danger" type="submit">Disable MFA</button></form>
   </section>
-  <section><h2>Server</h2><div class="stats" id="stats"></div><div class="mute" id="memory"></div></section>
-  <section id="secGameModules">
-    <h2>Game Modules, Server Pool &amp; Per-Game Maintenance</h2>
-    <div class="mute">Manage each supported Medius game independently: put an individual game into Maintenance or Offline without taking down other games, separate user accounts per game, or route a game module to a dedicated server pool node.</div>
-    <div class="scroll"><table id="gameModulesTable"></table></div>
+  <section data-server><h2>Native OpenMedius server</h2><div class="stats" id="stats"></div><div class="mute" id="memory"></div></section>
+  <section id="secGameModules" data-overview>
+    <h2>Game modules</h2>
+    <div class="module-grid"><div id="nativeModuleCards"></div>
+      <article class="module-card"><button id="openUya" type="button" class="module-open">
+        <span id="uyaCardStatus" class="module-status">Checking Horizon</span><span class="module-name">Ratchet &amp; Clank: Up Your Arsenal</span>
+        <span id="uyaCardCounts" class="module-metrics">Activity unavailable</span><span class="mute">PlayStation 2 / Horizon</span>
+      </button></article>
+    </div>
     <form class="row" id="fAddGameModule" style="margin-top:8px">
       <input type="text" id="newModId" maxlength="20" placeholder="Module ID (e.g. socom3)" required style="max-width:150px">
       <input type="text" id="newModApps" maxlength="64" placeholder="AppIDs CSV (e.g. 20604)" required style="max-width:170px">
@@ -161,87 +199,126 @@ constexpr const char* kBody = R"HTML(<body>
       <button class="primary" type="submit">+ Add Game Module</button>
     </form>
   </section>
-  <section id="secDnas"><h2>DNAS service</h2><div id="dnasState" class="mute">unavailable</div><div class="row" id="dnasActions"><button type="button" data-dnas="status">Refresh</button> <button type="button" data-dnas="start">Start</button> <button type="button" data-dnas="stop" class="danger">Stop</button> <button type="button" data-dnas="restart" class="danger">Restart</button></div></section>
-  <section id="secDiscord">
-    <h2>Discord Live Match Card Webhook &amp; Layout Studio</h2>
-    <div id="discordState" class="mute">Not configured. Paste a Discord channel webhook URL to post a live-updating match card whenever a mission is hosted, players join/leave, and when the mission ends.</div>
+  <section id="nativeModuleSettings" class="hidden"><h2>Module configuration</h2><div id="moduleConfig"></div></section>
+  <section id="secPolicy" class="hidden"><h2>Omega Strain policies <span class="mute" id="policyVersion"></span></h2>
+    <form id="fUsage"><label>EULA / Terms of Use<textarea id="usageEdit" maxlength="8192"></textarea></label><button type="submit">Save EULA</button></form>
+    <form id="fPrivacy"><label>Privacy policy (empty skips the page)<textarea id="privacyEdit" maxlength="8192"></textarea></label><button type="submit">Save privacy policy</button></form>
+    <h2>Login announcements</h2><div id="announcementList"></div>
+    <form id="fAnnouncement"><label>Add announcement<textarea id="announcementNew" maxlength="2048"></textarea></label><button type="submit">Add</button> <button type="button" id="clearAnnouncements" class="danger">Clear all</button></form>
+  </section>
+  <section id="uyaCard" class="hidden">
+        <div id="uyaSummaryHeader">
+          <h2>Ratchet &amp; Clank: Up Your Arsenal (Horizon)</h2>
+          <p id="uyaState" class="mute">Checking Horizon integration…</p>
+          <p id="uyaCounts" aria-live="polite"></p>
+        </div>
+        <div id="uyaPlayersSection">
+          <h3>Connected players</h3>
+          <div class="scroll"><table id="uyaPlayers"></table></div>
+          <p id="uyaResetHelp" class="mute hidden">Reset is only for a stale login. Horizon rechecks inactivity before acting; a queued request is not a completed reset.</p>
+        </div>
+        <div id="uyaMatchesSection" class="hidden">
+          <h3>Open matches</h3>
+          <div class="scroll"><table id="uyaGames"></table></div>
+          <h3 style="margin-top:14px">Cities &amp; custom lobby rooms</h3>
+          <div class="scroll"><table id="uyaChannels"></table></div>
+        </div>
+        <p id="uyaMenuUnavailable" class="mute hidden">Horizon menu settings are unavailable.</p>
+        <div id="uyaEditor" class="hidden">
+          <h3>UYA EULA and login announcement</h3>
+          <p class="mute">Use printable ASCII and line breaks in bodies only. A nonempty title adds one separator byte for the EULA or two for the announcement.</p>
+          <form id="fUyaEula"><label>EULA title<input id="uyaEulaTitle" maxlength="255"></label>
+            <label>EULA body (255 bytes combined)<textarea id="uyaEulaBody" maxlength="255"></textarea></label>
+            <button type="submit">Save UYA EULA</button></form>
+          <form id="fUyaAnnouncement"><label>Announcement title<input id="uyaAnnouncementTitle" maxlength="998"></label>
+            <label>Announcement body (998 bytes combined)<textarea id="uyaAnnouncementBody" maxlength="998"></textarea></label>
+            <button type="submit">Save UYA announcement</button></form>
+        </div>
+  </section>
+  <section id="secDnas" data-server data-admin><h2>DNAS service</h2><div id="dnasState" class="mute">unavailable</div><div class="row" id="dnasActions"><button type="button" data-dnas="status">Refresh</button> <button type="button" data-dnas="start">Start</button> <button type="button" data-dnas="stop" class="danger">Stop</button> <button type="button" id="dnasRestartBtn" data-dnas="restart" class="danger">Restart</button></div></section>
+  <section id="secDiscord" class="hidden">
+    <h2 id="discordTitle">Discord Match Cards &amp; Layout Studio</h2>
+    <div id="discordState" class="mute">Not configured. Add one or more Discord channel webhook URLs to post live-updating match cards to multiple Discord servers whenever a match is hosted, players join/leave, the match starts, and when it ends.</div>
+    <div id="discordWebhookList" style="display:grid;gap:6px;margin:8px 0"></div>
     <form class="row" id="fDiscord">
-      <input type="text" id="discordUrl" maxlength="512" placeholder="Discord webhook URL (discord.com/api/webhooks/...)">
-      <button class="primary" type="submit">Save Webhook</button>
+      <input type="text" id="discordUrl" maxlength="512" placeholder="Add Discord webhook URL (discord.com/api/webhooks/...)">
+      <button class="primary" type="submit">+ Add Webhook</button>
       <button type="button" id="discordTestBtn">Send Test Card</button>
-      <button type="button" id="discordClearBtn" class="danger">Disable</button>
+      <button type="button" id="discordClearBtn" class="danger">Clear All</button>
       <button type="button" id="dcToggleStudioBtn">Hide Card Studio</button>
     </form>
 )HTML";
 
 constexpr const char* kBodyDiscord = R"HTML(
     <div id="dcStudio" class="dc-studio">
-      <div>
+      <div class="dc-opts-grid">
         <div class="dc-box">
           <h3><span>1. Card Header, Game Titles &amp; Cover Art</span><span class="mute">Drag sections in preview</span></h3>
           <div class="dc-checks">
             <label><input type="checkbox" id="dcShowTitleRegion" checked> Show Game Region next to Title</label>
             <label><input type="checkbox" id="dcShowTitlePrefix"> Show Status Prefix in Title</label>
-            <label><input type="checkbox" id="dcShowMissionSub" checked> Show Mission under Game Name</label>
+            <label><input type="checkbox" id="dcShowMissionSub" checked> <span id="dcLblMissionSub">Show Mission under Game Name</span></label>
             <label><input type="checkbox" id="dcShowTopLogo" checked> Show Top-Right Game Logo</label>
             <label><input type="checkbox" id="dcShowTimestamp" checked> Show Timestamp Footer</label>
-            <label><input type="checkbox" id="dcShowRuntimeEnd" checked> Show Session Time when Mission Ends</label>
+            <label><input type="checkbox" id="dcShowRuntimeEnd" checked> <span id="dcLblRuntimeEnd">Show Session Time when Mission Ends</span></label>
           </div>
           <div class="dc-grid2">
             <label>Webhook Bot Username (empty = Server Name)<input type="text" id="dcBotUser" maxlength="80" placeholder="Omega Server"></label>
             <label>Logo &amp; Cover Art Placement<select id="dcThumbMode"><option value="right_bottom">Right Side: Logo Top + Game Art Bottom-Right</option><option value="right_both">Right Side: Logo Top + Game Art Middle-Right</option><option value="right">Right Side: Game Art Only (Top-Right)</option><option value="logo_only">Right Side: Logo Only (Top-Right)</option><option value="logo_top_cover_bottom">Top-Right Logo + Bottom-Left Game Art</option><option value="bottom">Bottom Large Cover Art</option><option value="none">Hidden</option></select></label>
-            <label>Mission Line Prefix (no space before colon, 1 after)<input type="text" id="dcMissionPrefix" maxlength="64" value="Mission: "></label>
+            <label><span id="dcLblMissionPrefix">Mission Line Prefix (no space before colon, 1 after)</span><input type="text" id="dcMissionPrefix" maxlength="64" value="Mission: "></label>
             <label>Section Order (or drag in preview)<select id="dcSectionOrder"><option value="title,subtitle,fields">Game Title -> Mission -> Fields</option><option value="subtitle,title,fields">Mission -> Game Title -> Fields</option><option value="title,fields,subtitle">Game Title -> Fields -> Mission</option><option value="fields,title,subtitle">Fields -> Game Title -> Mission</option></select></label>
             <label style="grid-column:1/-1">Top-Right Game Logo (URL or Upload Image)<span class="row" style="gap:4px;margin-top:2px"><input type="text" id="dcLogoUrl" maxlength="12288" placeholder="Built-in SFOS Logo (paste URL or click Upload)" style="flex:1"><button type="button" id="dcLogoUpBtn">Upload</button><button type="button" id="dcLogoClrBtn">Default</button><input type="file" id="dcLogoFile" accept="image/*" class="hidden"></span></label>
             <label>NTSC-U/C Game Title<input type="text" id="dcTitleUs" maxlength="120"></label>
             <label>NTSC-U/C Cover Image (URL or Upload)<span class="row" style="gap:4px;margin-top:2px"><input type="text" id="dcImageUs" maxlength="12288" placeholder="Cover image URL for NTSC-U/C" style="flex:1"><button type="button" id="dcImgUsUpBtn">Upload</button><input type="file" id="dcImgUsFile" accept="image/*" class="hidden"></span></label>
             <label>PAL Game Title<input type="text" id="dcTitlePal" maxlength="120"></label>
             <label>PAL Cover Image (URL or Upload)<span class="row" style="gap:4px;margin-top:2px"><input type="text" id="dcImagePal" maxlength="12288" placeholder="Cover image URL for PAL" style="flex:1"><button type="button" id="dcImgPalUpBtn">Upload</button><input type="file" id="dcImgPalFile" accept="image/*" class="hidden"></span></label>
-            <label>NTSC-J Game Title<input type="text" id="dcTitleJp" maxlength="120"></label>
-            <label>NTSC-J Cover Image (URL or Upload)<span class="row" style="gap:4px;margin-top:2px"><input type="text" id="dcImageJp" maxlength="12288" placeholder="Cover image URL for NTSC-J" style="flex:1"><button type="button" id="dcImgJpUpBtn">Upload</button><input type="file" id="dcImgJpFile" accept="image/*" class="hidden"></span></label>
+            <label id="dcWrapTitleJp">NTSC-J Game Title<input type="text" id="dcTitleJp" maxlength="120"></label>
+            <label id="dcWrapImageJp">NTSC-J Cover Image (URL or Upload)<span class="row" style="gap:4px;margin-top:2px"><input type="text" id="dcImageJp" maxlength="12288" placeholder="Cover image URL for NTSC-J" style="flex:1"><button type="button" id="dcImgJpUpBtn">Upload</button><input type="file" id="dcImgJpFile" accept="image/*" class="hidden"></span></label>
           </div>
         </div>
-        <div class="dc-box">
-          <h3><span>2. Match Status Badges &amp; Icons</span><span class="mute">Loadout vs In-Match</span></h3>
-          <div class="dc-grid2">
-            <label>Open to Join (in Loadout)<input type="text" id="dcStatusOpen" maxlength="80"></label>
-            <label>Full (in Loadout, not started)<input type="text" id="dcStatusFull" maxlength="80"></label>
-            <label>In Progress (Mission started)<input type="text" id="dcStatusProg" maxlength="80"></label>
-            <label>Mission Ended<input type="text" id="dcStatusEnded" maxlength="80"></label>
+        <div style="display:grid;gap:12px">
+          <div class="dc-box">
+            <h3><span>2. Match Status Badges &amp; Icons</span><span id="dcLblStatusSub" class="mute">Loadout vs In-Match</span></h3>
+            <div class="dc-grid2">
+              <label><span id="dcLblStatusOpen">Open to Join (in Loadout)</span><input type="text" id="dcStatusOpen" maxlength="80"></label>
+              <label><span id="dcLblStatusFull">Full (in Loadout, not started)</span><input type="text" id="dcStatusFull" maxlength="80"></label>
+              <label><span id="dcLblStatusProg">In Progress (Mission started)</span><input type="text" id="dcStatusProg" maxlength="80"></label>
+              <label><span id="dcLblStatusEnded">Mission Ended</span><input type="text" id="dcStatusEnded" maxlength="80"></label>
+            </div>
           </div>
-        </div>
-        <div class="dc-box">
-          <h3><span>3. Host &amp; Player Formatting + Platform Icons</span></h3>
-          <div class="dc-grid2">
-            <label>Host Label Prefix in Grouped Roster<input type="text" id="dcHostPrefix" maxlength="32" value="Host: "></label>
-            <label>Rank Separator (regular dash)<input type="text" id="dcRankSep" maxlength="16" value=" - "></label>
-          </div>
-          <div class="dc-checks">
-            <label><input type="checkbox" id="dcPlCodename" checked> Slot Codenames (Cobra / Python / Viper / Dragon)</label>
-            <label><input type="checkbox" id="dcPlHostPfx"> Show "Host:" Prefix on P1</label>
-            <label><input type="checkbox" id="dcPlCell"> Inline Cell [Tag] on Player Line</label>
-            <label><input type="checkbox" id="dcPlRank" checked> Rank Code (R1..T4)</label>
-            <label><input type="checkbox" id="dcPlFullRank"> Full Rank Title (Field Agent..)</label>
-            <label><input type="checkbox" id="dcPlPlat"> Show Platform Icon beside Host/Players (Off by default)</label>
-            <label><input type="checkbox" id="dcPlKd"> Kills / Deaths (K/D)</label>
-            <label><input type="checkbox" id="dcPlAcc"> Efficiency %</label>
-            <label><input type="checkbox" id="dcPlDeltas"> Match Stat Deltas on End</label>
-          </div>
-          <div id="dcPlatIconsWrap">
-            <div class="mute" style="font-size:11px;margin-top:4px">Platform Icons (paste a Discord Emoji Link / &lt;:name:id&gt; tag for Discord inline icons, or upload an image for preview):</div>
-            <div id="dcPlatList" class="dc-plat-list"></div>
-            <div class="row" style="margin-top:6px;gap:6px">
-              <input type="text" id="dcNewPlatId" maxlength="24" placeholder="New Platform ID (e.g. steamdeck)" style="max-width:160px">
-              <input type="text" id="dcNewPlatLabel" maxlength="32" placeholder="Display Name (e.g. Steam Deck)" style="max-width:170px">
-              <input type="text" id="dcNewPlatIcon" maxlength="160" placeholder="Emoji Link / [TAG]" style="flex:1">
-              <button type="button" id="dcAddPlatBtn">+ Add Platform</button>
+          <div class="dc-box">
+            <h3><span>3. Host &amp; Player Formatting + Platform Icons</span></h3>
+            <div class="dc-grid2">
+              <label>Host Label Prefix in Grouped Roster<input type="text" id="dcHostPrefix" maxlength="32" value="Host: "></label>
+              <label id="dcWrapRankSep">Rank Separator (regular dash)<input type="text" id="dcRankSep" maxlength="16" value=" - "></label>
+            </div>
+            <div class="dc-checks">
+              <label id="dcWrapPlCodename"><input type="checkbox" id="dcPlCodename" checked> Slot Codenames (Cobra / Python / Viper / Dragon)</label>
+              <label><input type="checkbox" id="dcPlHostPfx"> Show "Host:" Prefix on P1</label>
+              <label><input type="checkbox" id="dcPlCell"> <span id="dcLblPlCell">Inline Cell [Tag] on Player Line</span></label>
+              <label id="dcWrapPlRank"><input type="checkbox" id="dcPlRank" checked> Rank Code (R1..T4)</label>
+              <label id="dcWrapPlFullRank"><input type="checkbox" id="dcPlFullRank"> Full Rank Title (Field Agent..)</label>
+              <label><input type="checkbox" id="dcPlPlat"> Show Platform Icon beside Host/Players</label>
+              <label id="dcWrapPlKd"><input type="checkbox" id="dcPlKd"> Kills / Deaths (K/D)</label>
+              <label id="dcWrapPlAcc"><input type="checkbox" id="dcPlAcc"> Efficiency %</label>
+              <label id="dcWrapPlDeltas"><input type="checkbox" id="dcPlDeltas"> Match Stat Deltas on End</label>
+            </div>
+            <div id="dcPlatIconsWrap">
+              <div class="mute" style="font-size:11px;margin-top:4px">Platform Icons (paste a Discord Emoji Link / &lt;:name:id&gt; tag for Discord inline icons, or upload an image for preview):</div>
+              <div id="dcPlatList" class="dc-plat-list"></div>
+              <div class="row" style="margin-top:6px;gap:6px">
+                <input type="text" id="dcNewPlatId" maxlength="24" placeholder="New Platform ID (e.g. steamdeck)" style="max-width:160px">
+                <input type="text" id="dcNewPlatLabel" maxlength="32" placeholder="Display Name (e.g. Steam Deck)" style="max-width:170px">
+                <input type="text" id="dcNewPlatIcon" maxlength="160" placeholder="Emoji Link / [TAG]" style="flex:1">
+                <button type="button" id="dcAddPlatBtn">+ Add Platform</button>
+              </div>
             </div>
           </div>
         </div>
-        <div class="dc-box">
-          <h3><span>4. All Game &amp; Server Info Checkboxes</span><span class="mute">Check to show · Drag to reorder</span></h3>
-          <div id="dcFieldList" class="dc-flist"></div>
-        </div>
+      </div>
+      <div class="dc-box">
+        <h3><span>4. All Game &amp; Server Info Checkboxes</span><span class="mute">Check to show · Drag to reorder · Toggle 1/3 Grid vs Full Row</span></h3>
+        <div id="dcFieldList" class="dc-flist"></div>
       </div>
       <div class="dc-prev-sticky">
         <div class="dc-box">
@@ -249,8 +326,8 @@ constexpr const char* kBodyDiscord = R"HTML(
           <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
             <label class="dc-lbl">Preview State<select id="dcPrevState"><option value="open">Open to join (1/4 Loadout)</option><option value="full">Full (4/4 Loadout)</option><option value="progress">In Progress (3/4 Active)</option><option value="ended">Mission Ended</option></select></label>
             <label class="dc-lbl">Game Version<select id="dcPrevRegion"><option value="us">NTSC-U/C</option><option value="pal">PAL</option><option value="jp">NTSC-J</option></select></label>
-            <label class="dc-lbl">Mission<select id="dcPrevMission"><option value="0">Carthage 1</option><option value="1">Carthage 2</option><option value="2">Carthage 3</option><option value="3">Belarus 1</option><option value="4">Belarus 2</option><option value="10">Kyrgyzstan</option><option value="11">Yemen 1</option><option value="5">Yemen 2</option><option value="12">Minsk</option><option value="13">Chechnya</option><option value="14">Lorelei</option><option value="6">Tokyo</option><option value="7">Myanmar</option><option value="15">Zurich</option><option value="16">Montenegro</option><option value="8">Ukraine</option><option value="9">Italy</option><option value="17">Training Center</option></select></label>
-            <label class="dc-lbl">Join Filter<select id="dcPrevFilter"><option value="0">None</option><option value="1">Contacts Only</option><option value="2">Cell Only (shows Agency Cell)</option></select></label>
+            <label class="dc-lbl"><span id="dcLblPrevMission">Mission</span><select id="dcPrevMission"><option value="0">Carthage 1</option><option value="1">Carthage 2</option><option value="2">Carthage 3</option><option value="3">Belarus 1</option><option value="4">Belarus 2</option><option value="10">Kyrgyzstan</option><option value="11">Yemen 1</option><option value="5">Yemen 2</option><option value="12">Minsk</option><option value="13">Chechnya</option><option value="14">Lorelei</option><option value="6">Tokyo</option><option value="7">Myanmar</option><option value="15">Zurich</option><option value="16">Montenegro</option><option value="8">Ukraine</option><option value="9">Italy</option><option value="17">Training Center</option></select></label>
+            <label class="dc-lbl"><span id="dcLblPrevFilter">Join Filter</span><select id="dcPrevFilter"><option value="0">None</option><option value="1">Contacts Only</option><option value="2">Cell Only (shows Agency Cell)</option></select></label>
           </div>
           <div class="row" style="margin-bottom:6px;flex-wrap:wrap;gap:10px;padding:6px 8px;background:var(--chip);border-radius:5px;border:1px solid var(--line)">
             <label style="display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;cursor:pointer" title="When checked, dragging snaps items to the 3-column grid. Uncheck to freely drag ANY item anywhere on the card. Turning Grid Lock back on keeps free-placed items where they are unless dragged again."><input type="checkbox" id="dcGridLock" checked> Grid Lock (Snap to Grid)</label>
@@ -291,31 +368,31 @@ constexpr const char* kBodyDiscord = R"HTML(
       </div>
     </div>
   </section>
-  <section>
-    <h2>Actions</h2>
-    <form class="row" id="fAnnounce"><input type="text" id="announceText" maxlength="200" placeholder="Announcement to every player"><button class="primary" type="submit">Announce</button></form>
+)HTML";
+
+constexpr const char* kBodyActions = R"HTML(
+  <section id="nativeActions" data-server>
+    <h2>Native server actions</h2><p class="mute">These actions affect the shared native process, not just one module.</p>
+    <form class="row" id="fAnnounce"><input type="text" id="announceText" maxlength="200" placeholder="Message to currently connected players"><button class="primary" type="submit">Broadcast now</button></form>
     <form class="row" id="fBan"><input type="text" id="banName" maxlength="31" placeholder="Account name"><select id="banMode" title="Ban time mode"><option value="hms" selected>Hours / Min / Sec</option><option value="until">Date Picker</option><option value="indefinite">Indefinite</option></select><span id="banHms"><input type="number" id="banHours" min="0" max="99999" value="24" size="4" title="Hours">h <input type="number" id="banMins" min="0" max="59" value="0" size="2" title="Minutes">m <input type="number" id="banSecs" min="0" max="59" value="0" size="2" title="Seconds">s</span><span id="banUntilWrap" class="hidden"><input type="datetime-local" id="banUntil" step="1" title="Ban return date and time"></span><input type="text" id="banReason" maxlength="160" placeholder="Custom ban message (optional)"><button class="danger" type="submit">Ban</button><button class="danger" type="button" id="banIndefBtn">Indefinite</button></form>
     <form class="row" id="fStop"><select id="stopKind"><option value="shutdown">Shutdown</option><option value="restart">Restart</option></select><input type="text" id="stopSecs" maxlength="8" value="60" size="6" title="seconds, 5m or now"><input type="text" id="stopReason" maxlength="120" placeholder="Reason shown to players (optional)"><button class="danger" type="submit">Schedule</button><button type="button" id="cancelStop">Cancel pending</button></form>
   </section>
-  <section id="secPolicy"><h2>Policy texts <span class="mute" id="policyVersion"></span></h2>
-    <form id="fUsage"><label>Terms of Use<textarea id="usageEdit" maxlength="8192"></textarea></label><button type="submit">Save Terms of Use</button></form>
-    <form id="fPrivacy"><label>Privacy policy (empty skips the page)<textarea id="privacyEdit" maxlength="8192"></textarea></label><button type="submit">Save privacy policy</button></form>
-    <h2>Announcements</h2><div id="announcementList"></div>
-    <form id="fAnnouncement"><label>Add announcement<textarea id="announcementNew" maxlength="2048"></textarea></label><button type="submit">Add</button> <button type="button" id="clearAnnouncements" class="danger">Clear all</button></form>
-  </section>
-  <section><h2>Players online</h2><div class="scroll"><table id="players"></table></div><div class="mute">Platform: an original-disc session (SCE-RT) shows as PS2; a real PS2 and PCSX2 send the same bytes, so the server cannot tell them apart. A port client older than 134web1 shows as port (unknown).</div></section>
-  <section><h2>Accounts &amp; Staff Roles</h2>
-    <form class="row" id="fCreateAcct"><input id="newAcctName" type="text" maxlength="31" placeholder="New account name" required><input id="newAcctPass" type="password" maxlength="64" placeholder="Password (no spaces)" required><select id="newAcctGame" title="Game Scope"><option value="sfos" selected>Game: Syphon Filter OS</option><option value="sfdm">Game: SF Dark Mirror</option><option value="socom2">Game: SOCOM II</option><option value="killzone">Game: Killzone</option><option value="tmho">Game: Twisted Metal HO</option><option value="rcuya">Game: Ratchet UYA</option><option value="all">All Games (Global)</option></select><select id="newAcctRole" title="Account role"><option value="player" selected>Player</option><option value="mod:sfos" class="optGameMod">Game Mod (SFOS)</option><option value="mod:socom2" class="optGameMod">Game Mod (SOCOM II)</option><option value="mod:killzone" class="optGameMod">Game Mod (Killzone)</option><option value="moderator" id="optRoleMod">Global Moderator (All Games)</option><option value="admin" id="optRoleAdmin">Global Admin (Full Server)</option></select><button class="primary" type="submit">Create account</button></form>
+  <section id="nativePlayers"><h2>Native connected players</h2><div class="scroll"><table id="players"></table></div><div class="mute">Identified original-disc sessions are labeled PCSX2, PS2 (hardware), or PS3 (backwards compatible). If detection is unavailable, the client is shown as an original-disc session with an unknown platform.</div></section>
+  <section id="nativeAccounts"><h2>Native accounts &amp; staff roles</h2>
+    <p id="nativeAccountScope" class="mute">All native accounts</p>
+    <form class="row" id="fCreateAcct"><input id="newAcctName" type="text" maxlength="31" placeholder="New account name" required><input id="newAcctPass" type="password" maxlength="64" placeholder="Password (no spaces)" required><label>Game scope<select id="newAcctGame" required><option value="sfos">Syphon Filter: The Omega Strain</option></select></label><label>Role<select id="newAcctRole" required><option value="player">Player</option></select></label><button class="primary" type="submit">Create account</button></form>
     <form class="row" id="accountSearch"><input id="accountQuery" type="text" maxlength="64" placeholder="Search account name"><button type="submit">Search</button></form>
     <div class="scroll"><table id="accountTable"></table></div>
     <div class="row"><button id="accountPrev" type="button">Previous</button> <span id="accountPage" class="mute"></span> <button id="accountNext" type="button">Next</button></div>
   </section>
-  <section><h2>Open games</h2><div class="scroll"><table id="games"></table></div></section>
-  <div class="two">
+  <section id="nativeMatches"><h2>Native open games</h2>
+    <p id="nativeMatchScope" class="mute">All native games</p><p id="nativeMatchWarning" class="banner hidden" role="status">This server version cannot identify every room by module. Only confirmed rooms are shown here. Use Server operations for all rooms.</p>
+    <div class="scroll"><table id="games"></table></div></section>
+  <div class="two" data-server>
     <section><h2>Recent results</h2><div class="scroll"><table id="results"></table></div></section>
     <section><h2>Bans</h2><div class="scroll"><table id="bans"></table></div></section>
   </div>
-  <section><h2>Log <span class="mute" id="logstate"></span></h2><pre id="log"></pre></section>
+  <section data-server><h2>Log <span class="mute" id="logstate"></span></h2><pre id="log"></pre></section>
 </main>
 </div>
 <div id="toast" class="hidden"></div>
@@ -325,6 +402,7 @@ constexpr const char* kScript = R"HTML(<script nonce="{{NONCE}}">
 "use strict";
 const $ = (id) => document.getElementById(id);
 let csrf = null, myWho = "", myRole = "admin", myAcctId = 0, myMfa = false, pendingMfaSecret = "", logAfter = 0, timer = null, logTimer = null, accountPage = 0, accountQuery = "", accountPages = 0;
+let nativeAccountGame = "", nativeMatchGame = "", moduleList = [], currentModule = "", moduleTab = "players", serverView = false, lastStatus = null;
 function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined && text !== null) e.textContent = String(text); if (cls) e.className = cls; return e; }
 function dur(s) { s = Number(s) || 0; const d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60; return (d ? d + "d " : "") + (d || h ? h + "h " : "") + m + "m " + (s % 60) + "s"; }
 function when(t) { return t ? new Date(t * 1000).toLocaleString() : "-"; }
@@ -347,25 +425,36 @@ function updateMfaUi() {
   $("mfaSetupArea").classList.toggle("hidden", myMfa);
   $("fMfaDisable").classList.toggle("hidden", !myMfa);
 }
-function showLogin(msg) { csrf = null; clearInterval(timer); clearInterval(logTimer); $("app").classList.add("hidden"); $("login").classList.remove("hidden"); $("lerr").textContent = msg || ""; }
+function showLogin(msg) {
+  csrf = null; clearInterval(timer); clearInterval(logTimer); $("app").classList.add("hidden"); $("login").classList.remove("hidden"); $("lerr").textContent = msg || "";
+  lastStatus = null; moduleList = [];
+  delete $("newAcctGame").dataset.games;
+  $("moduleConfig").replaceChildren(); delete $("moduleConfig").dataset.signature;
+  for (const id of ["uyaEulaTitle", "uyaEulaBody", "uyaAnnouncementTitle", "uyaAnnouncementBody"]) {
+    $(id).value = ""; delete $(id).dataset.serverValue;
+  }
+  $("uyaEditor").classList.add("hidden");
+  $("uyaMenuUnavailable").classList.add("hidden");
+  $("uyaPlayers").replaceChildren();
+  $("uyaCounts").textContent = "";
+  $("uyaResetHelp").classList.add("hidden");
+  $("uyaState").textContent = "Checking Horizon integration…";
+}
 function showApp(who, role, acctId, mfaEnabled) {
   myWho = who || "";
   myRole = role || "admin";
   myAcctId = Number(acctId) || 0;
   myMfa = Boolean(mfaEnabled);
   const isAdmin = myRole === "admin";
+  const scoped = myRole === "game_moderator";
   $("login").classList.add("hidden");
   $("app").classList.remove("hidden");
   $("who").textContent = "signed in: " + myWho + " (" + myRole + ")";
-  $("secGameModules").classList.toggle("hidden", !isAdmin);
-  $("secDnas").classList.toggle("hidden", !isAdmin);
-  $("secDiscord").classList.toggle("hidden", !isAdmin);
+  $("navModules").classList.toggle("hidden", !isAdmin && !scoped);
+  $("navServer").classList.toggle("hidden", scoped);
   $("fStop").classList.toggle("hidden", !isAdmin);
-  $("secPolicy").classList.toggle("hidden", !isAdmin);
-  $("optRoleMod").disabled = !isAdmin;
-  $("optRoleAdmin").disabled = !isAdmin;
-  for (const o of document.querySelectorAll(".optGameMod")) o.disabled = !isAdmin;
-  if (!isAdmin) $("newAcctRole").value = "player";
+  $("fCreateAcct").classList.toggle("hidden", scoped);
+  setView("", "", !isAdmin && !scoped);
   updateMfaUi();
   refresh(); loadAccounts(); pollLog(); timer = setInterval(refresh, 3000); logTimer = setInterval(pollLog, 2000);
 }
@@ -390,12 +479,52 @@ function table(t, heads, rows, empty) {
 function btn(text, cls, fn) { const b = el("button", text, cls); b.type = "button"; b.addEventListener("click", fn); return b; }
 function group(...nodes) { const s = el("span"); for (const n of nodes) { s.append(n, " "); } return s; }
 function chip(text) { return el("span", text, "chip" + (String(text).startsWith("PS2") ? " ps2" : "")); }
+function gameChoices() {
+  return moduleList.filter(g => g.id !== "rcuya").map(g => [g.id, g.name]);
+}
+function scopeOptions() { return [...gameChoices(), ["all", "All native games"]]; }
+function roleOptions() {
+  return myRole !== "admin" ? [["player", "Player"]] : [
+    ["player", "Player"], ...gameChoices().map(([id, label]) => ["mod:" + id, "Moderator: " + label]),
+    ["moderator", "Global moderator"], ["admin", "Global admin"]
+  ];
+}
+function fillOptions(select, choices, value) {
+  const options = choices.map(([id, label]) => {
+    const option = el("option", label); option.value = id; return option;
+  });
+  if (!choices.some(([id]) => id === value)) {
+    const option = el("option", "Select an option"); option.value = ""; option.disabled = true;
+    options.unshift(option);
+    value = "";
+  }
+  select.replaceChildren(...options);
+  select.value = value;
+}
+function accountSelect(label, choices, value, save) {
+  const field = el("label", label);
+  const select = el("select");
+  fillOptions(select, choices, value);
+  const button = btn("Save " + label.toLowerCase(), "", async () => {
+    if (!select.value) return;
+    button.disabled = true;
+    try { await save(select.value); } finally { button.disabled = false; }
+  });
+  field.append(select);
+  return group(field, button);
+}
 async function loadAccounts() {
-  const requested = accountPage;
-  const j = await api("/api/accounts?q=" + encodeURIComponent(accountQuery) + "&page=" + requested + "&limit=25");
+  const requested = accountPage, game = nativeAccountGame;
+  const j = await api("/api/accounts?q=" + encodeURIComponent(accountQuery) + "&game=" + encodeURIComponent(game) + "&page=" + requested + "&limit=25");
   if (j._status === 401) return showLogin("Your session ended. Sign in again.");
-  if (j._status !== 200 || requested !== accountPage || j.query !== accountQuery) {
+  if (j._status !== 200 || requested !== accountPage || game !== nativeAccountGame || j.query !== accountQuery) {
     if (j._status !== 200) $("accountPage").textContent = j.error || ("HTTP " + j._status);
+    return;
+  }
+  if (game && j.game_id !== game) {
+    table($("accountTable"), ["Accounts"], [], "This server version does not support scoped account lists. Open Server operations for all accounts.");
+    $("accountPage").textContent = "";
+    $("accountPrev").disabled = $("accountNext").disabled = true;
     return;
   }
   accountPages = Math.ceil(j.total / j.limit);
@@ -405,26 +534,22 @@ async function loadAccounts() {
     const roleLabel = a.admin ? "global admin" : (a.moderator ? "global mod" : (modGames.length ? ("mod:" + modGames.join(",")) : "player"));
     const roleNodes = [chip("game:" + (a.game_id || "sfos")), chip(roleLabel)];
     if (a.mfa) roleNodes.push(chip("MFA"));
-    const actions = [
+    const actions = myRole === "game_moderator" ? [] : [
       a.banned ? btn("Unban", "", () => act({ action: "unban", name: a.name }, "Unban " + a.name + "?")) :
-        btn("Ban", "danger", () => { $("banName").value = a.name; $("banReason").focus(); }),
+        btn("Ban", "danger", () => prepareBan(a.name)),
       btn("Set Password", "", () => {
         const pw = prompt("Enter new password for " + a.name + " (1..64 printable characters, no spaces):");
         if (pw) act({ action: "set_password", name: a.name, password: pw });
       })
     ];
     if (myRole === "admin") {
-      actions.push(btn("Game Scope", "", () => {
-        const g = prompt("Assign " + a.name + " to a game module ID (e.g. sfos, socom2, killzone, or all):", a.game_id || "sfos");
-        if (g) act({ action: "user_game", name: a.name, game_id: g.trim() });
-      }));
-      actions.push(btn("Game Mod", "", () => {
-        const g = prompt("Grant per-game Moderator access for " + a.name + " (enter game ID e.g. sfos, socom2, or none to clear):", modGames[0] || "sfos");
-        if (g) act({ action: "mod_game", name: a.name, game_id: g.trim() });
-      }));
-      if (!a.moderator) actions.push(btn("Make Global Mod", "", () => act({ action: "set_role", name: a.name, role: "moderator" }, "Grant Global Moderator role (all games) to " + a.name + "?")));
-      if (!a.admin) actions.push(btn("Make Admin", "", () => act({ action: "set_role", name: a.name, role: "admin" }, "Grant full Global Admin role to " + a.name + "?")));
-      if (roleLabel !== "player") actions.push(btn("Make Player", "", () => act({ action: "set_role", name: a.name, role: "player" }, "Remove all staff roles from " + a.name + "?")));
+      actions.push(accountSelect("Game scope", scopeOptions(), a.game_id || "sfos",
+        game_id => act({action:"user_game", name:a.name, game_id})));
+      const currentRole = a.admin ? "admin" : a.moderator ? "moderator" :
+        modGames.length === 1 ? "mod:" + modGames[0] : modGames.length ? "" : "player";
+      actions.push(accountSelect("Role", roleOptions(), currentRole, role =>
+        act({action:"set_role", name:a.name, role}, role === "admin" || role === "moderator"
+          ? "Grant " + role + " privileges across all native games to " + a.name + "?" : "")));
       if (a.mfa) actions.push(btn("Clear MFA", "danger", () => act({ action: "clear_mfa", name: a.name }, "Clear Authenticator MFA for " + a.name + "?")));
       actions.push(btn("Delete", "danger", async (event) => {
         const typed = prompt("Delete account " + a.name + " and its stats? This clears contacts and Cell membership. If this account leads a Cell, that Cell is disbanded. Existing recovery backups are retained. Type the exact account name to confirm:");
@@ -451,16 +576,11 @@ function syncEditor(area, value) {
   if (area.dataset.serverValue === undefined || area.value === area.dataset.serverValue) area.value = value;
   area.dataset.serverValue = value;
 }
-function renderPolicy(p) {
+)HTML";
+
+constexpr const char* kScriptStatus = R"HTML(function renderPolicy(p) {
   $("policyVersion").textContent = "version " + p.version;
   syncEditor($("usageEdit"), p.usage); syncEditor($("privacyEdit"), p.privacy);
-  if ($("discordUrl")) {
-    syncEditor($("discordUrl"), p.discord_webhook || "");
-    $("discordState").textContent = p.discord_webhook
-      ? "Active - each hosted match opens one Discord embed card and updates it in place as players join/leave and when the mission ends."
-      : "Not configured. Paste a Discord channel webhook URL to post a live-updating match card whenever a mission is hosted, players join/leave, and when the mission ends.";
-  }
-  if (p.discord_card) syncDiscordCard(p.discord_card);
   const list = $("announcementList");
   while (list.children.length > p.announcements.length) list.lastChild.remove();
   p.announcements.forEach((value, i) => {
@@ -477,42 +597,51 @@ function renderPolicy(p) {
   });
 }
 function render(s) {
+  lastStatus = s;
   const v = s.server;
   $("title").firstChild.textContent = v.name + " ";
-  $("subtitle").textContent = v.version + " | up " + dur(v.uptime_s) + " | mod_policy " + v.mod_policy + " | cheats " + (v.allow_cheats ? "on" : "off");
-  const st = $("stats"); st.replaceChildren();
-  const add = (n, l) => { const d = el("div", null, "stat"); d.append(el("b", n), el("span", l)); st.append(d); };
-  add(v.logged_in, "players logged in"); add(v.connections.total, "connections (" + v.connections.port + " port, " + v.connections.original + " original)");
-  add(v.games, "open games"); add(v.accounts, "accounts (" + v.banned + " banned)"); add(s.stats.results, "finished games kept"); add(v.tick.p99_ms.toFixed(2) + " ms", "loop work p99");
-  $("memory").textContent = v.memory ? "process: " + v.memory : "";
-  renderPolicy(s.policy);
-  if ($("gameModulesTable") && Array.isArray(s.game_modules)) {
-    table($("gameModulesTable"), ["Module", "Title & AppIDs", "Status", "Activity", "User Scope", "Server Pool", "Actions"],
-      s.game_modules.map((gm) => [
-        el("b", gm.id),
-        group(el("span", gm.name), el("div", gm.regions_label || ("AppIDs: " + (gm.app_ids || []).join(", ")), "mute")),
-        chip(gm.status),
-        (gm.online_players || 0) + " players / " + (gm.active_matches || 0) + " rooms",
-        gm.separate_users ? "Isolated Users" : "Shared Users",
-        gm.pool_mode === "remote" ? ("Remote: " + (gm.pool_endpoint || "-")) : "Local Node",
-        group(
-          gm.status !== "online" ? btn("Set Online", "primary", () => act({ action: "game_module", operation: "set_status", game_id: gm.id, status: "online" })) : "",
-          gm.status !== "maintenance" ? btn("Maintenance", "", () => act({ action: "game_module", operation: "set_status", game_id: gm.id, status: "maintenance" }, "Put " + gm.name + " into Maintenance mode (blocks new rooms while keeping other games online)?")) : "",
-          gm.status !== "disabled" ? btn("Disable", "danger", () => act({ action: "game_module", operation: "set_status", game_id: gm.id, status: "disabled" }, "Disable " + gm.name + " and close its active rooms without affecting other games?")) : "",
-          btn("Drain Rooms", "danger", () => act({ action: "game_module", operation: "drain", game_id: gm.id }, "Close all active rooms in " + gm.name + " only?")),
-          btn(gm.separate_users ? "Share Users" : "Isolate Users", "", () => act({ action: "game_module", operation: "set_separate_users", game_id: gm.id, separate_users: gm.separate_users ? "0" : "1" })),
-          btn("Pool Node", "", () => {
-            const ep = prompt("Enter remote server pool IP:Port for " + gm.name + " (or leave empty for Local Node):", gm.pool_endpoint || "");
-            if (ep === null) return;
-            act({ action: "game_module", operation: "set_pool", game_id: gm.id, pool_mode: ep.trim() ? "remote" : "local", pool_endpoint: ep.trim() });
-          }),
-          btn("Discord URL", "", () => {
-            const u = prompt("Optional dedicated Discord Webhook URL for " + gm.name + " (leave empty to use default server webhook):", gm.discord_webhook_url || "");
-            if (u === null) return;
-            act({ action: "game_module", operation: "set_webhook", game_id: gm.id, url: u.trim() });
-          })
-        )
-      ]), "No game modules configured.");
+  $("subtitle").textContent = v.version;
+  if (v.connections) {
+    $("subtitle").textContent += " | up " + dur(v.uptime_s) + " | mod_policy " + v.mod_policy + " | cheats " + (v.allow_cheats ? "on" : "off");
+    const st = $("stats"); st.replaceChildren();
+    const add = (n, l) => { const d = el("div", null, "stat"); d.append(el("b", n), el("span", l)); st.append(d); };
+    add(v.logged_in, "players logged in"); add(v.connections.total, "connections (" + v.connections.port + " port, " + v.connections.original + " original)");
+    add(v.games, "open games"); add(v.accounts, "accounts (" + v.banned + " banned)"); add(s.stats.results, "finished games kept"); add(v.tick.p99_ms.toFixed(2) + " ms", "loop work p99");
+    $("memory").textContent = v.memory ? "process: " + v.memory : "";
+  }
+  const modules = s.policy.game_modules || [];
+  const nextGames = JSON.stringify(modules.filter(g => g.id !== "rcuya").map(g => [g.id, g.name]));
+  if ($("newAcctGame").dataset.games !== nextGames) {
+    $("newAcctGame").dataset.games = nextGames;
+    moduleList = modules;
+    fillOptions($("newAcctGame"), scopeOptions(), $("newAcctGame").value || "sfos");
+    fillOptions($("newAcctRole"), roleOptions(), $("newAcctRole").value || "player");
+    loadAccounts();
+  }
+  if (myRole === "admin" || myRole === "game_moderator") renderModules(modules);
+  if (myRole === "admin") {
+    renderUya(s.uya);
+    renderPolicy(s.policy);
+    const activeModId = currentModule || "sfos";
+    const activeMod = modules.find(g => g.id === activeModId) || modules.find(g => g.id === "sfos");
+    const discord = activeMod?.discord;
+    const webhooks = Array.isArray(discord?.webhooks) ? discord.webhooks
+      : (discord?.webhook ? discord.webhook.split(",").filter(Boolean) : (activeModId === "sfos" && s.policy.discord_webhook ? [s.policy.discord_webhook] : []));
+    $("discordTitle").textContent = (activeMod?.name || "Game Module") + " Discord Match Cards & Layout Studio";
+    $("discordState").textContent = webhooks.length > 0
+      ? `Active (${webhooks.length} webhook${webhooks.length === 1 ? "" : "s"} configured) - each hosted ${activeMod?.name || activeModId} match posts and live-updates across all listed Discord servers.`
+      : `Not configured for ${activeMod?.name || activeModId}. Add one or more Discord webhook URLs to post live match cards.`;
+    const wList = $("discordWebhookList");
+    wList.replaceChildren(...webhooks.map((u, idx) => {
+      const row = el("div", null, "row");
+      row.style.cssText = "padding:6px 10px;background:var(--chip);border:1px solid var(--line);border-radius:6px;justify-content:space-between";
+      const left = group(el("span", "#" + (idx + 1), "chip"), el("span", u, "mono"));
+      const rm = btn("Remove", "danger", () => act({ action: "discord", game_id: activeModId, operation: "remove", url: u }, "Remove this Discord webhook from " + (activeMod?.name || activeModId) + "?"));
+      row.append(left, rm);
+      return row;
+    }));
+    const card = discord?.card ?? (activeModId === "sfos" ? s.policy.discord_card : null);
+    if (card) syncDiscordCard(card, activeModId);
   }
   $("dnasState").textContent = v.dnas || "unavailable";
   for (const b of $("dnasActions").querySelectorAll("button")) b.disabled = !v.dnas || v.dnas === "unavailable";
@@ -520,17 +649,24 @@ function render(s) {
   if (v.pending) { p.textContent = "A " + v.pending.kind + " is scheduled in " + v.pending.seconds_left + " s" + (v.pending.reason ? ": " + v.pending.reason : "") + "."; p.classList.remove("hidden"); }
   else p.classList.add("hidden");
   table($("players"), ["Name", "Platform", "Kind", "Address", "Where", "Game", "Connected", ""],
-    s.players.map((x) => [
+    s.players.filter(x => !currentModule || x.game_id === currentModule).map((x) => [
       x.logged_in ? x.name + (x.admin ? " (admin)" : (x.moderator ? " (mod)" : "")) : el("span", "(not logged in)", "mute"),
       group(chip(x.platform), el("span", x.note || (x.os ? "build " + x.build : ""), "mute")),
       x.kind, x.address, (x.region ? x.region + " · " : "") + x.lobby, x.game_display || x.game || "", dur(x.connected_s) + " ago",
       x.logged_in ? group(
         btn("Message", "", () => { const t = prompt("Private message to " + x.name); if (t) act({ action: "message", name: x.name, text: t }); }),
         btn("Kick", "danger", () => { const r = prompt("Kick " + x.name + ": reason (optional)", ""); if (r !== null) act({ action: "kick", name: x.name, reason: r }); }),
-        btn("Ban", "danger", () => { $("banName").value = x.name; $("banReason").focus(); })) : ""]),
+        ...(myRole === "game_moderator" ? [] : [btn("Ban", "danger", () => prepareBan(x.name))])) : ""]),
     "Nobody is connected.");
+  const matchModule = modules.find(gm => gm.id === nativeMatchGame);
+  const scopedWorlds = !nativeMatchGame ? null : new Set(matchModule?.world_ids ??
+    s.players.filter(p => p.game_id === nativeMatchGame && p.logged_in && p.world_id).map(p => p.world_id));
+  if (scopedWorlds && !matchModule?.world_ids && matchModule?.active_matches === s.games.length) {
+    for (const game of s.games) scopedWorlds.add(game.world_id);
+  }
+  $("nativeMatchWarning").classList.toggle("hidden", !scopedWorlds || !matchModule || scopedWorlds.size >= matchModule.active_matches);
   table($("games"), ["World", "Name", "Region / Mission / Filter", "Host", "Players", "Age", ""],
-    s.games.map((g) => [g.world_id, g.name + (g.password ? " (password)" : ""),
+    s.games.filter(g => !scopedWorlds || scopedWorlds.has(g.world_id)).map((g) => [g.world_id, g.name + (g.password ? " (password)" : ""),
       (g.region ? g.region + " · " : "") + (g.mission_name ? g.mission_name + " / " + (g.filter_name || "-") : (g.mission === null ? (g.name_fields ? "fields " + g.name_fields.join(" / ") : "-") : g.mission + " / " + g.filter)),
       g.host + " (" + g.host_address + ")" + (g.original_host ? " PS2 host" : ""),
       group(...g.players.map((q) => chip(q.name + ": " + q.platform)), el("span", g.players.length + "/" + g.max_players, "mute")),
@@ -549,10 +685,16 @@ function render(s) {
 async function refresh() {
   const s = await api("/api/status");
   if (s._status === 401) return showLogin("Your session ended. Sign in again.");
-  if (s._status !== 200) { $("subtitle").textContent = s.error || ("HTTP " + s._status); return; }
+  if (s._status !== 200) {
+    lastStatus = null;
+    $("subtitle").textContent = s.error || ("HTTP " + s._status);
+    if (myRole === "admin") renderUya(undefined);
+    return;
+  }
   render(s);
 }
 async function pollLog() {
+  if (myRole === "game_moderator") return;
   const j = await api("/api/log?after=" + logAfter);
   if (j._status !== 200) { $("logstate").textContent = "(not updating)"; return; }
   $("logstate").textContent = "";
@@ -657,24 +799,222 @@ $("accountPrev").addEventListener("click", () => { if (accountPage > 0) { --acco
 $("accountNext").addEventListener("click", () => { if (accountPage + 1 < accountPages) { ++accountPage; loadAccounts(); } });
 $("fStop").addEventListener("submit", (e) => { e.preventDefault(); const k = $("stopKind").value; act({ action: k, seconds: $("stopSecs").value.trim(), reason: $("stopReason").value }, "Schedule a " + k + " in " + $("stopSecs").value + "? Players are warned."); });
 $("cancelStop").addEventListener("click", () => act({ action: "cancel" }));
-$("fUsage").addEventListener("submit", (e) => { e.preventDefault(); act({ action: "policy_text", part: "usage", value: $("usageEdit").value }, "Save new Terms of Use? The policy version will increase."); });
+$("fUsage").addEventListener("submit", (e) => { e.preventDefault(); act({ action: "policy_text", part: "usage", value: $("usageEdit").value }, "Save the new EULA? The policy version will increase."); });
 $("fPrivacy").addEventListener("submit", (e) => { e.preventDefault(); act({ action: "policy_text", part: "privacy", value: $("privacyEdit").value }, "Save privacy policy? The policy version will increase."); });
 $("fAnnouncement").addEventListener("submit", async (e) => { e.preventDefault(); const j = await act({ action: "policy_announcement", operation: "add", value: $("announcementNew").value }); if (j && j.ok) $("announcementNew").value = ""; });
 $("clearAnnouncements").addEventListener("click", () => act({ action: "policy_announcement", operation: "clear" }, "Remove all announcements?"));
-$("fDiscord").addEventListener("submit", (e) => {
+$("fDiscord").addEventListener("submit", async (e) => {
   e.preventDefault();
   const u = $("discordUrl").value.trim();
   if (!u) { toast("Enter a Discord webhook URL.", true); return; }
-  act({ action: "discord", operation: "set", url: u });
+  const gid = currentModule || "sfos";
+  const j = await act({ action: "discord", game_id: gid, operation: "add", url: u });
+  if (j && j.ok) $("discordUrl").value = "";
 });
-$("discordTestBtn").addEventListener("click", () => act({ action: "discord", operation: "test" }));
+$("discordTestBtn").addEventListener("click", () => act({ action: "discord", game_id: currentModule || "sfos", operation: "test" }));
 $("discordClearBtn").addEventListener("click", async () => {
-  const j = await act({ action: "discord", operation: "clear" }, "Disable Discord webhook notifications?");
+  const gid = currentModule || "sfos";
+  const j = await act({ action: "discord", game_id: gid, operation: "clear" }, "Clear all Discord webhooks for this game module?");
   if (j && j.ok) $("discordUrl").value = "";
 });
 for (const b of $("dnasActions").querySelectorAll("button")) b.addEventListener("click", () => {
   const op = b.dataset.dnas;
   act({ action: "dnas", operation: op }, op === "status" ? null : op + " the DNAS service?");
+});
+)HTML";
+
+constexpr const char* kScriptModules = R"HTML(
+function scopeAccounts(id, name) {
+  if (nativeAccountGame === id) return;
+  nativeAccountGame = id; accountPage = 0;
+  $("nativeAccountScope").textContent = id ? "Native accounts assigned to " + name : "All native accounts";
+  $("accountTable").replaceChildren();
+  loadAccounts();
+}
+const moduleStatus = status => ({online:"Online", maintenance:"Maintenance", disabled:"Disabled"})[status] || "Unknown";
+function setView(id, tab, server, focus = false) {
+  const admin = myRole === "admin";
+  const scoped = myRole === "game_moderator";
+  const gm = moduleList.find(m => m.id === id);
+  const uya = id === "rcuya";
+  currentModule = ((admin || scoped) && gm) || (admin && uya) ? id : "";
+  serverView = !scoped && (server || !admin);
+  moduleTab = tab || "players";
+  const native = Boolean(currentModule && !uya);
+  const hasModule = Boolean(currentModule);
+  const sfosAdmin = admin && !serverView && currentModule === "sfos";
+  const uyaAdmin = admin && !serverView && uya;
+  const overview = !serverView && !currentModule;
+  const name = uya ? "Ratchet & Clank: Up Your Arsenal" : gm?.name;
+  $("navModules").setAttribute("aria-current", String(!serverView));
+  $("navServer").setAttribute("aria-current", String(serverView));
+  $("viewLabel").textContent = currentModule ? "Game module / " + currentModule : "Operations dashboard";
+  $("viewTitle").textContent = currentModule ? name : serverView ? "Server operations" : "Game modules";
+  $("viewCopy").textContent = native ? "Native OpenMedius / " + (gm.regions_label || gm.platform_family || "PlayStation")
+    : currentModule ? "Horizon backend / PS2, PCSX2 & PS3 hardware probe, cities, matches, policies, and Discord."
+    : serverView ? "Shared services, all native activity, and global moderation."
+    : "Select a game to manage its players, rooms, and supported settings.";
+  document.querySelectorAll("[data-server]").forEach(panel => panel.classList.toggle("hidden", !serverView || (!admin && panel.hasAttribute("data-admin"))));
+  $("secGameModules").classList.toggle("hidden", !overview);
+  $("openUya").closest("article").classList.toggle("hidden", !admin);
+  $("fAddGameModule").classList.toggle("hidden", !admin);
+  $("uyaCard").classList.toggle("hidden", !(uyaAdmin && (moduleTab === "players" || moduleTab === "matches" || moduleTab === "policies")));
+  $("uyaPlayersSection").classList.toggle("hidden", !(uyaAdmin && moduleTab === "players"));
+  $("uyaMatchesSection").classList.toggle("hidden", !(uyaAdmin && moduleTab === "matches"));
+  $("uyaEditor").classList.toggle("hidden", !(uyaAdmin && moduleTab === "policies"));
+  $("nativePlayers").classList.toggle("hidden", !serverView && !(native && moduleTab === "players"));
+  $("nativeAccounts").classList.toggle("hidden", !serverView && !(native && moduleTab === "users"));
+  $("nativeMatches").classList.toggle("hidden", !serverView && !(native && moduleTab === "matches"));
+  $("nativeModuleSettings").classList.toggle("hidden", !(admin && hasModule && moduleTab === "settings"));
+  $("secPolicy").classList.toggle("hidden", !(sfosAdmin && moduleTab === "policies"));
+  $("secDiscord").classList.toggle("hidden", !(admin && hasModule && moduleTab === "discord"));
+  $("moduleTabs").classList.toggle("hidden", !hasModule);
+  $("moduleTabs").replaceChildren(...(hasModule ? (uya ? [
+    ["players", "Connected players"], ["matches", "Matches & rooms"],
+    ...(admin ? [["settings", "Configuration"], ["policies", "Policies & announcements"], ["discord", "Discord"]] : [])
+  ] : [
+    ["players", "Connected players"], ["users", "Users"], ["matches", "Matches"],
+    ...(admin ? [["settings", "Configuration"]] : []),
+    ...(sfosAdmin ? [["policies", "Policies & announcements"]] : []),
+    ...(admin ? [["discord", "Discord"]] : [])
+  ]).map(([key, label]) => {
+    const b = btn(label, "", () => setView(id, key, false, true));
+    b.setAttribute("aria-current", String(key === moduleTab));
+    return b;
+  }) : []));
+  scopeAccounts(native ? id : "", name);
+  nativeMatchGame = native ? id : "";
+  $("nativeMatchScope").textContent = native ? "Native matches in " + name : "All native games";
+  if (native && moduleTab === "users" && [...$("newAcctGame").options].some(o => o.value === id)) $("newAcctGame").value = id;
+  if (lastStatus) render(lastStatus);
+  if (focus) $("viewTitle").focus();
+}
+function prepareBan(name) {
+  setView("", "", true);
+  $("banName").value = name;
+  $("banReason").focus();
+}
+$("navModules").addEventListener("click", () => setView("", "", false, true));
+$("navServer").addEventListener("click", () => setView("", "", true, true));
+$("openUya").addEventListener("click", () => setView("rcuya", "", false, true));
+function renderModules(modules) {
+  moduleList = modules;
+  const grid = $("nativeModuleCards");
+  const native = modules.filter(m => m.id !== "rcuya");
+  const ids = native.map(m => m.id).join(",");
+  if (grid.dataset.ids !== ids) {
+    grid.dataset.ids = ids;
+    grid.replaceChildren(...native.map(gm => {
+      const card = el("article", null, "module-card");
+      const open = btn("", "module-open", () => setView(gm.id, "players", false, true));
+      for (const cls of ["module-status", "module-name", "module-metrics", "mute"]) open.append(el("span", null, cls));
+      card.append(open);
+      return card;
+    }));
+  }
+  native.forEach((gm, index) => {
+    const open = grid.children[index].firstElementChild;
+    [moduleStatus(gm.status), gm.name, `${gm.online_players ?? "—"} players · ${gm.authenticated_connections ?? "—"} authenticated connections · ${gm.active_matches ?? "—"} active matches`,
+      gm.regions_label || gm.platform_family || gm.id].forEach((label, i) => { open.children[i].textContent = label; });
+  });
+  const gm = modules.find(m => m.id === currentModule);
+  if (!gm || moduleTab !== "settings") return;
+  const config = $("moduleConfig");
+  const signature = JSON.stringify([moduleTab, gm.id, gm.name, gm.status, gm.separate_users, gm.pool_mode, gm.pool_endpoint]);
+  if (config.dataset.signature === signature) return;
+  config.dataset.signature = signature;
+  const moduleAction = (operation, options) => ({action:"game_module", operation, game_id:gm.id, ...options});
+  const setStatus = (status, question) => act(moduleAction("set_status", {status}), question);
+  const actions = el("div", null, "module-actions");
+  config.replaceChildren(el("p", moduleStatus(gm.status) + " · " + (gm.separate_users ? "Isolated users" : "Shared users") +
+    " · " + (gm.pool_mode === "remote" ? "Pool: " + gm.pool_endpoint : "Local node"), "mute"),
+    el("p", "Disable closes only this module's rooms. Re-enable restores its routing. A process shutdown or restart affects all native games and is available under Server operations.", "mute"), actions);
+  if (gm.status !== "online") actions.append(btn("Set online", "primary", () => setStatus("online")));
+  if (gm.status !== "maintenance") actions.append(btn("Maintenance", "", () => setStatus("maintenance", "Block new native rooms for " + gm.name + "?")));
+  if (gm.status !== "disabled") actions.append(btn("Disable module", "danger", () => setStatus("disabled", "Disable native routing and close rooms for " + gm.name + "?")));
+  actions.append(btn("Drain rooms", "danger", () => act(moduleAction("drain"), "Close all native rooms in " + gm.name + " only?")),
+    btn(gm.separate_users ? "Share users" : "Isolate users", "", () => act(moduleAction("set_separate_users", {separate_users:gm.separate_users ? "0" : "1"}))),
+    btn("Set pool node", "", () => {
+      const ep = prompt("Pool endpoint for display (empty for local):", gm.pool_endpoint || "");
+      if (ep !== null) act(moduleAction("set_pool", {pool_mode:ep.trim() ? "remote" : "local", pool_endpoint:ep.trim()}));
+    }));
+}
+const uyaPairs = [
+  ["eula", "fUyaEula", "uyaEulaTitle", "uyaEulaBody", "UyaEulaTitle", "UyaEulaBody", 255],
+  ["announcement", "fUyaAnnouncement", "uyaAnnouncementTitle", "uyaAnnouncementBody", "UyaAnnouncementTitle", "UyaAnnouncementBody", 998],
+];
+function renderUya(uya) {
+  const snap = uya?.snapshot;
+  $("uyaState").textContent = !uya ? "Horizon integration status unavailable"
+    : !uya.configured ? "Horizon web integration not configured"
+    : snap ? "Horizon activity snapshot (live PS2 / PCSX2 / PS3 hardware probe enabled)"
+    : "Horizon activity snapshot unavailable or too old";
+  const activePl = snap ? snap.players.filter(p => p.state === "active").length : 0;
+  const customRooms = snap?.custom_rooms ?? 0;
+  $("uyaCounts").textContent = snap
+    ? `${activePl} active players · ${snap.connections} authenticated connections · ${snap.active_matches} active matches · ${customRooms} custom room${customRooms === 1 ? "" : "s"}`
+    : "";
+  $("uyaCardStatus").textContent = !uya?.configured ? "Not connected" : snap ? "Online (Horizon)" : "Activity unavailable";
+  $("uyaCardCounts").textContent = $("uyaCounts").textContent || "No live counts from this server";
+  $("uyaMenuUnavailable").classList.toggle("hidden", !uya?.configured || Boolean(uya.menu));
+  if (uya?.menu) for (const [, , title, body, titleKey, bodyKey] of uyaPairs) {
+    syncEditor($(title), uya.menu[titleKey]); syncEditor($(body), uya.menu[bodyKey]);
+  }
+  $("uyaPlayers").replaceChildren();
+  $("uyaGames").replaceChildren();
+  $("uyaChannels").replaceChildren();
+  $("uyaResetHelp").classList.toggle("hidden", !snap);
+  $("uyaResetHelp").textContent = uya?.can_queue_reset
+    ? "Reset is only for a stale login. Horizon rechecks inactivity before acting; a queued request is not a completed reset."
+    : "The Horizon reset queue is unavailable.";
+  if (snap) {
+    table($("uyaPlayers"), ["Name", "Platform", "Kind", "Address", "Where", "Game", "Connected", ""], snap.players.map(p => [
+      `${p.name} (#${p.account_id})${p.state === "stale" ? " [stale]" : ""}`,
+      group(chip(p.platform || "PS2"), el("span", [p.region, p.romver ? "ROM " + p.romver : ""].filter(Boolean).join(" · "), "mute")),
+      p.kind || "original",
+      p.address || "-",
+      p.where || (p.state === "stale" ? "Stale session" : "Lobby"),
+      p.game || "",
+      dur(p.connected_s || 0) + " ago",
+      group(
+        btn("Message", "", () => { const t = prompt("System message to " + p.name); if (t) act({ action: "uya_message", account_id: p.account_id, text: t }); }),
+        btn("Kick", "danger", () => { const r = prompt("Kick " + p.name + ": reason (optional)", ""); if (r !== null) act({ action: "uya_kick", account_id: p.account_id, reason: r }); }),
+        ...(p.reset_queued ? [el("span", "Reset queued", "mute")]
+          : p.state === "stale" && uya.can_queue_reset ? [btn("Queue stale reset", "", event => {
+            event.currentTarget.disabled = true;
+            const button = event.currentTarget;
+            act({ action: "uya_reset_stale", account_id: p.account_id }, "Queue a stale login reset for " + p.name + "?")
+              .finally(() => { button.disabled = false; });
+          })] : [])
+      )
+    ]), "No UYA players connected.");
+    table($("uyaGames"), ["World", "Name", "Region / Map / Mode / Rules", "Status", "Host", "Players", "Age", ""], (snap.games || []).map(g => [
+      g.world_id,
+      g.name + (g.password ? " (password)" : ""),
+      [g.region, g.city, g.map, g.mode, g.rules].filter(Boolean).join(" · "),
+      chip(g.status === "in_progress" ? "In Progress" : (g.status === "full" ? "Full (Staging)" : "Open to join")),
+      g.host + (g.host_address ? " (" + g.host_address + ")" : ""),
+      group(...(g.players || []).map(q => chip(q.name + ": " + q.platform)), el("span", (g.player_count || 0) + "/" + (g.max_players || 8), "mute")),
+      dur(g.age_s || 0),
+      btn("Close", "danger", () => act({ action: "uya_close_game", world_id: g.world_id }, "Close UYA match " + g.world_id + " (" + g.name + ")?"))
+    ]), "No open UYA matches.");
+    table($("uyaChannels"), ["ID", "City / Room Name", "Type", "Players", "Games", "Password"], (snap.channels || []).map(ch => [
+      ch.id,
+      ch.display_name || ch.name,
+      chip(ch.kind || "city"),
+      `${ch.player_count || 0} / ${ch.max_players || 64}`,
+      ch.game_count || 0,
+      ch.password ? "Required" : "Open"
+    ]), "No active UYA lobby channels.");
+  }
+}
+for (const [part, id, title, body, , , limit] of uyaPairs) $(id).addEventListener("submit", event => {
+  event.preventDefault();
+  const separator = !$(title).value ? 0 : part === "eula" ? 1 : 2;
+  if ($(title).value.length + separator + $(body).value.length > limit) {
+    toast("The title, separator and body must fit " + limit + " bytes.", true); return;
+  }
+  act({ action: "uya_menu", part, title: $(title).value, body: $(body).value });
 });
 )HTML";
 
@@ -699,13 +1039,18 @@ const DC_MISSIONS = {
   16: ["Montenegro", "10:00", "Budva, Montenegro: Niculescu's Villa Estate", 16],
   17: ["Training Center", "None", "IPCA European Command: Training Center", 0]
 };
+const DC_UYA_MAPS = [
+  "Bakisi Isles", "Hoven Gorge", "Outpost X12", "Korgon Outpost", "Metropolis",
+  "Blackwater City", "Command Center", "Blackwater Docks", "Aquatos Sewers", "Marcadia Palace"
+];
+const DC_UYA_MODES = ["Siege", "Capture the Flag", "Deathmatch", "Team Deathmatch"];
 const DC_PLATS = [
   ["ps2", "PS2"], ["pcsx2", "PCSX2"], ["ps3", "PS3"],
   ["pc", "PC"], ["linux", "Linux"], ["macos", "macOS"],
   ["xbox", "Xbox"], ["ps5", "PS5"], ["ps4", "PS4"],
   ["vita", "PS Vita"], ["switch", "Switch"], ["switch2", "Switch 2"]
 ];
-let dcState = null, dcServerSpec = "", dcDirty = false, dcDragKind = "", dcDragIdx = -1;
+let dcState = null, dcServerSpec = "", dcDirty = false, dcDragKind = "", dcDragIdx = -1, dcCurrentGame = "sfos";
 
 function pctEnc(s) {
   const bytes = new TextEncoder().encode(String(s ?? ""));
@@ -797,9 +1142,10 @@ function dcReadInputs() {
   dcState.thumbnail_mode = $("dcThumbMode").value;
   dcState.mission_subtitle_prefix = $("dcMissionPrefix").value;
   dcState.section_order = $("dcSectionOrder").value;
-  dcState.title_us = $("dcTitleUs").value || "Syphon Filter: The Omega Strain (NTSC-U/C)";
-  dcState.title_pal = $("dcTitlePal").value || "Syphon Filter: The Omega Strain (PAL)";
-  dcState.title_jp = $("dcTitleJp").value || "Syphon Filter: The Omega Virus (NTSC-J)";
+  const isUya = dcCurrentGame === "rcuya";
+  dcState.title_us = $("dcTitleUs").value || (isUya ? "Ratchet & Clank: Up Your Arsenal (NTSC-U/C)" : "Syphon Filter: The Omega Strain (NTSC-U/C)");
+  dcState.title_pal = $("dcTitlePal").value || (isUya ? "Ratchet & Clank 3 (PAL)" : "Syphon Filter: The Omega Strain (PAL)");
+  dcState.title_jp = $("dcTitleJp").value || (isUya ? "Ratchet & Clank: Up Your Arsenal (NTSC-J)" : "Syphon Filter: The Omega Virus (NTSC-J)");
   dcState.image_us = $("dcImageUs").value.trim();
   dcState.image_pal = $("dcImagePal").value.trim();
   dcState.image_jp = $("dcImageJp").value.trim();
@@ -889,7 +1235,10 @@ function dcRenderPlatformConfig() {
     }
     box.append(item);
   };
-  for (const [k, label] of DC_PLATS) {
+  const visiblePlats = dcCurrentGame === "rcuya"
+    ? DC_PLATS.filter(([k]) => k === "ps2" || k === "pcsx2" || k === "ps3")
+    : DC_PLATS;
+  for (const [k, label] of visiblePlats) {
     makeRow(k, label, () => dcState["icon_" + k] || "", (v) => { dcState["icon_" + k] = v; },
             () => dcState["icon_img_" + k] || "", (v) => { dcState["icon_img_" + k] = v; }, null);
   }
@@ -1003,8 +1352,15 @@ function dcAppendRichText(container, text) {
 }
 function dcMakeFallbackBox(reg) {
   const d = el("div");
-  d.style.cssText = "width:100%;height:100%;background:linear-gradient(145deg,#10261b,#1d4b31 55%,#0c1712);display:grid;place-items:center;text-align:center;padding:6px;color:#a8e4c5;font-weight:700;font-size:10px;line-height:1.2;user-select:none";
-  d.append(el("div", "PlayStation 2"), el("div", "SYPHON FILTER"), el("div", reg === "jp" ? "OMEGA VIRUS" : "OMEGA STRAIN"), el("div", reg === "pal" ? "PAL" : (reg === "jp" ? "NTSC-J" : "NTSC-U/C")));
+  const isUya = dcCurrentGame === "rcuya";
+  d.style.cssText = isUya
+    ? "width:100%;height:100%;background:linear-gradient(145deg,#331c08,#7a3e0d 55%,#1b0f05);display:grid;place-items:center;text-align:center;padding:6px;color:#ffd28a;font-weight:700;font-size:10px;line-height:1.2;user-select:none"
+    : "width:100%;height:100%;background:linear-gradient(145deg,#10261b,#1d4b31 55%,#0c1712);display:grid;place-items:center;text-align:center;padding:6px;color:#a8e4c5;font-weight:700;font-size:10px;line-height:1.2;user-select:none";
+  if (isUya) {
+    d.append(el("div", "PlayStation 2"), el("div", "RATCHET & CLANK"), el("div", reg === "pal" ? "RATCHET & CLANK 3" : "UP YOUR ARSENAL"), el("div", reg === "pal" ? "PAL" : "NTSC-U/C"));
+  } else {
+    d.append(el("div", "PlayStation 2"), el("div", "SYPHON FILTER"), el("div", reg === "jp" ? "OMEGA VIRUS" : "OMEGA STRAIN"), el("div", reg === "pal" ? "PAL" : (reg === "jp" ? "NTSC-J" : "NTSC-U/C")));
+  }
   return d;
 }
 function dcMakeCoverSvg(reg) {
@@ -1025,7 +1381,7 @@ function dcMakeLogoEl() {
   const wrap = el("div");
   wrap.style.cssText = "width:100%;height:100%;display:grid;place-items:center;overflow:hidden;border-radius:4px;background:#111214;padding:3px";
   if (!url) {
-    wrap.append(el("div", "SYPHON FILTER: THE OMEGA STRAIN"));
+    wrap.append(el("div", dcCurrentGame === "rcuya" ? "RATCHET & CLANK: UP YOUR ARSENAL" : "SYPHON FILTER: THE OMEGA STRAIN"));
     return wrap;
   }
   const im = el("img");
@@ -1175,8 +1531,11 @@ function dcBindFreeItem(node, itemId, embed) {
     });
   }
 }
-function dcRenderPreview() {
+)HTML";
+
+constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() {
   if (!dcState) return;
+  const isUya = dcCurrentGame === "rcuya";
   const st = $("dcPrevState").value;
   const reg = $("dcPrevRegion").value;
   const mIdx = Number($("dcPrevMission").value) || 0;
@@ -1184,9 +1543,13 @@ function dcRenderPreview() {
   const fltNames = ["None", "Contacts Only", "Cell Only"];
   const fltText = fltNames[fltIdx] || "None";
   const mInfo = DC_MISSIONS[mIdx] || ["Carthage 1", "7:00", "Carthage, Michigan: Quarantine Zone", 1];
-  const mission = mInfo[0], parTime = mInfo[1], missionLoc = mInfo[2], missionNum = mInfo[3];
-  const curPlayers = st === "open" ? 1 : (st === "full" ? 4 : (st === "progress" ? 3 : 2));
-  const maxPlayers = 4;
+  const mission = isUya ? (DC_UYA_MAPS[mIdx] || "Bakisi Isles") : mInfo[0];
+  const parTime = mInfo[1], missionLoc = mInfo[2], missionNum = isUya ? (mIdx + 1) : mInfo[3];
+  const uyaMode = DC_UYA_MODES[fltIdx] || "Siege";
+  const curPlayers = isUya
+    ? (st === "open" ? 2 : (st === "full" ? 8 : (st === "progress" ? 6 : 4)))
+    : (st === "open" ? 1 : (st === "full" ? 4 : (st === "progress" ? 3 : 2)));
+  const maxPlayers = isUya ? 8 : 4;
   const ended = (st === "ended");
   $("dcPrevBotName").textContent = dcState.bot_username || "Omega Server";
   const embed = $("dcPrevEmbed");
@@ -1207,11 +1570,11 @@ function dcRenderPreview() {
 
   const slotCodenames = ["Cobra", "Python", "Viper", "Dragon"];
   const slotPfx = (sIdx) => {
-    if (dcState.player_show_codename && dcState.player_show_host_prefix && sIdx === 0) {
+    if (!isUya && dcState.player_show_codename && dcState.player_show_host_prefix && sIdx === 0) {
       const hp = String(dcState.host_prefix || "Host").replace(/[:\s]+$/, "") || "Host";
       return slotCodenames[sIdx] + " (" + hp + "): ";
     }
-    if (dcState.player_show_codename) return slotCodenames[sIdx] + ": ";
+    if (!isUya && dcState.player_show_codename && sIdx < 4) return slotCodenames[sIdx] + ": ";
     if (dcState.player_show_host_prefix && sIdx === 0) return dcState.host_prefix || "Host: ";
     return "";
   };
@@ -1224,28 +1587,38 @@ function dcRenderPreview() {
     }
     out += "**" + name + "**";
     if (dcState.player_show_cell && cell) out += " [" + cell + "]";
-    if (dcState.player_show_rank || dcState.player_show_full_rank) {
+    if (!isUya && (dcState.player_show_rank || dcState.player_show_full_rank)) {
       let rp = "";
       if (dcState.player_show_rank) rp = rankCode;
       if (dcState.player_show_full_rank) rp += (rp ? dcState.rank_separator : "") + rankTitle;
       out += dcState.rank_separator + rp;
     }
-    if (dcState.player_show_kd) out += " \u00B7 " + kd;
-    if (dcState.player_show_accuracy) out += " \u00B7 " + acc;
-    if (ended && dcState.player_show_deltas && delta) out += " (" + delta + ")";
+    if (!isUya && dcState.player_show_kd) out += " \u00B7 " + kd;
+    if (!isUya && dcState.player_show_accuracy) out += " \u00B7 " + acc;
+    if (!isUya && ended && dcState.player_show_deltas && delta) out += " (" + delta + ")";
     return out;
   };
 
-  const sampleRoster = [
+  const sampleRoster = (isUya ? [
+    fmtAgent(0, "Ratchet", "QForce", "", "", "ps2", "", "", ""),
+    fmtAgent(1, "Clank", "QForce", "", "", "pcsx2", "", "", ""),
+    fmtAgent(2, "Qwark", "QForce", "", "", "ps3", "", "", ""),
+    fmtAgent(3, "Skidd", "Phoenix", "", "", "ps2", "", "", ""),
+    fmtAgent(4, "Nefarious", "Biobliterator", "", "", "pcsx2", "", "", ""),
+    fmtAgent(5, "Lawrence", "Biobliterator", "", "", "ps2", "", "", ""),
+    fmtAgent(6, "Sasha", "Phoenix", "", "", "pcsx2", "", "", ""),
+    fmtAgent(7, "Al", "Phoenix", "", "", "ps3", "", "", "")
+  ] : [
     fmtAgent(0, "Daniel", "IPCA", "T4", "Commander in Chief", "ps2", "142K/18D", "54%", "+12 kills, +45 shots"),
     fmtAgent(1, "Lian", "IPCA", "O3", "Intelligence Officer", "pc", "88K/14D", "49%", "+8 kills, +31 shots"),
     fmtAgent(2, "Gabe", "IPCA", "C6", "Intelligence Operations Commander", "ps5", "210K/22D", "61%", "+15 kills, +52 shots"),
     fmtAgent(3, "Teresa", "IPCA", "R3", "Intelligence Agent", "xbox", "34K/9D", "42%", "+5 kills, +19 shots")
-  ].slice(0, curPlayers);
+  ]).slice(0, curPlayers);
 
   const hostLine = sampleRoster[0];
   const groupedLines = sampleRoster.join("\n");
   const extraLines = sampleRoster.length > 1 ? sampleRoster.slice(1).join("\n") : "None";
+  const uyaScoreLimit = fltIdx === 1 ? "5 Caps" : (fltIdx >= 2 ? "25 Kills" : "Base Destroyed");
 
   const builtFields = [];
   dcState.fields.forEach((f, idx) => {
@@ -1254,8 +1627,17 @@ function dcRenderPreview() {
     const name = f.label || f.default_label || f.id;
     const add = (n, v) => builtFields.push({ id: f.id, name: n, value: v, inline: f.inline, idx });
     if (f.id === "status") add(name, statusBadge);
-    else if (f.id === "server_region") add(name, "USA");
+    else if (f.id === "game_mode") add(name, uyaMode);
+    else if (f.id === "city") add(name, "Aquatos");
+    else if (f.id === "server_region") add(name, isUya ? "Aquatos" : "USA");
     else if (f.id === "filter") add(name, fltText);
+    else if (f.id === "time_limit") add(name, "15 min");
+    else if (f.id === "score_limit") add(name, uyaScoreLimit);
+    else if (f.id === "vehicles") add(name, "Enabled");
+    else if (f.id === "friendly_fire") add(name, "Off");
+    else if (f.id === "nodes") add(name, "Nodes: On \u00B7 Base Defenses: On");
+    else if (f.id === "weapons") add(name, "Gravity Bomb, Blitz Cannon, Flux Rifle, Mini Rocket Tube, Lava Gun, Morph-O-Ray, Mines, Holoshield");
+    else if (f.id === "rules") add(name, "15 min, " + uyaScoreLimit + ", Vehicles");
     else if (f.id === "par_time") add(name, parTime);
     else if (f.id === "max_agents") add(name, String(maxPlayers));
     else if (f.id === "platform") add(name, "PS2 / PCSX2 / PS3");
@@ -1263,12 +1645,12 @@ function dcRenderPreview() {
     else if (f.id === "roster") add(name + " (" + curPlayers + "/" + maxPlayers + ")", groupedLines);
     else if (f.id === "mission") add(name, mission);
     else if (f.id === "mission_location") add(name, missionLoc);
-    else if (f.id === "game_region") add(name, reg === "pal" ? "PAL (SCES-52033)" : (reg === "jp" ? "NTSC-J (SCKA-20032)" : "NTSC-U/C (SCUS-97264)"));
+    else if (f.id === "game_region") add(name, isUya ? (reg === "pal" ? "PAL (SCES-52456)" : "NTSC-U/C (SCUS-97353)") : (reg === "pal" ? "PAL (SCES-52033)" : (reg === "jp" ? "NTSC-J (SCKA-20032)" : "NTSC-U/C (SCUS-97264)")));
     else if (f.id === "agents_count") add(name, curPlayers + " / " + maxPlayers);
-    else if (f.id === "runtime") add(name, ended ? "3m 1s" : "4m 18s");
+    else if (f.id === "runtime") add(name, ended ? (isUya ? "8m 12s" : "3m 1s") : "4m 18s");
     else if (f.id === "host") add(name, hostLine);
     else if (f.id === "players_only") add(name + " (" + curPlayers + "/" + maxPlayers + ")", extraLines);
-    else if (f.id === "room_name") add(name, "Daniel");
+    else if (f.id === "room_name") add(name, isUya ? "Ratchet" : "Daniel");
     else if (f.id === "world_id") add(name, "#1");
     else if (f.id === "password") add(name, "None (Open)");
     else if (f.id === "cheats") add(name, "Disabled");
@@ -1511,8 +1893,81 @@ constexpr const char* kScriptDiscord4 = R"HTML(
   }
 }
 
-function syncDiscordCard(dc) {
-  if (dcDirty && dcState) return;
+function dcConfigurePreviewControls(gameId) {
+  const isUya = gameId === "rcuya";
+  if ($("dcPrevMission").dataset.game === gameId) return;
+  $("dcPrevMission").dataset.game = gameId;
+  $("dcLblMissionSub").textContent = isUya ? "Show Map under Game Name" : "Show Mission under Game Name";
+  $("dcLblRuntimeEnd").textContent = isUya ? "Show Match Time when Match Ends" : "Show Session Time when Mission Ends";
+  $("dcLblMissionPrefix").textContent = isUya ? "Map Line Prefix (no space before colon, 1 after)" : "Mission Line Prefix (no space before colon, 1 after)";
+  $("dcLogoUrl").placeholder = isUya ? "Paste UYA Logo URL or click Upload" : "Built-in SFOS Logo (paste URL or click Upload)";
+  $("dcWrapTitleJp").classList.toggle("hidden", isUya);
+  $("dcWrapImageJp").classList.toggle("hidden", isUya);
+  $("dcLblStatusSub").textContent = isUya ? "Staging Lobby vs Active Match" : "Loadout vs In-Match";
+  $("dcLblStatusOpen").textContent = isUya ? "Open to Join (in Staging Lobby)" : "Open to Join (in Loadout)";
+  $("dcLblStatusFull").textContent = isUya ? "Full (in Staging Lobby, not started)" : "Full (in Loadout, not started)";
+  $("dcLblStatusProg").textContent = isUya ? "In Progress (Match started)" : "In Progress (Mission started)";
+  $("dcLblStatusEnded").textContent = isUya ? "Match Ended" : "Mission Ended";
+  $("dcWrapRankSep").classList.toggle("hidden", isUya);
+  $("dcWrapPlCodename").classList.toggle("hidden", isUya);
+  $("dcWrapPlRank").classList.toggle("hidden", isUya);
+  $("dcWrapPlFullRank").classList.toggle("hidden", isUya);
+  $("dcWrapPlKd").classList.toggle("hidden", isUya);
+  $("dcWrapPlAcc").classList.toggle("hidden", isUya);
+  $("dcWrapPlDeltas").classList.toggle("hidden", isUya);
+  $("dcLblPlCell").textContent = isUya ? "Inline Clan [Tag] on Player Line" : "Inline Cell [Tag] on Player Line";
+  $("dcLblPrevMission").textContent = isUya ? "Map" : "Mission";
+  $("dcLblPrevFilter").textContent = isUya ? "Game Mode" : "Join Filter";
+  const subName = isUya ? "Map" : "Mission";
+  fillOptions($("dcSectionOrder"), [
+    ["title,subtitle,fields", `Game Title -> ${subName} -> Fields`],
+    ["subtitle,title,fields", `${subName} -> Game Title -> Fields`],
+    ["title,fields,subtitle", `Game Title -> Fields -> ${subName}`],
+    ["fields,title,subtitle", `Fields -> Game Title -> ${subName}`]
+  ], $("dcSectionOrder").value || "title,subtitle,fields");
+  if (isUya) {
+    fillOptions($("dcPrevState"), [
+      ["open", "Open to join (2/8 Staging)"],
+      ["full", "Full (8/8 Staging)"],
+      ["progress", "In Progress (6/8 Active)"],
+      ["ended", "Match Ended"]
+    ], $("dcPrevState").value || "open");
+    fillOptions($("dcPrevRegion"), [
+      ["us", "NTSC-U/C"],
+      ["pal", "PAL"]
+    ], $("dcPrevRegion").value === "jp" ? "us" : ($("dcPrevRegion").value || "us"));
+    fillOptions($("dcPrevMission"), DC_UYA_MAPS.map((m, i) => [String(i), m]), "0");
+    fillOptions($("dcPrevFilter"), DC_UYA_MODES.map((m, i) => [String(i), m]), "0");
+  } else {
+    fillOptions($("dcPrevState"), [
+      ["open", "Open to join (1/4 Loadout)"],
+      ["full", "Full (4/4 Loadout)"],
+      ["progress", "In Progress (3/4 Active)"],
+      ["ended", "Mission Ended"]
+    ], $("dcPrevState").value || "open");
+    fillOptions($("dcPrevRegion"), [
+      ["us", "NTSC-U/C"],
+      ["pal", "PAL"],
+      ["jp", "NTSC-J"]
+    ], $("dcPrevRegion").value || "us");
+    fillOptions($("dcPrevMission"), [
+      ["0","Carthage 1"],["1","Carthage 2"],["2","Carthage 3"],["3","Belarus 1"],["4","Belarus 2"],
+      ["10","Kyrgyzstan"],["11","Yemen 1"],["5","Yemen 2"],["12","Minsk"],["13","Chechnya"],
+      ["14","Lorelei"],["6","Tokyo"],["7","Myanmar"],["15","Zurich"],["16","Montenegro"],
+      ["8","Ukraine"],["9","Italy"],["17","Training Center"]
+    ], "0");
+    fillOptions($("dcPrevFilter"), [
+      ["0","None"],["1","Contacts Only"],["2","Cell Only (shows Agency Cell)"]
+    ], "0");
+  }
+}
+
+function syncDiscordCard(dc, gameId = "sfos") {
+  const switchedGame = dcCurrentGame !== gameId;
+  if (dcDirty && dcState && !switchedGame) return;
+  dcCurrentGame = gameId;
+  dcDirty = false;
+  dcConfigurePreviewControls(gameId);
   dcState = JSON.parse(JSON.stringify(dc));
   if (dcState.thumbnail_mode === "split_logo" || dcState.thumbnail_mode === "bottom_right")
     dcState.thumbnail_mode = "right_bottom";
@@ -1639,13 +2094,13 @@ $("dcSaveCardBtn").addEventListener("click", async () => {
   dcReadInputs();
   const spec = dcBuildSpec(dcState);
   dcDirty = false;
-  const j = await act({ action: "discord", operation: "set_card", spec });
+  const j = await act({ action: "discord", game_id: currentModule || "sfos", operation: "set_card", spec });
   if (!j || !j.ok) dcDirty = true;
   dcMarkDirty();
 });
 $("dcResetCardBtn").addEventListener("click", async () => {
   dcDirty = false;
-  await act({ action: "discord", operation: "reset_card" }, "Reset Discord card layout and fields to default?");
+  await act({ action: "discord", game_id: currentModule || "sfos", operation: "reset_card" }, "Reset Discord card layout and fields to default?");
 });
 $("dcTestCardBtn2").addEventListener("click", async () => {
   if (!dcState) return;
@@ -1654,6 +2109,7 @@ $("dcTestCardBtn2").addEventListener("click", async () => {
   dcDirty = false;
   await act({
     action: "discord",
+    game_id: currentModule || "sfos",
     operation: "test",
     spec,
     preview_state: $("dcPrevState").value,
@@ -1671,7 +2127,8 @@ $("dcTestCardBtn2").addEventListener("click", async () => {
 }  // namespace
 
 std::string WebAdmin::page(std::string_view nonce) {
-    std::string out = std::string(kHead) + kBody + kBodyDiscord + kScript + kScriptDiscord1 + kScriptDiscord2 + kScriptDiscord3 + kScriptDiscord4;
+    std::string out = std::string(kHead) + kBody + kBodyDiscord + kBodyActions + kScript + kScriptStatus + kScriptModules +
+                      kScriptDiscord1 + kScriptDiscord2 + kScriptDiscord3 + kScriptDiscordPreview + kScriptDiscord4;
     const std::string mark = "{{NONCE}}";
     for (std::size_t pos = out.find(mark); pos != std::string::npos; pos = out.find(mark, pos + nonce.size()))
         out.replace(pos, mark.size(), nonce);

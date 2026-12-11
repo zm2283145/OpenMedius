@@ -2,6 +2,8 @@
 #include "online_rt.hpp"
 
 #include "online_hash.hpp"
+#include "rcuya/rcuya_module.hpp"
+#include "sfos/sfos_module.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -54,6 +56,12 @@ RtSession::Output RtSession::feed(std::span<const std::uint8_t> bytes) {
         if ((type & rtmsg::kEncrypted) && len) len += 4;
         if (buffer_.size() - at - 3 < len) break;
         message(type, std::span<const std::uint8_t>(buffer_.data() + at + 3, len), out);
+        if (out.uya) {
+            out.uya->wire.assign(buffer_.begin() + static_cast<std::ptrdiff_t>(at), buffer_.end());
+            buffer_.clear();
+            bad_ = true;
+            return out;
+        }
         at += 3 + len;
         if (out.close) {
             bad_ = true;
@@ -148,12 +156,89 @@ void RtSession::crypt_key_public(std::span<const std::uint8_t> client_key, Outpu
                       "the session is encrypted from here (context 3)");
 }
 
+void RtSession::probe_message(std::uint8_t type, std::span<const std::uint8_t> p, bool session_encrypted,
+                              Output& out) {
+    if (type == rtmsg::ClientDisconnect) {
+        out.close = true;
+        return;
+    }
+    if (!session_encrypted) {
+        out.log.push_back("transport probe: refusing traffic without the negotiated session cipher");
+        out.close = true;
+        return;
+    }
+    const std::uint8_t done[] = {1, 0};
+    if (type == rtmsg::ClientConnectTcp && !connected_ && p.size() >= 9 + rtcrypto::kBlock) {
+        const auto app_id = get_i32(p, 5);
+        if (app_id == games::kRcuyaNtscAppId || app_id == games::kRcuyaPalAppId) {
+            std::vector<std::uint8_t> accept = {1, 8, 0x10, 0, 0, 1, 0};
+            const auto ip = transport_probe_->peer_ip;
+            char address[16];
+            std::snprintf(address, sizeof address, "%u.%u.%u.%u", ip >> 24, (ip >> 16) & 255,
+                          (ip >> 8) & 255, ip & 255);
+            accept.insert(accept.end(), address, address + std::strlen(address));
+            accept.resize(23, 0);
+            reply(out.to_client, rtmsg::ServerCryptKeyGame, rc_key_);
+            reply(out.to_client, rtmsg::ServerConnectAccept, accept);
+            reply(out.to_client, rtmsg::ServerConnectComplete, done);
+            connected_ = true;
+            out.connected = true;
+            out.app_id = app_id;
+            out.log.push_back("transport probe: UYA route for application ID " + std::to_string(app_id));
+            return;
+        }
+        if (transport_probe_->include_sfos && std::ranges::find(games::kSfosAppIds, app_id) != games::kSfosAppIds.end()) {
+            connect_sfos(p, out);
+            return;
+        }
+    } else if (connected_ && type == rtmsg::ClientConnectReadyTcp) {
+        reply(out.to_client, rtmsg::ServerConnectComplete, done);
+        return;
+    } else if (connected_ && type == rtmsg::ClientEcho) {
+        reply(out.to_client, rtmsg::ServerEcho, p);
+        return;
+    } else if (connected_ && (type == rtmsg::ClientAppToServer || type == rtmsg::ClientAppList ||
+                              type == rtmsg::ClientAppSingle)) {
+        const std::size_t offset = type == rtmsg::ClientAppToServer ? 0 : 2;
+        if (p.size() >= offset + 2)
+            out.log.push_back("transport probe: first application message, class " + std::to_string(p[offset]) +
+                              ", ID " + std::to_string(p[offset + 1]) + "; stopped before login");
+        else
+            out.log.push_back("transport probe: incomplete application message; closing");
+        out.close = true;
+        return;
+    } else if (connected_ && type != rtmsg::ClientConnectTcp) {
+        out.log.push_back("transport probe: ignoring RT message " + std::to_string(type));
+        return;
+    }
+    out.log.push_back("transport probe: expected a supported encrypted transport connect");
+    out.close = true;
+}
+
+void RtSession::connect_sfos(std::span<const std::uint8_t> p, Output& out) {
+    // 0x002fea88: version, u16 target, u32 software ID, then the signature and connection data.
+    out.app_id = get_i32(p, 5);
+    char b[96];
+    std::snprintf(b, sizeof b, "%u.%u.%u, target %u, software id %u", p[0], p[1], p[2],
+                  static_cast<unsigned>(p[3] | p[4] << 8), static_cast<unsigned>(out.app_id));
+    client_info_ = std::string("RT client ") + b;
+    out.log.push_back("rt: connect (TCP), " + client_info_);
+    std::vector<std::uint8_t> accept = {1, 8, 0x84, static_cast<std::uint8_t>(index_ & 0xff),
+                                        static_cast<std::uint8_t>(index_ >> 8), 1, 0};
+    accept.resize(accept.size() + 16, 0);
+    reply(out.to_client, rtmsg::ServerConnectAccept, accept);
+    const std::uint8_t done[2] = {1, 0};
+    reply(out.to_client, rtmsg::ServerConnectComplete, done);
+    connected_ = true;
+    out.connected = true;
+}
+
 void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Output& out) {
     std::uint8_t base = type & 0x7f;
     char head[96];
     std::snprintf(head, sizeof head, "rt: type 0x%02x, %zu byte(s)", type, p.size());
     std::vector<std::uint8_t> plain;
-    bool was_encrypted = false;
+    std::optional<std::uint8_t> encryption_context;
     if ((type & rtmsg::kEncrypted) && !p.empty()) {
         // 134on5: [u32 hash][data]; for the targeted kinds (2, 3, 0x1b) a plain u16 target precedes the
         // encrypted part, as the client's receive side has it (0x002ff4d8).
@@ -206,9 +291,20 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             out.log.push_back(std::string(head) + b);
             return;
         }
-        was_encrypted = rtcrypto::hash_present(h);
+        if (rtcrypto::hash_present(h)) encryption_context = ctx;
         p = plain;
         std::snprintf(head, sizeof head, "rt: type 0x%02x (decrypted, context %u), %zu byte(s)", base, ctx, p.size());
+    }
+    if (transport_probe_) {
+        if (base != rtmsg::ClientCryptKeyPublic) {
+            probe_message(base, p, encryption_context == rtcrypto::kCtxClientSession, out);
+            return;
+        }
+        if (secure_ || encryption_context != rtcrypto::kCtxRsa) {
+            out.log.push_back("transport probe: expected one RSA-encrypted key exchange");
+            out.close = true;
+            return;
+        }
     }
     switch (base) {
     case rtmsg::ClientConnectTcp: {
@@ -218,22 +314,22 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             out.close = true;
             return;
         }
-        // 0x002fea88: version 1.8.0x84, u16 target, u32 software id, 64-byte signature, connect data.
-        out.app_id = get_i32(p, 5);
-        char b[96];
-        std::snprintf(b, sizeof b, "%u.%u.%u, target %u, software id %u", p[0], p[1], p[2],
-                      static_cast<unsigned>(p[3] | p[4] << 8), static_cast<unsigned>(out.app_id));
-        client_info_ = std::string("RT client ") + b;
-        out.log.push_back(std::string(head) + ": connect (TCP), " + client_info_);
-        // 0x002ff868: accept (b0 1, b1 8 >= 7, b2 0x84), the client's index, n, a zero key; then complete (26).
-        std::vector<std::uint8_t> accept = {1, 8, 0x84, static_cast<std::uint8_t>(index_ & 0xff),
-                                            static_cast<std::uint8_t>(index_ >> 8), 1, 0};
-        accept.resize(accept.size() + 16, 0);
-        reply(out.to_client, rtmsg::ServerConnectAccept, accept);
-        const std::uint8_t done[2] = {1, 0};
-        reply(out.to_client, rtmsg::ServerConnectComplete, done);
-        connected_ = true;
-        out.connected = true;
+        const auto app_id = get_i32(p, 5);
+        if (uya_handoff_ && (app_id == games::kRcuyaNtscAppId || app_id == games::kRcuyaPalAppId)) {
+            if (!rsa_key_exchange_ || encryption_context != rtcrypto::kCtxClientSession) {
+                out.log.push_back("rt: UYA handoff requires the negotiated session cipher");
+                out.close = true;
+                return;
+            }
+            out.app_id = app_id;
+            out.uya.emplace(UyaHandoff{rc_key_, {}});
+            return;
+        }
+        if (uya_only_) {
+            out.close = true;
+            return;
+        }
+        connect_sfos(p, out);
         return;
     }
     case rtmsg::ClientCryptKeyPublic:
@@ -244,6 +340,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             out.close = true;
             return;
         }
+        rsa_key_exchange_ = encryption_context == rtcrypto::kCtxRsa;
         out.log.push_back(std::string(head) + ": the client's RSA public key");
         crypt_key_public(p, out);
         return;

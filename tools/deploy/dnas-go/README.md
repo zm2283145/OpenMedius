@@ -55,6 +55,17 @@ legacy TLS handshake, raw US response replay and request-derived encrypted respo
 This is protocol-level evidence, not a claim that a physical PS2 has completed authentication or gameplay.
 The custom legacy TLS implementation has not received a comprehensive security audit.
 
+For **Ratchet & Clank: Up Your Arsenal**, a local test of the unmodified NTSC-U disc (`SCUS-97353`) in PCSX2
+on 2026-12-11 observed a lookup of `gate1.us.dnas.playstation.org`, a TCP connection on port 443, and an
+SSLv2-format ClientHello advertising TLS 1.0. The probe did not send a handshake response. That confirms the
+client's initial framing, not certificate acceptance, DNAS authentication, or selection of a title-specific reply.
+The original DNASrep catalog lists UYA in its US capture set; the prepared Go bundle's US files matched that set.
+A generic fallback response does not establish that the UYA capture matched.
+
+With the [optional UYA gateway](../uya/README.md) disabled, OpenMedius's Omega Strain listener rejects UYA's
+NTSC-U (`10684`) and PAL (`10683`) Application IDs before Medius sign-in. The `openmedius_original_routing` test
+checks that isolation on loopback sockets with synthetic messages; it does not exercise retail UYA DNAS.
+
 ## Rollback
 
 Stop `omega_dnas`, restore the intended saved unit from `/etc/systemd/system/omega_dnas.service.previous.*`,

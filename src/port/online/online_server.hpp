@@ -96,7 +96,7 @@ struct ServerConfig {
     // Checkpoint 132on2g (online_social.hpp): the chat filter's default (TextFilter / ChatMessage); a port client can
     // turn it off for itself (ext::ChatFilter); an original session always gets this.
     bool chat_filter = true;
-    std::string discord_webhook_url;  // optional Discord webhook URL for hosted-game notifications
+    std::string discord_webhook_url;  // legacy config key for the Omega Strain match webhook
     struct DiscordCardField {
         std::string id;
         std::string label;
@@ -180,7 +180,11 @@ struct ServerConfig {
         bool operator==(const DiscordCardConfig&) const = default;
     };
     DiscordCardConfig discord_card = default_discord_card_config();
+    DiscordCardConfig uya_discord_card = default_uya_discord_card_config();
+    std::map<std::string, DiscordCardConfig> module_discord_cards;
     static DiscordCardConfig default_discord_card_config();
+    static DiscordCardConfig default_uya_discord_card_config();
+    static DiscordCardConfig default_module_discord_card_config(std::string_view game_id);
 
     struct GameModuleConfig {
         std::string id;                   // e.g. "sfos", "sfdm", "socom2", "killzone", "tmho", "rcuya"
@@ -193,7 +197,7 @@ struct ServerConfig {
         std::vector<std::int32_t> app_ids;
         std::string regions_label;
         std::string cover_url;
-        std::string discord_webhook_url;  // optional per-game webhook URL override
+        std::string discord_webhook_url;  // comma-separated module webhook URL(s)
         std::string supported_fields;     // comma-separated Discord card field IDs supported by this game
         bool operator==(const GameModuleConfig&) const = default;
     };
@@ -202,10 +206,15 @@ struct ServerConfig {
 };
 
 bool valid_discord_webhook_url(std::string_view url);
+std::vector<std::string> parse_discord_webhook_list(std::string_view text);
+std::string join_discord_webhook_list(const std::vector<std::string>& urls);
 std::string_view default_discord_logo_data_uri();
 std::string_view default_discord_field_label(std::string_view id);
+std::string_view default_module_discord_field_label(std::string_view game_id, std::string_view id);
 std::string format_discord_card_config(const ServerConfig::DiscordCardConfig& card);
 bool parse_discord_card_config(std::string_view text, ServerConfig::DiscordCardConfig& out);
+bool parse_module_discord_card_config(std::string_view game_id, std::string_view text,
+                                      ServerConfig::DiscordCardConfig& out);
 std::string format_game_modules_config(const std::vector<ServerConfig::GameModuleConfig>& modules);
 bool parse_game_modules_config(std::string_view text, std::vector<ServerConfig::GameModuleConfig>& out);
 
@@ -297,6 +306,37 @@ struct ServerPlayer {
     std::string game_id = "sfos";
 };
 
+struct UyaMatchState {
+    struct PlayerSlot {
+        std::string name;
+        std::string platform = "PS2";
+        bool operator==(const PlayerSlot&) const = default;
+    };
+    std::uint32_t world_id = 0;
+    std::string name;
+    std::string region = "NTSC-U/C";
+    std::string city = "Aquatos";
+    std::string map = "Bakisi Isles";
+    std::string mode = "Siege";
+    std::string rules;
+    std::string time_limit = "No limit";
+    std::string score_limit = "No limit";
+    std::string vehicles = "Enabled";
+    std::string friendly_fire = "Off";
+    std::string nodes = "On";
+    std::string base_defenses = "On";
+    std::string unlimited_ammo = "Off";
+    std::string spawn_weapons = "Chargeboots";
+    std::string weapons = "All 8 Enabled";
+    std::string status = "open";  // "open", "full", "in_progress"
+    std::string host = "-";
+    std::uint64_t player_count = 1;
+    std::uint64_t max_players = 8;
+    bool password = false;
+    std::uint64_t age_s = 0;
+    std::vector<PlayerSlot> players;
+};
+
 class OmegaServer {
 public:
     static constexpr std::int32_t kLocationId = 1;
@@ -373,6 +413,16 @@ public:
     std::vector<AdminSessionView> admin_sessions() const;
     std::string game_id_for_app(std::int32_t app_id) const;
     const ServerConfig::GameModuleConfig* find_game_module(std::string_view game_id) const;
+    const std::string& sfos_discord_webhook() const;
+    std::vector<std::string> discord_webhooks_for_module(std::string_view game_id) const;
+    std::string module_discord_webhook_text(std::string_view game_id) const;
+    const ServerConfig::DiscordCardConfig& discord_card_for_module(std::string_view game_id) const;
+    ServerConfig::DiscordCardConfig& discord_card_for_module_mutable(std::string_view game_id);
+    std::string build_uya_discord_game_payload(const UyaMatchState& g, bool ended, std::uint64_t duration_seconds = 0,
+                                               std::string_view end_reason = {}, bool is_test = false) const;
+    void sync_uya_discord_games(const std::vector<UyaMatchState>& live_games);
+    bool set_account_staff_role(std::string_view name, std::string_view role, std::string_view game,
+                                std::string_view who, std::string& error);
     ServerConfig::GameModuleConfig* find_game_module_mutable(std::string_view game_id);
     std::size_t close_games_for_module(std::string_view game_id, const char* why);
     // Called after decoding the RT connect and before sending an accept or passing up any Medius frames.
@@ -760,6 +810,9 @@ private:
     void notify_discord_game_ended(const ServerGame& g, std::uint64_t duration_seconds, std::string_view why);
     std::string build_discord_game_payload(const ServerGame& g, bool ended, std::uint64_t duration_seconds = 0,
                                            std::string_view end_reason = {}, bool is_test = false) const;
+    std::map<std::uint32_t, UyaMatchState> uya_tracked_games_;
+    std::uint64_t uya_discord_polled_at_ = 0;
+    void poll_uya_discord_games(std::uint64_t now);
     HashRunner hash_runner_;
     std::size_t hash_pending_ = 0;
     std::uint64_t hash_jobs_ = 0;

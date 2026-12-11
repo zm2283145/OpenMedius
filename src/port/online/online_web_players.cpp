@@ -3,6 +3,7 @@
 #include "online_hash.hpp"
 #include "online_stats.hpp"
 #include "online_web_players_page.hpp"
+#include "online_web_uya.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -45,6 +46,10 @@ HttpResponse error(int status, std::string_view message) {
     return json(status, w.begin_object().key("ok").boolean(false).key("error").str(message).end_object().text());
 }
 std::string token() { return to_hex(random_bytes(32)); }
+bool uya_credential(std::string_view text) {
+    return !text.empty() && text.size() <= 31 && text.front() != ' ' && text.back() != ' ' &&
+           std::all_of(text.begin(), text.end(), [](unsigned char c) { return c >= 0x20 && c <= 0x7e; });
+}
 std::string cookie_header(std::string_view value, bool clear = false) {
     return std::string(WebPlayers::kCookie) + "=" + std::string(value) +
            "; Path=/; HttpOnly; SameSite=Strict" + (clear ? "; Max-Age=0" : "");
@@ -76,6 +81,7 @@ void WebPlayers::attach(OmegaServer* server) {
     if (server_ == server) return;
     server_ = server;
     ++attach_serial_;
+    uya_requests_.clear();
     sessions_.clear();
     std::vector<std::pair<std::uint32_t, std::uint64_t>> pending;
     for (const auto& [id, c] : conns_) if (c.waiting) pending.emplace_back(id, c.serial);
@@ -113,6 +119,16 @@ void WebPlayers::on_bytes(std::uint32_t conn, std::span<const std::uint8_t> byte
 }
 void WebPlayers::tick() {
     const auto now = clock_ ? clock_() : 0;
+    const auto elapsed = std::chrono::steady_clock::now();
+    for (auto it = uya_requests_.begin(); it != uya_requests_.end();) {
+        auto reply = it->socket.receive();
+        if (!reply && elapsed < it->expires) { ++it; continue; }
+        auto done = std::move(it->done);
+        it = uya_requests_.erase(it);
+        done(reply.value_or(std::string{}));
+    }
+    std::erase_if(uya_attempts_, [now](const auto& item) { return now / 3600 != item.second.hour; });
+    std::erase_if(uya_name_attempts_, [now](const auto& item) { return now / 60 != item.second.minute; });
     std::vector<std::pair<std::uint32_t, std::uint64_t>> timed_out;
     for (const auto& [id, c] : conns_)
         if (now >= c.opened + (c.waiting ? 3 * cfg_.request_timeout : cfg_.request_timeout))
@@ -146,6 +162,88 @@ WebPlayers::Session* WebPlayers::session_of(const HttpRequest& req, std::uint32_
     }
     s.last = now;
     return &s;
+}
+
+HttpResponse WebPlayers::signed_in(std::string_view old_key, Session auth) {
+    sessions_.erase(std::string(old_key));
+    auth.created = auth.last = clock_ ? clock_() : 0;
+    auth.csrf = token();
+    const auto key = token();
+    sessions_.emplace(key, std::move(auth));
+    auto response = json(200, "{\"ok\":true}");
+    response.headers.emplace_back("Set-Cookie", cookie_header(key));
+    return response;
+}
+
+void WebPlayers::uya_auth(const HttpRequest& req, std::uint32_t ip, bool registration, std::string_view name,
+                         std::string_view password, bool accepted, std::string_view policy,
+                         std::function<void(HttpResponse)> respond) {
+    if (!uya_credential(name) || !uya_credential(password))
+        return respond(error(400, "Use 1-31 printable ASCII characters without leading or trailing spaces."));
+    const auto& config = server_->config();
+    const auto dir = web_uya::directory();
+    if (registration) {
+        if (!config.player_registration_enabled) return respond(error(403, "registration is disabled"));
+        const auto menu = web_uya::load_menu(dir);
+        if (!menu) return respond(error(503, "UYA registration is unavailable; the EULA could not be loaded."));
+        if (!accepted || policy != menu->eula_revision())
+            return respond(error(400, "Review and accept the current UYA EULA before registering."));
+    }
+    const auto now = clock_ ? clock_() : 0;
+    const auto limited = [&] {
+        if (log_) log_("UYA player web authentication attempt limited");
+        respond(error(429, "Too many attempts. Try again later."));
+    };
+    if (uya_attempts_.size() >= 4096 && !uya_attempts_.contains(ip)) return limited();
+    auto& attempts = uya_attempts_[ip];
+    if (attempts.minute != now / 60) { attempts.minute = now / 60; attempts.attempts = 0; }
+    if (attempts.hour != now / 3600) { attempts.hour = now / 3600; attempts.registrations = 0; }
+    if (config.login_attempts_per_ip > 0 && attempts.attempts >= config.login_attempts_per_ip) return limited();
+    ++attempts.attempts;
+    if (registration) {
+        if (config.registrations_per_hour > 0 && attempts.registrations >= config.registrations_per_hour) return limited();
+        ++attempts.registrations;
+    } else {
+        const auto account = lower(name);
+        if (uya_name_attempts_.size() >= 4096 && !uya_name_attempts_.contains(account)) return limited();
+        auto& by_name = uya_name_attempts_[account];
+        if (by_name.minute != now / 60) { by_name.minute = now / 60; by_name.attempts = 0; }
+        if (config.login_attempts_per_account > 0 && by_name.attempts >= config.login_attempts_per_account) return limited();
+        ++by_name.attempts;
+    }
+    UyaRequest pending;
+    std::string request = registration ? "R\n" : "L\n";
+    request.append(name).append("\n").append(password);
+    if (!web_uya::local_directory(dir) || uya_requests_.size() >= 8 ||
+        !pending.socket.submit((dir / web_uya::auth_socket_path).string(), request))
+        return respond(error(503, "UYA account service is temporarily unavailable."));
+    pending.expires = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto old_key = cookie_value(*req.header("cookie"), kCookie);
+    pending.done = [this, old_key, ip, registration, respond = std::move(respond)](std::string reply) {
+        if (!sessions_.contains(old_key)) return respond(error(401, "session expired; try again"));
+        if (registration && reply == "created") return respond(json(200, "{\"ok\":true}"));
+        if (registration && reply == "taken") return respond(error(409, "UYA account name is taken."));
+        if (registration && reply == "disabled") return respond(error(403, "UYA account registration is disabled."));
+        if (registration && reply == "invalid") return respond(error(400, "That name cannot be used for a UYA account."));
+        if (!registration && reply == "denied") return respond(error(403, "Incorrect UYA credentials or account unavailable."));
+        if (!registration && reply.starts_with("ok\n")) {
+            std::string_view result(reply);
+            result.remove_prefix(3);
+            const auto split = result.find('\n');
+            std::size_t id = 0;
+            if (split != std::string_view::npos && number(result.substr(0, split), 10, 2147483647, id) &&
+                id && uya_credential(result.substr(split + 1))) {
+                Session auth;
+                auth.uya_id = static_cast<std::uint32_t>(id);
+                auth.uya_name = result.substr(split + 1);
+                auth.ip = ip;
+                return respond(signed_in(old_key, std::move(auth)));
+            }
+        }
+        if (log_) log_("UYA player web authentication backend returned an unavailable or invalid reply");
+        respond(error(503, "UYA account service is temporarily unavailable."));
+    };
+    uya_requests_.push_back(std::move(pending));
 }
 
 void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::function<void(HttpResponse)> respond) {
@@ -182,6 +280,10 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
         if (!type || lower(*type).rfind("application/x-www-form-urlencoded", 0) != 0)
             return respond(error(400, "form body expected"));
     }
+    if (req.path == "/api/uya/menu") {
+        if (!get) return respond(error(405, "GET expected"));
+        return respond(uya_public_menu());
+    }
     Session* s = session_of(req, ip);
     const auto now = clock_ ? clock_() : 0;
     if (req.path == "/api/session") {
@@ -201,12 +303,15 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
             s = &sessions_.emplace(key, std::move(fresh)).first->second;
         }
         JsonWriter w;
-        w.begin_object().key("authenticated").boolean(s->account_id != 0).key("csrf").str(s->csrf).key("account");
+        w.begin_object().key("authenticated").boolean(s->authenticated()).key("csrf").str(s->csrf).key("account");
         if (s->account_id) {
             const auto* a = server_->accounts_view().find(s->account_id);
             w.begin_object().key("id").num(a->id).key("name").str(a->name)
                 .key("game_id").str(a->game_id.empty() ? "sfos" : a->game_id)
                 .key("mfa_enabled").boolean(!a->totp_secret.empty()).end_object();
+        } else if (s->uya_id) {
+            w.begin_object().key("id").num(s->uya_id).key("name").str(s->uya_name)
+                .key("game_id").str("rcuya").key("mfa_enabled").boolean(false).end_object();
         } else w.null();
         std::size_t online_count = 0, in_game_count = 0, active_matches = 0;
         std::map<std::string, std::size_t> game_players, game_matches;
@@ -220,6 +325,19 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
             (void)wid;
             ++active_matches;
             game_matches[server_->game_id_for_app(g.app_id)]++;
+        }
+        if (const auto uya_snap = web_uya::load_snapshot(web_uya::directory())) {
+            std::size_t uya_online = 0, uya_in_game = 0;
+            for (const auto& p : uya_snap->players) {
+                if (p.stale) continue;
+                ++uya_online;
+                if (p.world_id) ++uya_in_game;
+            }
+            game_players["rcuya"] = uya_online;
+            game_matches["rcuya"] = static_cast<std::size_t>(uya_snap->matches);
+            online_count += uya_online;
+            in_game_count += uya_in_game;
+            active_matches += static_cast<std::size_t>(uya_snap->matches);
         }
         w.key("server").begin_object()
             .key("name").str(server_->config().server_name)
@@ -273,9 +391,11 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
         if (!valid) return respond(error(400, "bad form"));
         const auto field = [&](const char* k) { const auto it = f.find(k); return it == f.end() ? std::string() : it->second; };
         const auto name = field("name"), password = field("password"), totp = field("totp"), game_id = field("game_id");
+        const bool registration = req.path == "/api/register";
+        if (lower(game_id) == "rcuya")
+            return uya_auth(req, ip, registration, name, password, field("accept") == "yes", field("uya_policy"), std::move(respond));
         if (!AccountStore::valid_name(name) || !AccountStore::valid_password(password) || totp.size() > 16)
             return respond(error(400, "invalid name or password"));
-        const bool registration = req.path == "/api/register";
         std::uint32_t policy_version = 0;
         if (registration) {
             std::size_t version = 0;
@@ -296,26 +416,11 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
                     .key("error").str(result.error.empty() ? "denied" : result.error).end_object();
                 return respond(json(result.throttled ? 429 : 403, w.text()));
             }
-            JsonWriter w;
-            w.begin_object().key("ok").boolean(true).end_object();
-            HttpResponse r = json(200, w.text());
-            if (!registration) {
-                sessions_.erase(old_key);
-                while (sessions_.size() >= cfg_.max_sessions) {
-                    const auto oldest = std::min_element(sessions_.begin(), sessions_.end(),
-                        [](const auto& a, const auto& b) { return a.second.last < b.second.last; });
-                    sessions_.erase(oldest);
-                }
-                Session auth;
-                auth.account_id = result.account_id;
-                auth.ip = ip;
-                auth.created = auth.last = clock_ ? clock_() : 0;
-                auth.csrf = token();
-                const auto key = token();
-                sessions_.emplace(key, std::move(auth));
-                r.headers.emplace_back("Set-Cookie", cookie_header(key));
-            }
-            respond(r);
+            if (registration) return respond(json(200, "{\"ok\":true}"));
+            Session auth;
+            auth.account_id = result.account_id;
+            auth.ip = ip;
+            respond(signed_in(old_key, std::move(auth)));
         };
         if (registration) server_->player_register(ip, name, password, policy_version, std::move(done), game_id);
         else server_->player_sign_in(ip, name, password, std::move(done), totp, game_id);

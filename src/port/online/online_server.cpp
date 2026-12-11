@@ -6,6 +6,7 @@
 #include "online_files.hpp"
 #include "online_hash.hpp"
 #include "online_rt.hpp"
+#include "online_web_uya.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -234,6 +235,35 @@ bool valid_discord_webhook_url(std::string_view url) {
     return true;
 }
 
+std::vector<std::string> parse_discord_webhook_list(std::string_view text) {
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t end = text.find_first_of(",;\n\r \t", pos);
+        if (end == std::string_view::npos) end = text.size();
+        std::string_view tok = text.substr(pos, end - pos);
+        pos = end + 1;
+        if (tok.empty()) continue;
+        if (valid_discord_webhook_url(tok)) {
+            std::string u(tok);
+            if (seen.insert(u).second) out.push_back(std::move(u));
+        }
+    }
+    return out;
+}
+
+std::string join_discord_webhook_list(const std::vector<std::string>& urls) {
+    std::string out;
+    std::set<std::string> seen;
+    for (const auto& u : urls) {
+        if (!valid_discord_webhook_url(u) || !seen.insert(u).second) continue;
+        if (!out.empty()) out.push_back(',');
+        out += u;
+    }
+    return out;
+}
+
 namespace {
 
 struct DefaultFieldSpec {
@@ -270,6 +300,32 @@ constexpr DefaultFieldSpec kDefaultDiscordFields[] = {
     {"host_combat", "Host Combat Breakdown", false, false},
     {"host_missions", "Host Missions Completed", false, true},
     {"match_deltas", "Match Combat Summary", false, false},
+};
+
+constexpr DefaultFieldSpec kDefaultUyaDiscordFields[] = {
+    {"status", "Status", true, true},
+    {"game_mode", "Game Mode", true, true},
+    {"city", "City / Lobby", true, true},
+    {"max_agents", "Max Players", true, true},
+    {"time_limit", "Time Limit", true, true},
+    {"platform", "Platform", true, true},
+    {"runtime", "Match Time", false, true},
+    {"weapons", "Weapons", true, false},
+    {"rules", "Match Rules", true, false},
+    {"roster", "Players", true, false},
+    {"mission", "Map", false, true},
+    {"score_limit", "Score / Cap Limit", false, true},
+    {"vehicles", "Vehicles", false, true},
+    {"friendly_fire", "Friendly Fire", false, true},
+    {"nodes", "Nodes & Base Defenses", false, true},
+    {"game_region", "Game Region", false, true},
+    {"agents_count", "Players (Current / Max)", false, true},
+    {"host", "Host", false, false},
+    {"players_only", "Joined Players Only", false, false},
+    {"room_name", "Room Name", false, true},
+    {"world_id", "World ID", false, true},
+    {"password", "Password", false, true},
+    {"end_reason", "End Reason", false, true},
 };
 
 std::string pct_encode(std::string_view s) {
@@ -336,11 +392,45 @@ std::string_view default_discord_field_label(std::string_view id) {
     return {};
 }
 
+std::string_view default_module_discord_field_label(std::string_view game_id, std::string_view id) {
+    if (game_id == "rcuya") {
+        for (const auto& f : kDefaultUyaDiscordFields)
+            if (id == f.id) return f.label;
+        return {};
+    }
+    return default_discord_field_label(id);
+}
+
 ServerConfig::DiscordCardConfig ServerConfig::default_discord_card_config() {
     DiscordCardConfig c;
     for (const auto& f : kDefaultDiscordFields)
         c.fields.push_back({f.id, f.label, f.enabled, f.is_inline});
     return c;
+}
+
+ServerConfig::DiscordCardConfig ServerConfig::default_uya_discord_card_config() {
+    DiscordCardConfig c;
+    c.title_us = "Ratchet & Clank: Up Your Arsenal (NTSC-U/C)";
+    c.title_pal = "Ratchet & Clank 3 (PAL)";
+    c.title_jp = "Ratchet & Clank: Up Your Arsenal (NTSC-J)";
+    c.image_us = "";
+    c.image_pal = "";
+    c.image_jp = "";
+    c.mission_subtitle_prefix = "Map: ";
+    c.player_show_codename = false;
+    c.player_show_host_prefix = true;
+    c.player_show_cell = false;
+    c.player_show_rank = false;
+    c.player_show_full_rank = false;
+    c.player_show_platform = true;
+    for (const auto& f : kDefaultUyaDiscordFields)
+        c.fields.push_back({f.id, f.label, f.enabled, f.is_inline});
+    return c;
+}
+
+ServerConfig::DiscordCardConfig ServerConfig::default_module_discord_card_config(std::string_view game_id) {
+    if (game_id == "rcuya") return default_uya_discord_card_config();
+    return default_discord_card_config();
 }
 
 std::string format_discord_card_config(const ServerConfig::DiscordCardConfig& card) {
@@ -418,20 +508,22 @@ std::string format_discord_card_config(const ServerConfig::DiscordCardConfig& ca
             << pct_encode(ep.icon) << ':' << pct_encode(ep.icon_img) << ';';
     }
     for (const auto& f : card.fields) {
-        if (default_discord_field_label(f.id).empty()) continue;
+        if (default_discord_field_label(f.id).empty() &&
+            default_module_discord_field_label("rcuya", f.id).empty()) continue;
         out << "field=" << pct_encode(f.id) << ':' << (f.enabled ? '1' : '0') << ':'
             << (f.is_inline ? '1' : '0') << ':' << pct_encode(f.label) << ';';
     }
     return out.str();
 }
 
-bool parse_discord_card_config(std::string_view text, ServerConfig::DiscordCardConfig& out) {
+bool parse_module_discord_card_config(std::string_view game_id, std::string_view text,
+                                      ServerConfig::DiscordCardConfig& out) {
     while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\n' || text.front() == '\r'))
         text.remove_prefix(1);
     while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\n' || text.back() == '\r'))
         text.remove_suffix(1);
     if (text.empty() || text.size() > 65536) return false;
-    ServerConfig::DiscordCardConfig parsed = ServerConfig::default_discord_card_config();
+    ServerConfig::DiscordCardConfig parsed = ServerConfig::default_module_discord_card_config(game_id);
     std::vector<ServerConfig::DiscordCardField> fields;
     std::set<std::string> seen_fields;
     std::size_t pos = 0;
@@ -556,7 +648,7 @@ bool parse_discord_card_config(std::string_view text, ServerConfig::DiscordCardC
             if (c3 == std::string_view::npos) return false;
             std::string fid, flabel;
             if (!pct_decode(val.substr(0, c1), fid)) return false;
-            const std::string_view def_label = default_discord_field_label(fid);
+            const std::string_view def_label = default_module_discord_field_label(game_id, fid);
             if (def_label.empty() || seen_fields.count(fid)) return false;
             const std::string_view en_str = val.substr(c1 + 1, c2 - c1 - 1);
             const std::string_view in_str = val.substr(c2 + 1, c3 - c2 - 1);
@@ -569,9 +661,10 @@ bool parse_discord_card_config(std::string_view text, ServerConfig::DiscordCardC
             return false;
         }
     }
-    for (const auto& def : kDefaultDiscordFields) {
+    const auto def_card = ServerConfig::default_module_discord_card_config(game_id);
+    for (const auto& def : def_card.fields) {
         if (!seen_fields.count(def.id)) {
-            if (std::string_view(def.id) == "agency_cell") {
+            if (def.id == "agency_cell") {
                 auto it = std::find_if(fields.begin(), fields.end(), [](const auto& f) { return f.id == "roster"; });
                 fields.insert(it, {def.id, def.label, def.enabled, def.is_inline});
             } else {
@@ -582,6 +675,10 @@ bool parse_discord_card_config(std::string_view text, ServerConfig::DiscordCardC
     parsed.fields = std::move(fields);
     out = std::move(parsed);
     return true;
+}
+
+bool parse_discord_card_config(std::string_view text, ServerConfig::DiscordCardConfig& out) {
+    return parse_module_discord_card_config("sfos", text, out);
 }
 
 std::vector<ServerConfig::GameModuleConfig> ServerConfig::default_game_modules() {
@@ -788,7 +885,8 @@ std::map<std::string, std::string> parse_server_config(std::string_view text, Se
                    key == "policy_file" || key == "stats_file" || key == "backups" || key == "backup_interval" ||
                    key == "postgres_service" || key == "postgres_shared" || key == "server_role" ||
                    key == "log_format" || key == "social_file" || key == "chat_filter_words" || key == "password_threads" ||
-                   key == "original_port" ||
+                   key == "original_port" || key == "uya_backend_mas_port" || key == "uya_backend_mls_port" ||
+                   key == "uya_lobby_port" ||
                    // 134on5 (ONLINE.md §8.7): the RT security key and the DNS responder, read by omega_server_main
                    key == "original_rt_key" || key == "original_rt_elf" || key == "original_rt_encrypt_replies" ||
                    key == "dns_port" || key == "dns_ip" || key == "dns_dnas_ip" || key == "dns_upstream" || key == "dns_names" ||
@@ -810,9 +908,11 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
     std::istringstream in{std::string(text)};
     std::string line;
     std::string* target = nullptr;
-    std::string usage, privacy, discord_webhook, discord_card, game_modules_spec;
+    std::string usage, privacy, discord_webhook, discord_card, uya_discord_card, game_modules_spec;
+    std::map<std::string, std::string> extra_module_cards;
     bool has_discord_section = false;
     bool has_discord_card_section = false;
+    bool has_uya_discord_card_section = false;
     bool has_game_modules_section = false;
     std::vector<std::string> announcements;
     std::uint32_t version = cfg.policy_version;
@@ -835,6 +935,11 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
             target = &discord_webhook, has_discord_section = true, any_section = true;
         } else if (t == "[discord_card]") {
             target = &discord_card, has_discord_card_section = true, any_section = true;
+        } else if (t == "[uya_discord_card]" || t == "[discord_card:rcuya]") {
+            target = &uya_discord_card, has_uya_discord_card_section = true, any_section = true;
+        } else if (t.rfind("[discord_card:", 0) == 0 && t.back() == ']' && t.size() > 15) {
+            const std::string gid = t.substr(14, t.size() - 15);
+            target = &extra_module_cards[gid], any_section = true;
         } else if (t == "[game_modules]") {
             target = &game_modules_spec, has_game_modules_section = true, any_section = true;
         } else if (target) {
@@ -860,8 +965,8 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
     for (auto& a : announcements)
         if (!strip(a).empty()) cfg.announcements.push_back(strip(a));
     if (has_discord_section) {
-        const std::string url = trim(strip(discord_webhook));
-        if (url.empty() || valid_discord_webhook_url(url)) cfg.discord_webhook_url = url;
+        const std::string url = join_discord_webhook_list(parse_discord_webhook_list(strip(discord_webhook)));
+        cfg.discord_webhook_url = url;
     }
     if (has_discord_card_section) {
         const std::string spec = trim(strip(discord_card));
@@ -870,6 +975,21 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
             ServerConfig::DiscordCardConfig parsed;
             if (parse_discord_card_config(spec, parsed)) cfg.discord_card = std::move(parsed);
         }
+    }
+    if (has_uya_discord_card_section) {
+        const std::string spec = trim(strip(uya_discord_card));
+        if (spec.empty()) cfg.uya_discord_card = ServerConfig::default_uya_discord_card_config();
+        else {
+            ServerConfig::DiscordCardConfig parsed;
+            if (parse_module_discord_card_config("rcuya", spec, parsed)) cfg.uya_discord_card = std::move(parsed);
+        }
+    }
+    cfg.module_discord_cards.clear();
+    for (const auto& [gid, raw_spec] : extra_module_cards) {
+        const std::string spec = trim(strip(raw_spec));
+        ServerConfig::DiscordCardConfig parsed;
+        if (!spec.empty() && parse_module_discord_card_config(gid, spec, parsed))
+            cfg.module_discord_cards[gid] = std::move(parsed);
     }
     if (has_game_modules_section) {
         const std::string spec = trim(strip(game_modules_spec));
@@ -886,9 +1006,15 @@ std::string format_policy_file(const ServerConfig& cfg) {
            "# version: bumped by every policy edit (each login records it on the account).\n";
     out << "version=" << cfg.policy_version << "\n[usage]\n" << cfg.usage_policy << "\n[privacy]\n" << cfg.privacy_policy << "\n";
     for (const auto& a : cfg.announcements) out << "[announcement]\n" << a << "\n";
-    if (!cfg.discord_webhook_url.empty()) out << "[discord_webhook]\n" << cfg.discord_webhook_url << "\n";
+    out << "[discord_webhook]\n" << cfg.discord_webhook_url << "\n";
     if (cfg.discord_card != ServerConfig::default_discord_card_config())
         out << "[discord_card]\n" << format_discord_card_config(cfg.discord_card) << "\n";
+    if (cfg.uya_discord_card != ServerConfig::default_uya_discord_card_config())
+        out << "[uya_discord_card]\n" << format_discord_card_config(cfg.uya_discord_card) << "\n";
+    for (const auto& [gid, card] : cfg.module_discord_cards) {
+        if (gid != "sfos" && gid != "rcuya" && card != ServerConfig::default_module_discord_card_config(gid))
+            out << "[discord_card:" << gid << "]\n" << format_discord_card_config(card) << "\n";
+    }
     if (cfg.game_modules != ServerConfig::default_game_modules())
         out << "[game_modules]\n" << format_game_modules_config(cfg.game_modules) << "\n";
     return out.str();
@@ -4343,7 +4469,7 @@ void OmegaServer::admin_sign_in(std::uint32_t ip, const std::string& name, const
             login_failures_.erase(name_key(name, ip));
             r.ok = true;
             r.who = account->name;
-            r.role = account->admin ? "admin" : "moderator";
+            r.role = account->admin ? "admin" : (account->moderator ? "moderator" : "game_moderator");
             r.mod_games = account->mod_games;
             log("admin web sign-in: " + account->name + " (" + r.role + ") from " + ipv4_text(ip));
         }
@@ -4456,6 +4582,7 @@ void OmegaServer::tick(bool maintain_player_data) {
     if (maintain_player_data) recover_deleted_accounts();
     maintain(now);
     flush_roster();
+    poll_uya_discord_games(now);
     if (maintain_player_data) flush_stores(false);
     if (stop_.kind == Lifecycle::None) return;
     const std::uint64_t left = stop_.due > now ? stop_.due - now : 0;
@@ -5176,31 +5303,446 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
     return json.str();
 }
 
+const std::string& OmegaServer::sfos_discord_webhook() const {
+    const auto* gm = find_game_module("sfos");
+    return gm && !gm->discord_webhook_url.empty() ? gm->discord_webhook_url : config_.discord_webhook_url;
+}
+
+std::vector<std::string> OmegaServer::discord_webhooks_for_module(std::string_view game_id) const {
+    const std::string gid = game_id.empty() ? std::string("sfos") : std::string(game_id);
+    const auto* gm = find_game_module(gid);
+    if (gm && !gm->discord_webhook_url.empty())
+        return parse_discord_webhook_list(gm->discord_webhook_url);
+    if (gid == "sfos" && !config_.discord_webhook_url.empty())
+        return parse_discord_webhook_list(config_.discord_webhook_url);
+    return {};
+}
+
+std::string OmegaServer::module_discord_webhook_text(std::string_view game_id) const {
+    return join_discord_webhook_list(discord_webhooks_for_module(game_id));
+}
+
+const ServerConfig::DiscordCardConfig& OmegaServer::discord_card_for_module(std::string_view game_id) const {
+    const std::string gid = game_id.empty() ? std::string("sfos") : std::string(game_id);
+    if (gid == "sfos") return config_.discord_card;
+    if (gid == "rcuya") return config_.uya_discord_card;
+    if (const auto it = config_.module_discord_cards.find(gid); it != config_.module_discord_cards.end())
+        return it->second;
+    return config_.discord_card;
+}
+
+ServerConfig::DiscordCardConfig& OmegaServer::discord_card_for_module_mutable(std::string_view game_id) {
+    const std::string gid = game_id.empty() ? std::string("sfos") : std::string(game_id);
+    if (gid == "sfos") return config_.discord_card;
+    if (gid == "rcuya") return config_.uya_discord_card;
+    auto [it, inserted] = config_.module_discord_cards.try_emplace(gid, ServerConfig::default_module_discord_card_config(gid));
+    (void)inserted;
+    return it->second;
+}
+
+std::string OmegaServer::build_uya_discord_game_payload(const UyaMatchState& g, bool ended,
+                                                        std::uint64_t duration_seconds,
+                                                        std::string_view end_reason, bool is_test) const {
+    const auto& card = config_.uya_discord_card;
+    const bool is_pal_build = g.region.find("PAL") != std::string::npos;
+    const std::string game_region = is_pal_build ? "PAL (SCES-52456)" : "NTSC-U/C (SCUS-97353)";
+    const std::string discord_server_name = !card.bot_username.empty()
+        ? card.bot_username
+        : ((config_.server_name.empty() || config_.server_name == "omega_server") ? "Omega Server" : config_.server_name);
+    const std::string_view raw_cover = is_pal_build ? std::string_view(card.image_pal) : std::string_view(card.image_us);
+    const std::string thumb_url = raw_cover.rfind("data:image/", 0) == 0 ? std::string("attachment://cover.png")
+                                                                         : std::string(raw_cover);
+    const std::string logo_url = card.logo_url.rfind("data:image/", 0) == 0 ? std::string("attachment://logo.png")
+                                                                            : card.logo_url;
+
+    auto normalize_platform_icon = [&](std::string_view raw, std::string_view slug) -> std::string {
+        while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+        while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+        if (raw.empty()) return {};
+        if (const auto pos = raw.find("/emojis/"); pos != std::string_view::npos) {
+            const std::size_t id_start = pos + 8;
+            std::size_t id_end = id_start;
+            while (id_end < raw.size() && raw[id_end] >= '0' && raw[id_end] <= '9') ++id_end;
+            const std::size_t len = id_end - id_start;
+            if (len >= 15 && len <= 22) {
+                const bool anim = raw.find(".gif", id_end) != std::string_view::npos;
+                return (anim ? "<a:" : "<:") + std::string(slug) + ":" + std::string(raw.substr(id_start, len)) + ">";
+            }
+        }
+        if (raw.size() >= 15 && raw.size() <= 22 &&
+            std::all_of(raw.begin(), raw.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+            return "<:" + std::string(slug) + ":" + std::string(raw) + ">";
+        }
+        return std::string(raw);
+    };
+
+    auto icon_for_uya_plat = [&](std::string_view plat) -> std::string {
+        if (plat.find("PCSX2") != std::string_view::npos || plat.find("pcsx2") != std::string_view::npos)
+            return normalize_platform_icon(card.icon_pcsx2, "pcsx2");
+        if (plat.find("PS3") != std::string_view::npos || plat.find("ps3") != std::string_view::npos)
+            return normalize_platform_icon(card.icon_ps3, "ps3");
+        if (plat.find("PC") != std::string_view::npos || plat.find("pc") != std::string_view::npos)
+            return normalize_platform_icon(card.icon_pc, "pc");
+        return normalize_platform_icon(card.icon_ps2, "ps2");
+    };
+
+    const int cur_players = std::max(1, static_cast<int>(std::max<std::size_t>(g.player_count, g.players.size())));
+    const int max_players = std::max(cur_players, static_cast<int>(g.max_players ? g.max_players : 8));
+    const bool match_in_progress = !ended && (g.status == "in_progress" || g.status == "progress");
+    const bool full_in_staging = !ended && !match_in_progress && (g.status == "full" || cur_players >= max_players);
+
+    std::string base_title = is_pal_build ? card.title_pal : card.title_us;
+    if (!card.show_title_region) {
+        if (const auto paren = base_title.rfind(" ("); paren != std::string::npos && base_title.back() == ')')
+            base_title.erase(paren);
+    }
+    if (is_test) base_title += " (Test)";
+
+    std::string status_badge;
+    std::string status_prefix;
+    int color = 3066993;  // #2ECC71 green
+    if (ended) {
+        status_badge = card.status_ended;
+        status_prefix = "\xF0\x9F\x94\xB4 ";
+        color = 9807270;  // #95A5A6 slate
+    } else if (match_in_progress) {
+        status_badge = card.status_in_progress;
+        status_prefix = "\xF0\x9F\x9F\xA1 ";
+        color = 15105570;  // #E67E22 amber
+    } else if (full_in_staging) {
+        status_badge = card.status_full;
+        status_prefix = "\xF0\x9F\x9F\xA1 ";
+        color = 15105570;  // #E67E22 amber
+    } else {
+        status_badge = card.status_open;
+        status_prefix = "\xF0\x9F\x9F\xA2 ";
+        color = 3066993;  // #2ECC71 green
+    }
+    const std::string title = (card.show_title_status_prefix ? status_prefix : std::string()) + base_title;
+
+    const std::string map_name = g.map.empty() ? "Bakisi Isles" : g.map;
+    std::string mission_line;
+    if (card.show_mission_subtitle) {
+        std::string pfx = card.mission_subtitle_prefix;
+        if (const auto pos = pfx.find("{num}"); pos != std::string::npos) pfx.erase(pos, 5);
+        mission_line = pfx + map_name;
+    }
+
+    std::vector<UyaMatchState::PlayerSlot> roster_slots = g.players;
+    if (roster_slots.empty()) {
+        roster_slots.push_back({g.host.empty() || g.host == "-" ? "Ratchet" : g.host, "PS2"});
+    }
+
+    std::string host_display;
+    std::string extra_players;
+    std::string roster_grouped;
+    std::vector<std::string> plat_summary_list;
+    std::set<std::string> seen_plats;
+    for (std::size_t i = 0; i < roster_slots.size(); ++i) {
+        const auto& slot = roster_slots[i];
+        std::string p_short = "PS2";
+        if (slot.platform.find("PCSX2") != std::string::npos) p_short = "PCSX2";
+        else if (slot.platform.find("PS3") != std::string::npos) p_short = "PS3";
+        else if (slot.platform.find("PC") != std::string::npos) p_short = "PC";
+        if (seen_plats.insert(p_short).second) plat_summary_list.push_back(p_short);
+
+        std::string pfx;
+        if (i == 0 && card.player_show_host_prefix) pfx = card.host_prefix;
+        std::string ico;
+        if (card.player_show_platform) {
+            const std::string raw_ico = icon_for_uya_plat(slot.platform);
+            if (!raw_ico.empty()) ico = raw_ico + " ";
+        }
+        const std::string line = pfx + ico + "**" + (slot.name.empty() ? "Player" : slot.name) + "**";
+        if (i == 0) host_display = line;
+        else {
+            if (!extra_players.empty()) extra_players += "\n";
+            extra_players += line;
+        }
+        if (!roster_grouped.empty()) roster_grouped += "\n";
+        roster_grouped += line;
+    }
+    if (extra_players.empty()) extra_players = "None";
+    std::string platform_summary;
+    for (std::size_t i = 0; i < plat_summary_list.size(); ++i) {
+        if (i > 0) platform_summary += " / ";
+        platform_summary += plat_summary_list[i];
+    }
+    if (platform_summary.empty()) platform_summary = "PS2 / PCSX2 / PS3";
+
+    const std::uint64_t now = clock_ ? clock_() : 0;
+    const std::uint64_t elapsed_sec = ended ? (duration_seconds ? duration_seconds : g.age_s) : g.age_s;
+    const std::string nodes_text = "Nodes: " + (g.nodes.empty() ? "On" : g.nodes) +
+                                   " \xC2\xB7 Base Defenses: " + (g.base_defenses.empty() ? "On" : g.base_defenses);
+
+    struct BuiltField {
+        std::string id;
+        std::string name;
+        std::string value;
+        bool is_inline;
+    };
+    std::vector<BuiltField> out_fields;
+    for (const auto& f : card.fields) {
+        const bool show_field = f.enabled || (f.id == "runtime" && ended && card.show_runtime_on_end);
+        if (!show_field) continue;
+        const std::string fname = f.label.empty()
+            ? std::string(default_module_discord_field_label("rcuya", f.id))
+            : f.label;
+        if (f.id == "status") {
+            out_fields.push_back({f.id, fname, status_badge, f.is_inline});
+        } else if (f.id == "game_mode") {
+            out_fields.push_back({f.id, fname, g.mode.empty() ? "Siege" : g.mode, f.is_inline});
+        } else if (f.id == "city" || f.id == "server_region") {
+            out_fields.push_back({f.id, fname, g.city.empty() ? "Aquatos" : g.city, f.is_inline});
+        } else if (f.id == "max_agents") {
+            out_fields.push_back({f.id, fname, std::to_string(max_players), f.is_inline});
+        } else if (f.id == "time_limit" || f.id == "par_time") {
+            out_fields.push_back({f.id, fname, g.time_limit.empty() ? "No limit" : g.time_limit, f.is_inline});
+        } else if (f.id == "score_limit") {
+            out_fields.push_back({f.id, fname, g.score_limit.empty() ? "No limit" : g.score_limit, f.is_inline});
+        } else if (f.id == "vehicles") {
+            out_fields.push_back({f.id, fname, g.vehicles.empty() ? "Enabled" : g.vehicles, f.is_inline});
+        } else if (f.id == "friendly_fire") {
+            out_fields.push_back({f.id, fname, g.friendly_fire.empty() ? "Off" : g.friendly_fire, f.is_inline});
+        } else if (f.id == "nodes") {
+            out_fields.push_back({f.id, fname, nodes_text, f.is_inline});
+        } else if (f.id == "weapons") {
+            out_fields.push_back({f.id, fname, g.weapons.empty() ? "All 8 Enabled" : g.weapons, f.is_inline});
+        } else if (f.id == "rules" || f.id == "filter") {
+            out_fields.push_back({f.id, fname, g.rules.empty() ? "Standard Rules" : g.rules, f.is_inline});
+        } else if (f.id == "platform") {
+            out_fields.push_back({f.id, fname, platform_summary, f.is_inline});
+        } else if (f.id == "roster") {
+            out_fields.push_back({f.id, fname + " (" + std::to_string(cur_players) + "/" + std::to_string(max_players) + ")",
+                                  roster_grouped, f.is_inline});
+        } else if (f.id == "mission") {
+            out_fields.push_back({f.id, fname, map_name, f.is_inline});
+        } else if (f.id == "game_region") {
+            out_fields.push_back({f.id, fname, game_region, f.is_inline});
+        } else if (f.id == "agents_count") {
+            out_fields.push_back({f.id, fname, std::to_string(cur_players) + " / " + std::to_string(max_players), f.is_inline});
+        } else if (f.id == "runtime") {
+            out_fields.push_back({f.id, fname, format_duration_hms(elapsed_sec), f.is_inline});
+        } else if (f.id == "host") {
+            out_fields.push_back({f.id, fname, host_display, f.is_inline});
+        } else if (f.id == "players_only") {
+            out_fields.push_back({f.id, fname + " (" + std::to_string(cur_players) + "/" + std::to_string(max_players) + ")",
+                                  extra_players, f.is_inline});
+        } else if (f.id == "room_name") {
+            out_fields.push_back({f.id, fname, g.name.empty() ? host_display : g.name, f.is_inline});
+        } else if (f.id == "world_id") {
+            out_fields.push_back({f.id, fname, "#" + std::to_string(g.world_id ? g.world_id : 1), f.is_inline});
+        } else if (f.id == "password") {
+            out_fields.push_back({f.id, fname, g.password ? "Required" : "None (Open)", f.is_inline});
+        } else if (f.id == "end_reason") {
+            out_fields.push_back({f.id, fname, ended ? (end_reason.empty() ? "Completed" : std::string(end_reason)) : "Active", f.is_inline});
+        }
+    }
+
+    const std::size_t pos_title = card.section_order.find("title");
+    const std::size_t pos_sub = card.section_order.find("subtitle");
+    const std::size_t pos_fields = card.section_order.find("fields");
+    std::string embed_author;
+    std::string embed_title = title;
+    std::string embed_desc = mission_line;
+    if (!mission_line.empty() && pos_sub < pos_title) {
+        embed_author = mission_line;
+        embed_desc.clear();
+    }
+    if (pos_fields < pos_title) {
+        out_fields.push_back({"title_field", "Game", embed_title, false});
+        embed_title.clear();
+    }
+    if (!embed_desc.empty() && pos_fields < pos_sub) {
+        out_fields.push_back({"sub_field", "Map", embed_desc, false});
+        embed_desc.clear();
+    }
+
+    std::ostringstream json;
+    json << "{\"username\":" << discord_json_str(discord_server_name)
+         << ",\"embeds\":[{\"color\":" << color;
+    if (!embed_author.empty())
+        json << ",\"author\":{\"name\":" << discord_json_str(embed_author) << "}";
+    if (!embed_title.empty())
+        json << ",\"title\":" << discord_json_str(embed_title);
+    if (!embed_desc.empty())
+        json << ",\"description\":" << discord_json_str(embed_desc);
+    if (card.thumbnail_mode == "right_bottom" || card.thumbnail_mode == "right_both" ||
+        card.thumbnail_mode == "logo_top_cover_bottom" || card.thumbnail_mode == "logo_only") {
+        if (card.show_top_logo && !logo_url.empty())
+            json << ",\"thumbnail\":{\"url\":" << discord_json_str(logo_url) << "}";
+    } else if (card.thumbnail_mode == "right" && !thumb_url.empty()) {
+        json << ",\"thumbnail\":{\"url\":" << discord_json_str(thumb_url) << "}";
+    }
+    if ((card.thumbnail_mode == "right_bottom" || card.thumbnail_mode == "right_both" ||
+         card.thumbnail_mode == "bottom" || card.thumbnail_mode == "logo_top_cover_bottom") && !thumb_url.empty()) {
+        json << ",\"image\":{\"url\":" << discord_json_str(thumb_url) << "}";
+    }
+    json << ",\"fields\":[";
+    for (std::size_t i = 0; i < out_fields.size(); ++i) {
+        if (i > 0) json << ",";
+        json << "{\"name\":" << discord_json_str(out_fields[i].name)
+             << ",\"value\":" << discord_json_str(out_fields[i].value)
+             << ",\"inline\":" << (out_fields[i].is_inline ? "true" : "false") << "}";
+    }
+    json << "]";
+    if (card.show_timestamp && now > 0)
+        json << ",\"timestamp\":" << discord_json_str(format_iso8601_utc(now));
+    json << "}]}";
+    return json.str();
+}
+
+void OmegaServer::sync_uya_discord_games(const std::vector<UyaMatchState>& live_games) {
+    const auto urls = discord_webhooks_for_module("rcuya");
+    std::set<std::uint32_t> seen;
+    for (const auto& g : live_games) {
+        if (g.world_id == 0) continue;
+        seen.insert(g.world_id);
+        const std::uint32_t discord_wid = 0x80000000u | g.world_id;
+        const auto it = uya_tracked_games_.find(g.world_id);
+        if (it == uya_tracked_games_.end()) {
+            uya_tracked_games_.emplace(g.world_id, g);
+            if (discord_notify_ && !urls.empty()) {
+                const std::string payload = build_uya_discord_game_payload(g, false);
+                for (const auto& url : urls)
+                    discord_notify_(discord_wid, DiscordAction::Create, url, payload);
+            }
+        } else {
+            auto& prev = it->second;
+            const std::uint64_t best_age = std::max(prev.age_s, g.age_s);
+            const bool changed = prev.name != g.name || prev.region != g.region || prev.city != g.city ||
+                                 prev.map != g.map || prev.mode != g.mode || prev.rules != g.rules ||
+                                 prev.time_limit != g.time_limit || prev.score_limit != g.score_limit ||
+                                 prev.vehicles != g.vehicles || prev.friendly_fire != g.friendly_fire ||
+                                 prev.nodes != g.nodes || prev.base_defenses != g.base_defenses ||
+                                 prev.unlimited_ammo != g.unlimited_ammo || prev.weapons != g.weapons ||
+                                 prev.status != g.status || prev.host != g.host ||
+                                 prev.player_count != g.player_count || prev.max_players != g.max_players ||
+                                 prev.password != g.password || prev.players != g.players;
+            prev = g;
+            prev.age_s = best_age;
+            if (changed && discord_notify_ && !urls.empty()) {
+                const std::string payload = build_uya_discord_game_payload(prev, false);
+                for (const auto& url : urls)
+                    discord_notify_(discord_wid, DiscordAction::Update, url, payload);
+            }
+        }
+    }
+    for (auto it = uya_tracked_games_.begin(); it != uya_tracked_games_.end();) {
+        if (!seen.count(it->first)) {
+            const std::uint32_t discord_wid = 0x80000000u | it->first;
+            if (discord_notify_ && !urls.empty()) {
+                const std::string payload = build_uya_discord_game_payload(it->second, true, it->second.age_s, "Completed");
+                for (const auto& url : urls)
+                    discord_notify_(discord_wid, DiscordAction::End, url, payload);
+            }
+            it = uya_tracked_games_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void OmegaServer::poll_uya_discord_games(std::uint64_t now) {
+    if (!discord_notify_ || discord_webhooks_for_module("rcuya").empty()) return;
+    if (uya_discord_polled_at_ != 0 && now < uya_discord_polled_at_ + 2) return;
+    uya_discord_polled_at_ = now;
+    const auto dir = web_uya::directory();
+    if (dir.empty()) return;
+    const auto snap = web_uya::load_snapshot(dir);
+    if (!snap) return;
+    std::vector<UyaMatchState> live;
+    live.reserve(snap->games.size());
+    for (const auto& sg : snap->games) {
+        UyaMatchState m;
+        m.world_id = sg.world_id;
+        m.name = sg.name;
+        m.region = sg.region;
+        m.city = sg.city;
+        m.map = sg.map;
+        m.mode = sg.mode;
+        m.rules = sg.rules;
+        m.time_limit = sg.time_limit;
+        m.score_limit = sg.score_limit;
+        m.vehicles = sg.vehicles;
+        m.friendly_fire = sg.friendly_fire;
+        m.nodes = sg.nodes;
+        m.base_defenses = sg.base_defenses;
+        m.unlimited_ammo = sg.unlimited_ammo;
+        m.spawn_weapons = sg.spawn_weapons;
+        m.weapons = sg.weapons;
+        m.status = sg.status;
+        m.host = sg.host;
+        m.player_count = sg.player_count;
+        m.max_players = sg.max_players;
+        m.password = sg.password;
+        m.age_s = sg.age_s;
+        for (const auto& sp : sg.players) m.players.push_back({sp.name, sp.platform});
+        live.push_back(std::move(m));
+    }
+    sync_uya_discord_games(live);
+}
+
 void OmegaServer::notify_discord_game_created(const ServerGame& g) {
-    if (!discord_notify_) return;
-    const auto* gm = find_game_module(game_id_for_app(g.app_id));
-    const std::string& url = (gm && !gm->discord_webhook_url.empty()) ? gm->discord_webhook_url : config_.discord_webhook_url;
-    if (url.empty()) return;
-    discord_notify_(g.world_id, DiscordAction::Create, url,
-                    build_discord_game_payload(g, false));
+    const std::string gid = game_id_for_app(g.app_id);
+    if (!discord_notify_ || gid.empty()) return;
+    const auto urls = discord_webhooks_for_module(gid);
+    if (urls.empty()) return;
+    const std::string payload = build_discord_game_payload(g, false);
+    for (const auto& url : urls)
+        discord_notify_(g.world_id, DiscordAction::Create, url, payload);
 }
 
 void OmegaServer::notify_discord_game_updated(const ServerGame& g) {
-    if (!discord_notify_) return;
-    const auto* gm = find_game_module(game_id_for_app(g.app_id));
-    const std::string& url = (gm && !gm->discord_webhook_url.empty()) ? gm->discord_webhook_url : config_.discord_webhook_url;
-    if (url.empty()) return;
-    discord_notify_(g.world_id, DiscordAction::Update, url,
-                    build_discord_game_payload(g, false));
+    const std::string gid = game_id_for_app(g.app_id);
+    if (!discord_notify_ || gid.empty()) return;
+    const auto urls = discord_webhooks_for_module(gid);
+    if (urls.empty()) return;
+    const std::string payload = build_discord_game_payload(g, false);
+    for (const auto& url : urls)
+        discord_notify_(g.world_id, DiscordAction::Update, url, payload);
 }
 
 void OmegaServer::notify_discord_game_ended(const ServerGame& g, std::uint64_t duration_seconds, std::string_view why) {
-    if (!discord_notify_) return;
-    const auto* gm = find_game_module(game_id_for_app(g.app_id));
-    const std::string& url = (gm && !gm->discord_webhook_url.empty()) ? gm->discord_webhook_url : config_.discord_webhook_url;
-    if (url.empty()) return;
-    discord_notify_(g.world_id, DiscordAction::End, url,
-                    build_discord_game_payload(g, true, duration_seconds, why));
+    const std::string gid = game_id_for_app(g.app_id);
+    if (!discord_notify_ || gid.empty()) return;
+    const auto urls = discord_webhooks_for_module(gid);
+    if (urls.empty()) return;
+    const std::string payload = build_discord_game_payload(g, true, duration_seconds, why);
+    for (const auto& url : urls)
+        discord_notify_(g.world_id, DiscordAction::End, url, payload);
+}
+
+bool OmegaServer::set_account_staff_role(std::string_view name, std::string_view role, std::string_view game,
+                                         std::string_view who, std::string& error) {
+    const auto* target = accounts_.find(name);
+    if (!target) { error = "No such account."; return false; }
+    if (role == "game_moderator" ? (game.empty() || game == "rcuya" || !find_game_module(game)) :
+        (role != "player" && role != "moderator" && role != "admin")) {
+        error = "Select a supported role and game module.";
+        return false;
+    }
+    const auto id = target->id;
+    const auto before = accounts_;
+    const bool admin = role == "admin", moderator = role == "moderator";
+    accounts_.set_admin(name, admin);
+    accounts_.set_moderator(name, moderator);
+    const std::set<std::string> games = role == "game_moderator" ? std::set<std::string>{std::string(game)} : std::set<std::string>{};
+    accounts_.set_mod_games(name, games);
+    try {
+        accounts_.save();
+    } catch (const std::exception& e) {
+        accounts_ = before;
+        log(std::string("staff role change could not be saved: ") + e.what());
+        error = "Could not save the staff role change.";
+        return false;
+    }
+    for (auto& [conn, c] : conns_) {
+        if (c.account_id == id) { c.admin = admin; c.moderator = moderator; }
+    }
+    log("admin " + std::string(who) + ": changed staff role for " + std::string(name) + " to " +
+        std::string(role) + (games.empty() ? "" : " (" + std::string(game) + ")"));
+    return true;
 }
 
 std::string OmegaServer::admin_command(std::string_view line, std::string_view who) {
@@ -5447,15 +5989,9 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
             audit(std::string(line));
             out << "game module " << m->id << " separate_users=" << (on ? 1 : 0);
         } else if (w[1] == "webhook" && w.size() >= 3) {
-            auto* m = find_game_module_mutable(w[2]);
-            if (!m) return "gamemodule: unknown module '" + w[2] + "'";
+            if (!find_game_module(w[2])) return "gamemodule: unknown module '" + w[2] + "'";
             const std::string url = (w.size() >= 4 && w[3] != "clear") ? w[3] : "";
-            if (!url.empty() && !valid_discord_webhook_url(url))
-                return "gamemodule: invalid Discord webhook URL";
-            m->discord_webhook_url = url;
-            save_policy();
-            audit("gamemodule webhook " + m->id);
-            out << "game module " << m->id << " Discord webhook " << (url.empty() ? "cleared (using server default)" : "updated");
+            return admin_command(url.empty() ? ("discord mod " + w[2] + " clear") : ("discord mod " + w[2] + " set " + url), who);
         } else if (w[1] == "add" && w.size() >= 5) {
             std::string gid = w[2];
             for (char& ch : gid) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -5558,98 +6094,188 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         audit(std::string(line));
         out << "motd set (announcement 1)";
     } else if (cmd == "discord") {
-        if (w.size() == 1) {
-            out << "discord_webhook=" << (config_.discord_webhook_url.empty() ? "(not configured)" : config_.discord_webhook_url)
-                << "\ndiscord_card=" << format_discord_card_config(config_.discord_card);
-        } else if (w[1] == "clear" && w.size() == 2) {
-            config_.discord_webhook_url.clear();
+        std::string target_gid = "sfos";
+        std::size_t arg_off = 1;
+        if (w.size() >= 3 && w[1] == "mod") {
+            target_gid = w[2];
+            arg_off = 3;
+        }
+        auto* gm = find_game_module_mutable(target_gid);
+        if (!gm) return "discord: unknown game module '" + target_gid + "'";
+        const std::size_t rem = w.size() - arg_off;
+        if (rem == 0) {
+            const std::string url = module_discord_webhook_text(target_gid);
+            out << "discord_webhook=" << (url.empty() ? "(not configured)" : url)
+                << "\ndiscord_card=" << format_discord_card_config(discord_card_for_module(target_gid));
+        } else if (w[arg_off] == "clear" && rem == 1) {
+            gm->discord_webhook_url.clear();
+            if (target_gid == "sfos") config_.discord_webhook_url.clear();
             save_policy();
-            audit("discord clear");
+            audit("discord " + target_gid + " clear");
             out << "discord webhook cleared";
-        } else if (w[1] == "set" && w.size() == 3) {
-            if (!valid_discord_webhook_url(w[2]))
+        } else if (w[arg_off] == "set" && rem == 2) {
+            const auto parsed_urls = parse_discord_webhook_list(w[arg_off + 1]);
+            if (parsed_urls.empty())
                 return "discord: invalid webhook URL (expected https://discord.com/api/webhooks/<id>/<token>)";
-            config_.discord_webhook_url = w[2];
+            gm->discord_webhook_url = join_discord_webhook_list(parsed_urls);
+            if (target_gid == "sfos") config_.discord_webhook_url.clear();
             save_policy();
-            audit("discord set <webhook>");
-            out << "discord webhook saved";
-        } else if (w[1] == "card" && w.size() == 3) {
-            if (w[2] == "reset") {
-                config_.discord_card = ServerConfig::default_discord_card_config();
+            audit("discord " + target_gid + " set <webhook>");
+            out << "discord webhook saved (" << parsed_urls.size() << ")";
+        } else if (w[arg_off] == "add" && rem == 2) {
+            const auto added = parse_discord_webhook_list(w[arg_off + 1]);
+            if (added.empty())
+                return "discord: invalid webhook URL (expected https://discord.com/api/webhooks/<id>/<token>)";
+            auto current = discord_webhooks_for_module(target_gid);
+            for (const auto& u : added) {
+                if (std::find(current.begin(), current.end(), u) == current.end())
+                    current.push_back(u);
+            }
+            gm->discord_webhook_url = join_discord_webhook_list(current);
+            if (target_gid == "sfos") config_.discord_webhook_url.clear();
+            save_policy();
+            audit("discord " + target_gid + " add <webhook>");
+            out << "discord webhook added (" << current.size() << " total)";
+        } else if (w[arg_off] == "remove" && rem == 2) {
+            auto current = discord_webhooks_for_module(target_gid);
+            const std::string& target = w[arg_off + 1];
+            auto it = std::find(current.begin(), current.end(), target);
+            if (it == current.end() && !target.empty() &&
+                std::all_of(target.begin(), target.end(), [](unsigned char c) { return std::isdigit(c); })) {
+                const std::size_t idx = std::strtoul(target.c_str(), nullptr, 10);
+                if (idx < current.size()) it = current.begin() + static_cast<std::ptrdiff_t>(idx);
+            }
+            if (it == current.end()) return "discord: webhook not found";
+            current.erase(it);
+            gm->discord_webhook_url = join_discord_webhook_list(current);
+            if (target_gid == "sfos") config_.discord_webhook_url.clear();
+            save_policy();
+            audit("discord " + target_gid + " remove <webhook>");
+            out << "discord webhook removed (" << current.size() << " remaining)";
+        } else if (w[arg_off] == "card" && rem == 2) {
+            if (w[arg_off + 1] == "reset") {
+                discord_card_for_module_mutable(target_gid) = ServerConfig::default_module_discord_card_config(target_gid);
                 save_policy();
-                audit("discord card reset");
+                audit("discord " + target_gid + " card reset");
                 out << "discord card layout reset to default";
             } else {
                 ServerConfig::DiscordCardConfig parsed;
-                if (!parse_discord_card_config(w[2], parsed))
+                if (!parse_module_discord_card_config(target_gid, w[arg_off + 1], parsed))
                     return "discord: invalid card layout specification";
-                config_.discord_card = std::move(parsed);
+                discord_card_for_module_mutable(target_gid) = std::move(parsed);
                 save_policy();
-                audit("discord card updated");
+                audit("discord " + target_gid + " card updated");
                 out << "discord card layout saved";
             }
-        } else if (w[1] == "test" && w.size() >= 2 && w.size() <= 6) {
-            if (config_.discord_webhook_url.empty()) return "discord: no webhook URL configured";
+        } else if (w[arg_off] == "test" && rem >= 1 && rem <= 5) {
+            const auto urls = discord_webhooks_for_module(target_gid);
+            if (urls.empty()) return "discord: no webhook URL configured";
             if (!discord_notify_) return "discord: webhook sender unavailable";
-            const std::string st = w.size() >= 3 ? w[2] : "open";
-            const std::string reg = w.size() >= 4 ? w[3] : "us";
-            const int m_idx = w.size() >= 5 ? std::clamp(std::atoi(w[4].c_str()), 0, 17) : 2;
-            const int f_idx = w.size() >= 6 ? std::clamp(std::atoi(w[5].c_str()), 0, 4) : 0;
-            ServerGame sample;
-            sample.world_id = 1;
-            sample.app_id = (reg == "pal") ? 10414 : ((reg == "jp") ? 10794 : 10411);
+            const std::string st = rem >= 2 ? w[arg_off + 1] : "open";
+            const std::string reg = rem >= 3 ? w[arg_off + 2] : "us";
             std::string_view clean_who = who;
             if (clean_who.rfind("web:", 0) == 0) clean_who.remove_prefix(4);
-            if (clean_who.empty() || clean_who == "token" || clean_who == "console") clean_who = "Daniel";
-            sample.game_name = std::string(clean_who) + "\t4\t" + std::to_string(m_idx) + "\t" +
-                               std::to_string(f_idx) + "\t1";
-            sample.max_players = 4;
-            sample.mgcl_conn = 1;
-            sample.host_account = 900001u;
-            const bool is_ended = (st == "ended");
-            const int p_count = (st == "full") ? 4 : ((st == "progress" || st == "in_progress") ? 3 : (is_ended ? 2 : 1));
-            const char* sample_names[4] = {nullptr, "Lian", "Gabe", "Teresa"};
-            const std::uint32_t sample_ranks[4] = {21, 5, 17, 2};
-            for (int i = 0; i < p_count; ++i) {
-                const std::uint32_t pid = 900001u + static_cast<std::uint32_t>(i);
-                sample.players.push_back(pid);
-                sample.player_slots[static_cast<std::size_t>(i)] = pid;
-                GameResultPlayer grp;
-                grp.account = pid;
-                grp.name = (i == 0) ? std::string(clean_who) : std::string(sample_names[i]);
-                StatsBlob b{};
-                b[0] = kStatsBlobVersion;
-                b[1] = static_cast<std::uint8_t>(sample_ranks[i]);
-                b[2] = static_cast<std::uint8_t>(60 - i * 4);
-                b[3] = static_cast<std::uint8_t>(54 - i * 4);
-                b[4] = 12;
-                put_i32(b, 0x1c, 140 - i * 30);
-                put_i32(b, 0x20, 18 - i * 3);
-                grp.entry = b;
-                put_i32(b, 0x10, 45);
-                put_i32(b, 0x1c, 152 - i * 30);
-                grp.final = b;
-                sample.results[pid] = std::move(grp);
-            }
-            if (st == "full") {
-                sample.world_status = kWorldClosed;
-                sample.in_progress = false;
-            } else if (st == "progress" || st == "in_progress") {
-                sample.world_status = kWorldClosed;
-                sample.in_progress = true;
+            if (clean_who.empty() || clean_who == "token" || clean_who == "console")
+                clean_who = (target_gid == "rcuya") ? "Ratchet" : "Daniel";
+
+            std::string payload;
+            if (target_gid == "rcuya") {
+                static constexpr const char* kUyaMaps[10] = {
+                    "Bakisi Isles", "Hoven Gorge", "Outpost X12", "Korgon Outpost", "Metropolis",
+                    "Blackwater City", "Command Center", "Blackwater Docks", "Aquatos Sewers", "Marcadia Palace"
+                };
+                static constexpr const char* kUyaModes[4] = {
+                    "Siege", "Capture the Flag", "Deathmatch", "Team Deathmatch"
+                };
+                const int map_idx = rem >= 4 ? std::clamp(std::atoi(w[arg_off + 3].c_str()), 0, 9) : 0;
+                const int mode_idx = rem >= 5 ? std::clamp(std::atoi(w[arg_off + 4].c_str()), 0, 3) : 0;
+                UyaMatchState sample;
+                sample.world_id = 1;
+                sample.name = std::string(clean_who);
+                sample.region = (reg == "pal") ? "PAL" : "NTSC-U/C";
+                sample.city = "Aquatos";
+                sample.map = kUyaMaps[map_idx];
+                sample.mode = kUyaModes[mode_idx];
+                sample.time_limit = "15 min";
+                sample.score_limit = mode_idx == 1 ? "5 Caps" : (mode_idx >= 2 ? "25 Kills" : "Base Destroyed");
+                sample.vehicles = "Enabled";
+                sample.friendly_fire = "Off";
+                sample.nodes = "On";
+                sample.base_defenses = "On";
+                sample.unlimited_ammo = "Off";
+                sample.weapons = "Gravity Bomb, Blitz Cannon, Flux Rifle, Mini Rocket Tube, Lava Gun, Morph-O-Ray, Mines, Holoshield";
+                sample.rules = "15 min, " + sample.score_limit + ", Vehicles";
+                sample.status = (st == "progress" || st == "in_progress") ? "in_progress" : ((st == "full") ? "full" : "open");
+                sample.host = std::string(clean_who);
+                sample.max_players = 8;
+                const bool is_ended = (st == "ended");
+                const int p_count = (st == "full") ? 8 : ((st == "progress" || st == "in_progress") ? 6 : (is_ended ? 4 : 2));
+                sample.player_count = static_cast<std::uint64_t>(p_count);
+                sample.age_s = is_ended ? 492 : 135;
+                const char* uya_names[8] = {nullptr, "Clank", "Qwark", "Skidd", "Nefarious", "Lawrence", "Sasha", "Al"};
+                const char* uya_plats[8] = {"PS2", "PCSX2", "PS3", "PS2", "PCSX2", "PS2", "PCSX2", "PS3"};
+                for (int i = 0; i < p_count; ++i) {
+                    sample.players.push_back({i == 0 ? std::string(clean_who) : std::string(uya_names[i]), uya_plats[i]});
+                }
+                payload = build_uya_discord_game_payload(sample, is_ended, sample.age_s,
+                                                         is_ended ? "Match Completed" : std::string_view{}, true);
             } else {
-                sample.world_status = kWorldStaging;
-                sample.in_progress = false;
+                const int m_idx = rem >= 4 ? std::clamp(std::atoi(w[arg_off + 3].c_str()), 0, 17) : 2;
+                const int f_idx = rem >= 5 ? std::clamp(std::atoi(w[arg_off + 4].c_str()), 0, 4) : 0;
+                ServerGame sample;
+                sample.world_id = 1;
+                sample.app_id = (reg == "pal") ? 10414 : ((reg == "jp") ? 10794 : 10411);
+                sample.game_name = std::string(clean_who) + "\t4\t" + std::to_string(m_idx) + "\t" +
+                                   std::to_string(f_idx) + "\t1";
+                sample.max_players = 4;
+                sample.mgcl_conn = 1;
+                sample.host_account = 900001u;
+                const bool is_ended = (st == "ended");
+                const int p_count = (st == "full") ? 4 : ((st == "progress" || st == "in_progress") ? 3 : (is_ended ? 2 : 1));
+                const char* sample_names[4] = {nullptr, "Lian", "Gabe", "Teresa"};
+                const std::uint32_t sample_ranks[4] = {21, 5, 17, 2};
+                for (int i = 0; i < p_count; ++i) {
+                    const std::uint32_t pid = 900001u + static_cast<std::uint32_t>(i);
+                    sample.players.push_back(pid);
+                    sample.player_slots[static_cast<std::size_t>(i)] = pid;
+                    GameResultPlayer grp;
+                    grp.account = pid;
+                    grp.name = (i == 0) ? std::string(clean_who) : std::string(sample_names[i]);
+                    StatsBlob b{};
+                    b[0] = kStatsBlobVersion;
+                    b[1] = static_cast<std::uint8_t>(sample_ranks[i]);
+                    b[2] = static_cast<std::uint8_t>(60 - i * 4);
+                    b[3] = static_cast<std::uint8_t>(54 - i * 4);
+                    b[4] = 12;
+                    put_i32(b, 0x1c, 140 - i * 30);
+                    put_i32(b, 0x20, 18 - i * 3);
+                    grp.entry = b;
+                    put_i32(b, 0x10, 45);
+                    put_i32(b, 0x1c, 152 - i * 30);
+                    grp.final = b;
+                    sample.results[pid] = std::move(grp);
+                }
+                if (st == "full") {
+                    sample.world_status = kWorldClosed;
+                    sample.in_progress = false;
+                } else if (st == "progress" || st == "in_progress") {
+                    sample.world_status = kWorldClosed;
+                    sample.in_progress = true;
+                } else {
+                    sample.world_status = kWorldStaging;
+                    sample.in_progress = false;
+                }
+                payload = build_discord_game_payload(sample, is_ended, is_ended ? 181 : 0,
+                                                     is_ended ? "Mission Completed" : std::string_view{}, true);
             }
-            const std::string res = discord_notify_(
-                0, DiscordAction::Test, config_.discord_webhook_url,
-                build_discord_game_payload(sample, is_ended, is_ended ? 181 : 0,
-                                           is_ended ? "Mission Completed" : std::string_view{}, true));
-            if (res.rfind("error:", 0) == 0) return "discord: " + res;
-            audit("discord test");
+            for (const auto& url : urls) {
+                const std::string res = discord_notify_(0, DiscordAction::Test, url, payload);
+                if (res.rfind("error:", 0) == 0) return "discord: " + res;
+            }
+            audit("discord " + target_gid + " test");
             out << "discord test notification sent";
         } else {
-            return "discord: set <url> | clear | test | card <spec|reset>";
+            return "discord: [mod <id>] set <url> | add <url> | remove <url> | clear | test | card <spec|reset>";
         }
     } else {
         return "unknown or incomplete command '" + cmd + "' (try help)";

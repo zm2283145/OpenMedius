@@ -17,7 +17,7 @@ inline ServerConfig::GameModuleConfig make_rcuya_module() {
     m.app_ids = {kRcuyaNtscAppId, kRcuyaPalAppId};
     m.regions_label = "NTSC-U (10684), PAL (10683)";
     m.cover_url = "";
-    m.supported_fields = "status,server_region,max_agents,runtime,agency_cell,roster,mission,game_region,agents_count,host,players_only,room_name,world_id,password,end_reason";
+    m.supported_fields = "status,game_mode,city,max_agents,time_limit,platform,runtime,weapons,rules,roster,mission,score_limit,vehicles,friendly_fire,nodes,game_region,agents_count,host,players_only,room_name,world_id,password,end_reason";
     return m;
 }
 

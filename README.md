@@ -39,18 +39,34 @@ Every protocol layer in **OpenMedius** was reverse-engineered and verified direc
 - **Loadout Full vs. Match In-Progress Detection (`0x1d`)**:
   - Probes the host's mission admission flags (`D_005723F8..D_00572400`) when a 4/4 lobby reports `kWorldClosed`, accurately distinguishing a **Full lobby still in Loadout (`🟡 🚫 Full`)** from a **Launched mission (`🟡 🎮 In Progress`)**.
 
-### 2. Built-In Web Admin Dashboard & Discord Webhook Card Studio (`:10081`)
-- Embedded loopback HTTP dashboard. For remote access, use an SSH tunnel or a restricted HTTPS reverse proxy:
-  - **Interactive Discord Live Match Card Studio**:
-    - Toggle any of the 25 game/server/player fields on or off.
-    - Drag and swap fields in a 3-column grid, or uncheck **Grid Lock** to free-place any element (`Title`, `Mission`, `Fields`, `Logo`, `Cover Art`) anywhere on the card.
-    - Drag-to-resize **Game Cover Art** (positioned under `Session Time` on the bottom-right) and **Top-Right Game Logo** (with a one-click show/hide toggle).
-    - Per-region custom titles and cover art (`NTSC-U/C`, `PAL`, `NTSC-J`).
-    - Slot codenames (`Cobra`, `Python`, `Viper`, `Dragon`), conditional `Agency Cell` display on `Cell Only` rooms, and extensible Platform Icons (`PS2`, `PCSX2`, `PS3`, `PC`, `Linux`, `macOS`, `Xbox`, `PS5`, `PS4`, `Vita`, `Switch`, `Switch 2`, plus `+ Add Platform` for custom platforms without rebuilding).
-  - **Live Moderation & Operations**:
-    - Kick, temporary/indefinite Ban, Password Reset, TOTP Authenticator App MFA, Live In-Game/Lobby Broadcasts, Per-Match HUD Chat, and DNAS container status/restart controls.
+### 2. *Ratchet & Clank: Up Your Arsenal* (Retail NTSC-U/C & PAL via Shared Medius Gateway)
+- **Both Retail PS2 Disc Regions on One Shared Public Listener**:
+  - **NTSC-U/C** (`SCUS-97353`, `ApplicationID = 10684`)
+  - **PAL** (`SCES-52456`, `ApplicationID = 10683`)
+  - Shares TCP `:10075` with *Syphon Filter: The Omega Strain* by classifying the encrypted SCE-RT connect packet by `ApplicationID`, keeping Omega Strain on the native implementation while forwarding UYA sessions over an HMAC-authenticated loopback handoff to an isolated Horizon backend (`:10078` MLS + `:10073` DME).
+- **Automatic PS2 vs. PCSX2 vs. PS3 Hardware Detection (`0x1d`/`0x1e`)**:
+  - Reuses the 5-step R5900 D-Cache coherency (`0x01FF82E0` cached vs. `0x21FF82E0` uncached mirror) and Boot ROM `ROMVER` (`0x1FC7FF52`) probe on UYA MLS login to identify **PS2**, **PCSX2**, and **PS3** clients in the Admin Dashboard and on Discord Match Cards.
+- **Retail UYA Bug Fixes & Decoded Match / City Telemetry**:
+  - Eliminates retail UYA's `"A network error has occurred"` (`0x3C`) pop-ups after login, on the announcement screen, and on the 15-second lobby timer when a player is not in a clan (`MediusPlayerInfoRequest` with `AccountID = -1`).
+  - Restores full **City Selection** (`40..44`: `Aquatos`, `Metropolis`, `Marcadia`, `Tyhrranosis`, `Veldin`) with `ChannelType.Lobby` and `MediusSetLobbyWorldFilter` matching.
+  - Decodes UYA's 29-setting `GenericField3` / `PlayerSkillLevel` bitfields (`Bakisi Isles` through `Marcadia Palace`, `Siege` / `Capture the Flag` / `Deathmatch` / `Team Deathmatch`, enabled weapons, vehicles, friendly fire, nodes, base defenses, time/frag/cap limits, and custom lobby rooms) and tracks **Open to join (Staging)**, **Full (Staging)**, **In Progress (Active Match)**, and **Ended** match states.
 
-### 3. Built-In Web Player Portal (`:10082`)
+### 3. Built-In Web Admin Dashboard & Multi-Webhook Discord Card Studio (`:10081`)
+
+The Control Room starts with a card per game module (**Syphon Filter: The Omega Strain**, **Ratchet & Clank: Up Your Arsenal**, and additional native modules). Both **Omega Strain** and **Up Your Arsenal** provide full module workspaces: **Connected players** (with hardware probe platform badges, IP address, current city/lobby/match location, in-game messaging, kick, and stale-session reset), **Matches & rooms** (open matches and active city/custom lobby channels), **Configuration**, **Policies & announcements** (per-game EULA, privacy policy, and login announcements), and **Discord**. Each game module maintains its **own independent list of multiple Discord webhook URLs** and its **own Card Layout Studio configuration**—modules never share webhooks, and adding multiple webhooks broadcasts and live-updates every hosted match across multiple Discord servers simultaneously. The Users tab lists current native modules in the Game scope and Role dropdowns so single-game moderators can manage their assigned game without global staff access. Live broadcasts and shared-process shutdown and restart are under **Server operations**.
+- Embedded loopback HTTP dashboard. For remote access, use an SSH tunnel or a restricted HTTPS reverse proxy:
+  - **Per-Module Interactive Discord Live Match Card Studio (SFOS & UYA)**:
+    - Add, test, and remove **multiple Discord webhook URLs per game module** to post live-updating match cards to multiple Discord servers at once.
+    - Horizontal multi-column option panels and field checkboxes above a **full-width Live Discord Card Preview**.
+    - Game-tailored options and fields: SFOS exposes its 26 mission/agent/rank/cell/stat fields and slot codenames (`Cobra`, `Python`, `Viper`, `Dragon`), while UYA exposes its 23 map/mode/city/weapon/vehicle/node/rule fields, `Inline Clan [Tag]`, and `PS2` / `PCSX2` / `PS3` platform icons without SFOS-only options.
+    - Differentiates **Open to join** (in Loadout/Staging), **Full** (in Loadout/Staging before launch), **In Progress** (active mission/match), and **Ended**.
+    - Drag and swap fields in a 3-column grid, or uncheck **Grid Lock** to free-place any element (`Title`, `Mission`/`Map`, `Fields`, `Logo`, `Cover Art`) anywhere on the card, plus drag-to-resize handles on Cover Art and Logo.
+  - **Live Moderation & Operations**:
+    - Kick, temporary/indefinite Ban, Password Reset, TOTP Authenticator App MFA, Live In-Game/Lobby Broadcasts, Per-Match HUD Chat, UYA player messaging/kicks/room closing, and DNAS service status/restart controls.
+
+### 4. Built-In Web Player Portal (`:10082`)
+
+The player hub separates native game portals from UYA. With the private Horizon account service enabled, register and sign into UYA on the web using the same account as either console region. UYA and native accounts remain in separate stores.
 - Self-service player portal where agents can:
   - Register an account, manage Authenticator MFA, or reset their password.
   - View live active matches, online roster, global leaderboards, and recent mission results.
@@ -67,7 +83,7 @@ OpenMedius ships as one executable with separate listeners. You can put the publ
 | Component | What it does |
 |---|---|
 | **Game backend** | Accepts game client TCP connections, handles Medius sign-in, lobbies, and matches, and provides optional UDP NAT and relay services. This process owns live game state. Player data defaults to local files; [PostgreSQL](docs/POSTGRESQL.md) supports exclusive storage or shared persistent data for Omega Strain nodes. Policy stays local. |
-| **Game modules** | The registry in [`src/games/`](src/games/) maps client Application IDs to game modules. A node can host multiple modules and take one offline for maintenance without stopping the others. Modules can gate player access by game and override the Discord webhook destination. The Omega Strain is the supported title; registry entries for other games are not a guarantee of playability. |
+| **Game modules** | The registry in [`src/games/`](src/games/) maps client Application IDs to game modules. A node can host multiple modules and take one offline for maintenance without stopping the others. Modules can gate player access by game, and each module maintains its own independent list of Discord webhook URLs and its own Discord Card Layout Studio configuration (supporting live match cards for both *Syphon Filter: The Omega Strain* and *Ratchet & Clank: Up Your Arsenal*). |
 | **Player frontend** | The embedded portal and its API run on loopback HTTP port `10082` by default. The games hub links to game-specific views. The public HTTPS endpoint can live on the game host or on a separate frontend host. |
 | **Admin dashboard** | The embedded dashboard and its API use a different loopback listener, port `10081` by default. Keep its remote HTTPS endpoint separate from the public site and restricted to operators. Actions and Discord settings apply to the backend instance the dashboard is connected to. |
 
@@ -86,7 +102,11 @@ While **OpenMedius** began with *Syphon Filter: The Omega Strain*, the underlyin
 - *ATV Offroad Fury 2 / 3 / 4*
 - *Formula One* / *WRC* / * Syphon Filter: Dark Mirror & Logan's Shadow*
 
-*Up Your Arsenal* is registered as NTSC-U (`10684`) and PAL (`10683`), but remains in maintenance. The original-client listener recognizes both IDs and refuses them rather than running the Omega Strain protocol. Marking the module online does not enable retail support. Saved copies of the old default entry pick up the corrected regions on load unless another module already claims `10683`. Retail boot, sign-in, and lobby support still need development and validation with a PS2 disc or a dump of an owned disc in PCSX2.
+*Up Your Arsenal* is registered as NTSC-U (`10684`) and PAL (`10683`). By default, the original-client listener refuses both IDs rather than running the Omega Strain protocol. Marking the module online does not enable retail support. An opt-in gateway sends both UYA IDs to an isolated Horizon backend while keeping Omega Strain on its native path. See the [UYA deployment guide](tools/deploy/uya/README.md) for staging configuration and retail verification before cutover.
+
+For transport testing only, run `omega_server uya-transport-probe --bind TEST_IP --original-port 10075 --original-rt-key FILE`. Keep `TEST_IP` on a separate, access-restricted endpoint. The probe tries the legacy UYA transport bootstrap for those two IDs, logs only the class and ID of the first Medius request, and stops before sign-in. It does not open the normal game, admin, or player listeners, and it does not use player data. Optional DNS settings can serve test aliases through `--config FILE`; do not point production DNS at the probe.
+
+Use the same arguments with `shared-transport-probe` to exercise both transport dialects on one test TCP socket. The probe stops before sign-in and is separate from the opt-in gateway.
 
 ### How to Add Support for Another Medius Title
 1. **Register the Title's `ApplicationID`s**:
