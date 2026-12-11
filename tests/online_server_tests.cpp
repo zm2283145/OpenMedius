@@ -1,0 +1,4517 @@
+// PORT-ONLY (not in the original; checkpoint 132on1, research/ONLINE.md §5 / §7 / §8): omega_server's unit tests.
+// The server core runs in process with a manual clock and captured frames (each request built in the decoded
+// layout, each response read at the offsets the client's callbacks read); the last section is a real-socket smoke
+// test on 127.0.0.1.
+#include "online_accounts.hpp"
+#include "online_client.hpp"
+#include "online_dns.hpp"
+#include "online_files.hpp"
+#include "online_hash.hpp"
+#ifndef OMEGA_SERVER_STANDALONE
+#include "online_lobby_host.hpp"
+#include "lan_loopback.hpp"
+#include "online_relay_socket.hpp"
+#include "port_settings.hpp"
+#endif
+#include "online_portmap.hpp"
+#include "online_protocol.hpp"
+#include "online_relay.hpp"
+#include "online_rt.hpp"
+#include "online_rt_crypto.hpp"
+#include "online_server.hpp"
+#include "online_tcp.hpp"
+#include "online_upnp.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace omega::online;
+
+void require(bool value, const std::string& what) {
+    if (!value) throw std::runtime_error("online server: " + what);
+}
+
+std::string hex(const Sha256Digest& d) { return to_hex(d); }
+std::vector<std::uint8_t> bytes(std::string_view s) { return {s.begin(), s.end()}; }
+
+// A statistics record in 002cbd40's layout (ONLINE.md §3.6).
+std::vector<std::uint8_t> test_record(std::uint8_t rank, std::uint32_t shots, std::uint32_t hits, std::uint32_t kills,
+                                      std::uint32_t deaths) {
+    std::vector<std::uint8_t> r(kStatsBlobSize, 0);
+    r[0] = kStatsBlobVersion;
+    r[1] = rank;
+    r[3] = static_cast<std::uint8_t>(shots ? 100 * hits / shots : 0);
+    put_i32(r, 0x10, static_cast<std::int32_t>(shots));
+    put_i32(r, 0x14, static_cast<std::int32_t>(hits));
+    put_i32(r, 0x1c, static_cast<std::int32_t>(kills));
+    put_i32(r, 0x20, static_cast<std::int32_t>(deaths));
+    return r;
+}
+
+struct Harness {
+    AccountStore accounts{std::filesystem::path{}, 1000};
+    std::uint64_t now = 1'700'000'000;
+    std::map<std::uint32_t, std::vector<Frame>> inbox;
+    std::set<std::uint32_t> closed;
+    std::vector<std::string> logs;
+    OmegaServer server;
+
+    explicit Harness(ServerConfig cfg = {})
+        : server(
+              accounts, std::move(cfg),
+              [this](std::uint32_t c, std::vector<std::uint8_t> f) {
+                  FrameReader r;
+                  r.feed(f);
+                  while (auto x = r.next()) inbox[c].push_back(std::move(*x));
+              },
+              [this](std::uint32_t c) { closed.insert(c); }, [this](const std::string& l) { logs.push_back(l); },
+              [this] { return now; }) {}
+
+    void connect(std::uint32_t c, Platform p, std::uint32_t caps = cap::All, std::uint32_t ip = 0x7f000001) {
+        server.on_connect(c, ip, ClientKind::Port);
+        HelloInfo h;
+        h.platform = p;
+        h.build = 1;
+        h.caps = caps;
+        server.on_frame(c, Frame{ext::Hello, encode_hello(h)});
+    }
+    void connect_original(std::uint32_t c, std::uint32_t ip = 0x7f000001) { server.on_connect(c, ip, ClientKind::Original); }
+    void send(std::uint32_t c, std::uint16_t id, std::vector<std::uint8_t> body) { server.on_frame(c, Frame{id, std::move(body)}); }
+    std::vector<Frame> take(std::uint32_t c, std::uint16_t id) {
+        std::vector<Frame> out;
+        auto& in = inbox[c];
+        for (auto it = in.begin(); it != in.end();)
+            if (it->type == id) {
+                out.push_back(std::move(*it));
+                it = in.erase(it);
+            } else {
+                ++it;
+            }
+        return out;
+    }
+    Frame take_one(std::uint32_t c, std::uint16_t id) {
+        auto v = take(c, id);
+        require(v.size() == 1, "expected one frame " + std::to_string(id) + " on conn " + std::to_string(c) + ", got " +
+                                   std::to_string(v.size()));
+        return v[0];
+    }
+    std::string begin(std::uint32_t c) {
+        send(c, mid::SessionBegin, request::session_begin("sb"));
+        const Frame f = take_one(c, mid::SessionBeginResponse);
+        require(get_i32(f.body, 0x2c) == 0, "session begin status");
+        return get_str(f.body, kSessionKeyOffset, kSessionKeyLength);
+    }
+    std::int32_t create(std::uint32_t c, const std::string& key, const std::string& name, const std::string& pw) {
+        send(c, mid::AccountRegistration, request::registration(key, name, pw));
+        return get_i32(take_one(c, mid::AccountRegistrationResponse).body, kStatusOffset);
+    }
+    // The order 0x0029d390 runs: usage policy, privacy policy, announcements; then ACNTLOGN's login.
+    std::int32_t sign_in(std::uint32_t c, const std::string& name, const std::string& pw, std::uint32_t* id = nullptr) {
+        const std::string key = begin(c);
+        send(c, mid::GetPolicy, request::policy(key, false));
+        take(c, mid::GetPolicyResponse);
+        send(c, mid::GetPolicy, request::policy(key, true));
+        take(c, mid::GetPolicyResponse);
+        send(c, mid::GetAnnouncements, request::announcements(key));
+        take(c, mid::GetAnnouncementsResponse);
+        send(c, mid::AccountLogin, request::login(key, name, pw));
+        const Frame f = take_one(c, mid::AccountLoginResponse);
+        if (id) *id = static_cast<std::uint32_t>(get_i32(f.body, 0x1c));
+        return get_i32(f.body, kStatusOffset);
+    }
+    std::uint32_t host(std::uint32_t c, const std::string& name = "Room\t4\t0\t1\t0") {
+        send(c, mid::CreateGame, request::create_game("", name));
+        const Frame f = take_one(c, mid::CreateGameResponse);
+        require(get_i32(f.body, kStatusOffset) == 0, "create game status");
+        return static_cast<std::uint32_t>(get_i32(f.body, 0x1c));
+    }
+    Frame join(std::uint32_t c, std::uint32_t world) {
+        send(c, mid::JoinGame, request::join_game("", world));
+        return take_one(c, mid::JoinGameResponse);
+    }
+    std::vector<RosterEntry> last_roster(std::uint32_t c) {
+        server.tick();  // the roster is coalesced per loop iteration (132on2h)
+        auto v = take(c, ext::Roster);
+        require(!v.empty(), "no roster on conn " + std::to_string(c));
+        const auto r = decode_roster(v.back().body);
+        require(r.has_value(), "roster decodes");
+        return *r;
+    }
+    std::vector<std::pair<std::uint32_t, std::string>> notices(std::uint32_t c) {
+        std::vector<std::pair<std::uint32_t, std::string>> out;
+        for (const auto& f : take(c, ext::Notice)) {
+            ExtReader r(f.body);
+            const auto code = r.u32();
+            out.emplace_back(code, r.str());
+        }
+        return out;
+    }
+    std::vector<int> cheat_pushes(std::uint32_t c) {
+        std::vector<int> out;
+        for (const auto& f : take(c, ext::CheatPolicy)) out.push_back(f.body.at(0));
+        return out;
+    }
+    std::string admin(std::uint32_t c, const std::string& line) {
+        send(c, ext::AdminCommand, ExtWriter().str(line).bytes());
+        auto v = take(c, ext::AdminReply);
+        if (v.empty()) return "<no reply>";
+        ExtReader r(v.back().body);
+        return r.str();
+    }
+};
+
+void test_hashes() {
+    require(hex(sha256("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty");
+    require(hex(sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 abc");
+    require(hex(sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) ==
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            "sha256 two blocks");
+    const auto key = bytes("Jefe");
+    const auto data = bytes("what do ya want for nothing?");
+    require(hex(hmac_sha256(key, data)) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            "hmac RFC 4231 case 2");
+    const auto salt = bytes("salt");
+    require(to_hex(pbkdf2_sha256("password", salt, 1, 32)) ==
+                "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+            "pbkdf2 c=1");
+    require(to_hex(pbkdf2_sha256("password", salt, 4096, 32)) ==
+                "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+            "pbkdf2 c=4096");
+    require(from_hex("00ff7f") == std::vector<std::uint8_t>({0x00, 0xff, 0x7f}), "from_hex");
+    const auto a = bytes("abcd"), b = bytes("abce");
+    require(equal_digest(a, a) && !equal_digest(a, b), "equal_digest");
+}
+
+void test_codecs() {
+    const auto body = bytes("hello world");
+    const auto frame = encode_frame(mid::ChatMessage, body);
+    require(frame.size() == 8 + body.size() && frame[0] == body.size() + 4 && frame[4] == 59, "frame header");
+    FrameReader r;
+    for (std::uint8_t byte : frame) r.feed(std::span<const std::uint8_t>(&byte, 1));  // one byte at a time
+    const auto f = r.next();
+    require(f && f->type == mid::ChatMessage && f->body == body && !r.next(), "frame split read");
+    FrameReader bad;
+    const std::uint8_t huge[8] = {0xff, 0xff, 0xff, 0x7f, 1, 0, 0, 0};
+    bad.feed(huge);
+    require(!bad.next() && bad.bad(), "oversized frame is rejected");
+
+    GameNameFields g{"Gabe's room", 4, 1, 2, 0};
+    const std::string text = format_game_name(g);
+    const auto back = parse_game_name(text);
+    require(back && back->name == "Gabe's room" && back->a == 4 && back->b == 1 && back->c == 2 && back->d == 0,
+            "game name round trip: " + text);
+
+    HelloInfo h;
+    h.platform = Platform::Switch;
+    h.build = 77;
+    h.caps = cap::Roster | cap::Admin;
+    const auto hb = decode_hello(encode_hello(h));
+    require(hb && hb->platform == Platform::Switch && hb->build == 77 && hb->caps == (cap::Roster | cap::Admin), "hello round trip");
+
+    require(platform_badge(Platform::Pc) == "PC" && platform_badge(Platform::Vita) == "VITA" &&
+                platform_badge(Platform::Ps4) == "PS4" && platform_badge(Platform::Ps5) == "PS5" &&
+                platform_badge(Platform::Switch) == "NSW" && platform_badge(Platform::Ps2) == "PS2",
+            "badges");
+    require(platform_from_byte(200) == Platform::Unknown && parse_platform("vita") == Platform::Vita, "platform parse");
+    require(badged_name("Gabe", Platform::Pc, true) == "[PC] Gabe" && badged_name("Gabe", Platform::Ps2, true) == "[PS2] Gabe" &&
+                badged_name("Gabe", Platform::Pc, false) == "Gabe",
+            "badged names (online_platform_badges)");
+    require(parse_ban_duration("30m") == 1800u && parse_ban_duration("2h") == 7200u && parse_ban_duration("7d") == 604800u &&
+                parse_ban_duration("perm") == kBanForever && !parse_ban_duration("x") && !parse_ban_duration("0"),
+            "ban durations");
+}
+
+void test_accounts() {
+    AccountStore s({}, 1000);
+    std::uint32_t id = 0;
+    require(s.create("Gabe", "secret-1", 10, &id) == CreateResult::Created && id == 1, "create");
+    require(s.create("gabe", "x", 10) == CreateResult::NameTaken, "names are case-insensitive");
+    require(s.create("", "x", 10) == CreateResult::BadName, "empty name");
+    require(s.check("GABE", "secret-1", 10) == CheckResult::Ok, "login ok");
+    require(s.check("Gabe", "secret-2", 10) == CheckResult::WrongPassword, "wrong password");
+    require(s.check("Nobody", "x", 10) == CheckResult::NotFound, "not found");
+    require(s.ban("Gabe", 100, "spam") && s.check("Gabe", "secret-1", 50) == CheckResult::Banned, "ban");
+    require(s.check("Gabe", "secret-1", 100) == CheckResult::Ok, "ban expired");
+    require(s.set_accepted_policy(1, 3) && s.find(1u)->accepted_policy == 3, "accepted policy");
+
+    const std::filesystem::path file = std::filesystem::current_path() / "online_test_accounts.txt";
+    {
+        AccountStore w(file, 1000);
+        w.create("Lian", "pa55-word!", 10);
+        w.ban("Lian", kBanForever, "cheating in ranked");
+        w.set_accepted_policy(1, 2);
+        w.save();
+    }
+    std::ifstream in(file);
+    std::stringstream text;
+    text << in.rdbuf();
+    in.close();
+    require(text.str().find("pa55-word!") == std::string::npos, "the password text is never stored");
+    AccountStore r(file, 1000);
+    r.load();
+    const Account* a = r.find("lian");
+    require(a && a->ban_until == kBanForever && a->ban_reason == "cheating in ranked" && a->accepted_policy == 2,
+            "file round trip");
+    require(r.check("Lian", "pa55-word!", 0) == CheckResult::Banned && r.unban("Lian") &&
+                r.check("Lian", "pa55-word!", 0) == CheckResult::Ok,
+            "loaded digest verifies");
+    std::filesystem::remove(file);
+}
+
+void test_login_and_moderation() {
+    ServerConfig cfg;
+    cfg.admin_token = "tok";
+    Harness h(cfg);
+    h.connect(1, Platform::Pc);
+    const auto welcome = h.take_one(1, ext::Welcome);
+    {
+        ExtReader r(welcome.body);
+        require(r.u16() == kProtocolVersion && r.u32() == cap::All && r.u8() == 1 && r.str() == "omega_server", "welcome");
+    }
+    const std::string key = h.begin(1);
+    require(key.size() == 16, "session key length");
+    require(h.create(1, key, "Gabe", "pw-gabe") == status::Success, "registration ok");
+    require(h.create(1, key, "GABE", "pw") == status::AccountAlreadyExists, "registration exists -999");
+    // Login without having fetched the policy (the original always fetches it first): refused.
+    h.send(1, mid::AccountLogin, request::login(key, "Gabe", "pw-gabe"));
+    require(get_i32(h.take_one(1, mid::AccountLoginResponse).body, kStatusOffset) == status::PlayerNotPrivileged,
+            "login before the policy is refused");
+    require(h.sign_in(1, "Gabe", "bad") == status::InvalidPassword, "wrong password -978");
+    require(h.sign_in(1, "Nobody", "x") == status::AccountNotFound, "unknown -998");
+    std::uint32_t gabe = 0;
+    require(h.sign_in(1, "Gabe", "pw-gabe", &gabe) == status::Success && gabe == 1, "login ok");
+    require(h.accounts.find(gabe)->accepted_policy == 1, "accepted policy recorded");
+
+    // A second session of the same account: -997, the first is dropped (0x00445a40 then logs in again).
+    h.connect(2, Platform::Pc);
+    require(h.sign_in(2, "Gabe", "pw-gabe") == status::AccountLoggedIn && h.closed.count(1), "ghost session -997");
+    h.server.on_disconnect(1);
+    require(h.sign_in(2, "Gabe", "pw-gabe") == status::Success, "login again after -997");
+
+    // Bans: by account, reason, expiry, refused with -989 and the reason (PORT-ONLY notice) first.
+    h.connect(3, Platform::Pc);
+    h.create(3, h.begin(3), "Lian", "pw-lian");
+    require(h.sign_in(3, "Lian", "pw-lian") == status::Success, "Lian logs in");
+    h.inbox[3].clear();
+    const std::string out = h.server.admin_command("ban Lian 30m griefing the lobby", "console");
+    require(out.find("banned Lian") == 0 && h.closed.count(3), "ban kicks the online player: " + out);
+    auto n = h.notices(3);
+    require(!n.empty() && n[0].first == notice::Kicked && n[0].second.find("griefing") != std::string::npos, "kick notice");
+    h.server.on_disconnect(3);
+    h.connect(4, Platform::Pc);
+    require(h.sign_in(4, "Lian", "pw-lian") == status::PlayerNotPrivileged, "banned login -989");
+    n = h.notices(4);
+    require(n.size() == 1 && n[0].first == notice::Banned && n[0].second.find("griefing the lobby") != std::string::npos &&
+                n[0].second.find("30 more minute") != std::string::npos,
+            "ban notice: " + (n.empty() ? std::string() : n[0].second));
+    h.now += 31 * 60;
+    require(h.sign_in(4, "Lian", "pw-lian") == status::Success, "ban expired");
+    h.server.admin_command("ban Lian perm", "console");
+    h.server.on_disconnect(4);
+    h.connect(5, Platform::Pc);
+    h.now += 365ull * 86400;
+    require(h.sign_in(5, "Lian", "pw-lian") == status::PlayerNotPrivileged, "permanent ban");
+    require(h.server.admin_command("unban Lian", "console") == "unbanned Lian", "unban");
+    require(h.sign_in(5, "Lian", "pw-lian") == status::Success, "login after unban");
+
+    // Lists, kick, admin rights.
+    const std::string players = h.server.admin_command("players", "console");
+    require(players.find("players online: 2") == 0 && players.find("Lian") != std::string::npos, players);
+    require(h.admin(5, "players") == "denied: not an admin", "a player cannot run admin commands");
+    require(h.admin(5, "token tox players") == "denied: not an admin", "a wrong admin token");
+    require(std::none_of(h.logs.begin(), h.logs.end(), [](const std::string& l) { return l.find("tox") != std::string::npos; }) &&
+                std::any_of(h.logs.begin(), h.logs.end(),
+                            [](const std::string& l) { return l.find("token <hidden> players") != std::string::npos; }),
+            "a refused token is not logged (132on2d)");
+    for (int i = 0; i < 4; ++i) h.admin(5, "token tox players");
+    require(h.admin(5, "token tok players") == "denied: not an admin", "five wrong tokens lock the token, even the right one");
+    h.server.admin_command("limits clear", "console");
+    require(h.admin(5, "token tok players").find("players online") == 0, "the admin token");
+    h.server.admin_command("admin Lian on", "console");
+    require(h.admin(5, "accounts").find("Gabe") != std::string::npos, "admin account");
+    require(h.admin(5, "kick Gabe enough").find("kicked Gabe") == 0 && h.closed.count(2), "kick");
+    h.connect(6, Platform::Pc, cap::Roster);  // no Admin cap announced: the extension is ignored
+    require(h.admin(6, "token tok players") == "<no reply>", "admin needs the negotiated capability");
+    require(std::any_of(h.logs.begin(), h.logs.end(), [](const std::string& l) { return l.find("admin console: ban Lian") == 0; }),
+            "admin actions are logged");
+}
+
+void test_games_chat_platforms() {
+    Harness h;
+    const Platform platforms[] = {Platform::Pc, Platform::Vita, Platform::Ps4, Platform::Ps5, Platform::Switch};
+    std::uint32_t ids[6] = {};
+    for (std::uint32_t c = 1; c <= 5; ++c) {
+        h.connect(c, platforms[c - 1], cap::All, 0x0a000000u + c);
+        h.create(c, h.begin(c), "P" + std::to_string(c), "pw");
+        require(h.sign_in(c, "P" + std::to_string(c), "pw", &ids[c - 1]) == status::Success, "login P" + std::to_string(c));
+    }
+    h.connect_original(6);  // an original PS2 / PCSX2 session: no hello
+    h.create(6, h.begin(6), "Ps2Player", "pw");
+    require(h.sign_in(6, "Ps2Player", "pw", &ids[5]) == status::Success, "original session login");
+    const auto roster = h.last_roster(1);
+    require(roster.size() == 6, "roster has every player");
+    const char* expect[] = {"PC", "VITA", "PS4", "PS5", "NSW", "PS2"};
+    for (int i = 0; i < 6; ++i) {
+        const auto it = std::find_if(roster.begin(), roster.end(), [&](const RosterEntry& e) { return e.account_id == ids[i]; });
+        require(it != roster.end() && platform_badge(it->platform) == expect[i], std::string("badge ") + expect[i]);
+    }
+
+    // Host / list / join and the host-address hand-off.
+    const std::uint32_t world = h.host(1, "Gabe's room\t2\t0\t1\t0");
+    h.send(1, ext::HostEndpoint, ExtWriter().u32(world).u16(50123).bytes());
+    h.send(2, mid::GameList, request::game_list(""));
+    const auto rows = h.take(2, mid::GameListResponse);
+    require(rows.size() == 1 && get_i32(rows[0].body, 0x1c) == static_cast<std::int32_t>(world) && rows[0].body[0x6c] == 1 &&
+                parse_game_name(get_str(rows[0].body, 0x20, 64))->name == "Gabe's room" && get_i32(rows[0].body, 0x60) == kWorldStaging && get_i32(rows[0].body, 0x68) == 1,
+            "game list row");
+    const Frame j = h.join(2, world);
+    const ConnectInfo ci = read_connect_info(j.body, 0x20);
+    require(get_i32(j.body, kStatusOffset) == 0 && get_i32(j.body, 0x1c) == kGameHostPeerToPeer && ci.ip == "10.0.0.1" &&
+                ci.port == 50123 && ci.world == world,
+            "join hand-off " + ci.ip + ":" + std::to_string(ci.port));
+    require(get_i32(h.join(3, world).body, kStatusOffset) == status::RequestDenied, "a full game refuses -985");
+    require(get_i32(h.join(3, 999).body, kStatusOffset) == status::GameNotFound, "unknown world -977");
+    h.send(3, mid::GameInfo, request::game_info("", world));
+    const Frame gi = h.take_one(3, mid::GameInfoResponse);
+    require(get_i32(gi.body, 0x30) == 2 && get_i32(gi.body, 0x24) == 2 && get_i32(gi.body, 0x3c) == static_cast<std::int32_t>(world) &&
+                get_i32(gi.body, 0x34) == 0 && get_i32(gi.body, 0x38) == 0 && get_str(gi.body, 0x134, 64) == "Gabe's room\t2\t0\t1\t0",
+            "game info");
+    // 132on2i: GameStats +c the filter (the name's 4th field) for 0044edc0's cache, and 0044ebd0's MessageID "1" echoed
+    require(get_i32(gi.body, 0x40) == 1, "game info filter");
+    {
+        auto fetch = request::game_info("", world);
+        put_str(fetch, kMessageIdOffset, kMessageIdLength, "1");
+        h.send(3, mid::GameInfo, fetch);
+        const Frame gf = h.take_one(3, mid::GameInfoResponse);
+        require(get_str(gf.body, kMessageIdOffset, kMessageIdLength) == "1" && get_i32(gf.body, kStatusOffset) == 0,
+                "the contacts' GameInfo fetch is answered with its MessageID");
+    }
+
+    // Chat: lobby to everyone in the channel, whisper to one.
+    for (std::uint32_t c = 1; c <= 6; ++c) {
+        h.send(c, mid::AccountUpdateStats, request::account_update_stats("", test_record(1, 10, 5, 1, 0)));
+        require(get_i32(h.take_one(c, mid::AccountUpdateStatsResponse).body, kStatusOffset) == 0, "stats update");
+        h.take(c, mid::ChatFwdMessage);
+    }
+    h.send(4, mid::ChatMessage, request::chat("", "hello all"));
+    for (std::uint32_t c = 1; c <= 6; ++c) {
+        const auto v = h.take(c, mid::ChatFwdMessage);
+        if (c == 4) {  // the sender's echo is its TextFilter response, not a ChatFwd
+            require(v.empty(), "no ChatFwd back to the sender");
+            continue;
+        }
+        require(v.size() == 1 && get_str(v[0].body, 0x40, 64) == "hello all" && get_str(v[0].body, 0x1c, 32) == "P4" &&
+                    get_i32(v[0].body, 0x18) == static_cast<std::int32_t>(ids[3]) && get_i32(v[0].body, 0x3c) == 0,
+                "lobby chat to " + std::to_string(c));
+    }
+    h.send(4, mid::ChatMessage, request::chat("", "psst", static_cast<std::int32_t>(ids[4])));
+    {
+        const auto v = h.take(5, mid::ChatFwdMessage);
+        require(v.size() == 1 && get_i32(v[0].body, 0x3c) == 1 && h.take(1, mid::ChatFwdMessage).empty() &&
+                    h.take(4, mid::ChatFwdMessage).empty(),
+                "whisper");
+    }
+    // 00451050's TextFilter: the text echoed (+15) with status +58 0 and the MessageID (the target) kept.
+    h.send(4, mid::TextFilter, request::text_filter("", "hello all", 0));
+    {
+        const Frame tf = h.take_one(4, mid::TextFilterResponse);
+        require(tf.body.size() == msize::TextFilterResponse && get_str(tf.body, 0x15, 64) == "hello all" &&
+                    get_i32(tf.body, 0x58) == 0 && get_str(tf.body, 0, kMessageIdLength) == "0",
+                "text filter echo");
+    }
+    // 004516e0's PlayerList: one response per logged-in player (+1c id, +20 name, +40 2, 3 in a game), EndOfList
+    // (+cc) on the last.
+    h.send(4, mid::PlayerList, request::player_list(0));
+    {
+        const auto v = h.take(4, mid::PlayerListResponse);
+        require(v.size() == 6, "player list rows " + std::to_string(v.size()));
+        int in_game = 0;
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            require(v[i].body.size() == msize::PlayerListResponse && get_i32(v[i].body, kStatusOffset) == 0 &&
+                        (v[i].body[0xcc] != 0) == (i + 1 == v.size()),
+                    "player list row " + std::to_string(i));
+            const std::int32_t st = get_i32(v[i].body, 0x40);
+            require(st == 2 || st == 3, "player status");
+            if (st == 3) {
+                ++in_game;
+                const std::string nm = get_str(v[i].body, 0x20, 32);
+                require(nm == "P1" || nm == "P2", "in-game player " + nm);
+            }
+        }
+        require(in_game == 2, "two players in the game");
+    }
+
+    // The host leaves: the world closes and the joiner is told (PORT-ONLY notice).
+    h.server.on_disconnect(1);
+    require(h.server.games().empty(), "host disconnect closes the world");
+    const auto n = h.notices(2);
+    require(!n.empty() && n.back().first == notice::GameClosed, "game closed notice");
+}
+
+void test_original_kind_gets_no_extensions() {
+    ServerConfig cfg;
+    cfg.admin_token = "tok";
+    Harness h(cfg);
+    h.connect(1, Platform::Pc);
+    h.create(1, h.begin(1), "PortHost", "pw");
+    h.sign_in(1, "PortHost", "pw");
+    h.connect_original(2);
+    h.create(2, h.begin(2), "Ps2Guy", "pw");
+    require(h.sign_in(2, "Ps2Guy", "pw") == status::Success, "ps2 login");
+    // An original session sending an extension is ignored (it never would; the extensions are port-only).
+    h.send(2, ext::AdminCommand, ExtWriter().str("token tok players").bytes());
+    const std::uint32_t world = h.host(1);
+    require(get_i32(h.join(2, world).body, kStatusOffset) == 0, "ps2 joins the port host");
+    h.send(1, mid::ChatMessage, request::chat("", "hi"));
+    h.server.admin_command("broadcast server restart soon", "console");
+    h.server.admin_command("cheats off", "console");
+    h.server.admin_command("policy usage A new usage policy", "console");
+    h.server.admin_command("close " + std::to_string(world), "console");
+    h.server.admin_command("ban Ps2Guy 1h", "console");
+    h.server.tick();  // the coalesced roster (132on2h) is sent too
+    for (const Frame& f : h.inbox[2]) require(f.type < 0xF000, "an original session got extension " + std::to_string(f.type));
+    require(!h.inbox[2].empty() && h.take(2, mid::ChatFwdMessage).size() == 1 &&
+                !h.take(2, rt::SystemMessage).empty(),
+            "it still gets the original messages (the chat; the broadcast as an RT system message, 133on1)");
+    require(!h.take(1, ext::Roster).empty() && !h.notices(1).empty(), "the port session gets the extensions");
+
+    // A port client that announced no capability gets none either.
+    h.connect(3, Platform::Pc, 0);
+    h.create(3, h.begin(3), "Plain", "pw");
+    h.sign_in(3, "Plain", "pw");
+    h.server.admin_command("broadcast again", "console");
+    for (const Frame& f : h.inbox[3])
+        require(f.type < 0xF000 || f.type == ext::Welcome, "a capability-less port session got extension " + std::to_string(f.type));
+}
+
+// PORT-ONLY (132on2c, research/ONLINE.md §7 / §8 client kinds): the port-only extras (platform badges: the Roster;
+// the account / admin features: AdminReply, Notice, CheatPolicy; the game password) reach port clients that
+// announced them, and an original (PS2-kind) session that plays the whole lobby (chat, TextFilter, player list,
+// game list, game info, join) gets only the original messages, each exactly its original size, with plain names.
+void test_ps2_kind_gets_only_original_messages() {
+    ServerConfig cfg;
+    cfg.admin_token = "tok";
+    Harness h(cfg);
+    h.connect(1, Platform::Pc);
+    h.create(1, h.begin(1), "PortHost", "pw");
+    require(h.sign_in(1, "PortHost", "pw") == status::Success, "port login");
+    h.connect_original(2);
+    h.create(2, h.begin(2), "Ps2Guy", "pw");
+    std::uint32_t ps2_id = 0;
+    require(h.sign_in(2, "Ps2Guy", "pw", &ps2_id) == status::Success, "ps2 login");
+    h.connect(3, Platform::Vita);
+    h.create(3, h.begin(3), "VitaGal", "pw");
+    require(h.sign_in(3, "VitaGal", "pw") == status::Success, "vita login");
+    for (std::uint32_t c = 1; c <= 3; ++c) {
+        h.send(c, mid::AccountUpdateStats, request::account_update_stats("", test_record(1, 10, 5, 1, 0)));
+        require(get_i32(h.take_one(c, mid::AccountUpdateStatsResponse).body, kStatusOffset) == 0, "stats update");
+    }
+    // The port host: a password-protected game (ext::GamePassword) and an admin command (ext::AdminCommand).
+    const std::uint32_t world = h.host(1, "PortHost\t4\t0\t1\t0");
+    h.send(1, ext::HostEndpoint, ExtWriter().u32(world).u16(50123).bytes());
+    h.send(1, ext::GamePassword, ExtWriter().u32(world).str("omega").bytes());
+    require(h.admin(1, "token tok players").find("Ps2Guy") != std::string::npos, "the port admin gets its reply");
+    // The PS2 session tries every port-only request (it never would): each is ignored.
+    h.send(2, ext::Hello, encode_hello(HelloInfo{}));
+    h.send(2, ext::AdminCommand, ExtWriter().str("token tok kick PortHost").bytes());
+    h.send(2, ext::GamePassword, ExtWriter().u32(world).str("x").bytes());
+    h.send(2, ext::HostEndpoint, ExtWriter().u32(world).u16(1).bytes());
+    h.send(2, ext::RecentPlayers, {});                       // 132on2g: port-only, ignored
+    h.send(2, ext::ChatFilter, ExtWriter().u8(0).bytes());  // 132on2g: a PS2 session keeps the server's filter
+    require(h.server.games().at(world).password == "omega", "a PS2 session cannot set a game password");
+    // Chat both ways, the player list, the game list and info, the joins (the password refuses it like any other).
+    h.send(1, mid::ChatMessage, request::chat("", "hello ps2"));
+    h.send(3, mid::ChatMessage, request::chat("", "hi from vita"));
+    h.send(2, mid::TextFilter, request::text_filter("", "hi port", 0));
+    h.send(2, mid::ChatMessage, request::chat("", "hi port"));
+    h.send(1, mid::ChatMessage, request::chat("", "psst", static_cast<std::int32_t>(ps2_id)));
+    h.send(2, mid::PlayerList, request::player_list(0));
+    h.send(2, mid::GameList, request::game_list(""));
+    h.send(2, mid::GameInfo, request::game_info("", world));
+    h.send(2, mid::JoinGame, request::join_game("", world));
+    // 132on2g: the original contact messages (a PS2 session gets their original responses, and only those).
+    h.send(1, mid::AddToBuddyListConfirmation, request::buddy_add("", static_cast<std::int32_t>(ps2_id)));
+    h.send(2, mid::GetBuddyInvitations, request::buddy_invitations());
+    h.send(2, mid::AddToBuddyListFwdConfirmationResponse, request::buddy_answer("", 1, true));
+    h.send(2, mid::GetBuddyListExtraInfo, request::buddy_list());
+    h.send(2, mid::RemoveFromBuddyList, request::buddy_remove("", 1));
+    h.send(2, mid::AccountGetID, request::account_get_id("", "PortHost"));  // 132on2h: CONTACTS' invitation by name
+    h.server.admin_command("broadcast server restart soon", "console");
+    h.server.admin_command("cheats off", "console");  // allow_cheats defaults on: off is the change pushed
+    h.server.admin_command("policy usage A new usage policy", "console");
+
+    const std::map<std::uint16_t, std::size_t> sizes = {
+        {mid::SessionBeginResponse, msize::SessionBeginResponse},
+        {mid::AccountLoginResponse, msize::AccountLoginResponse},
+        {mid::AccountRegistrationResponse, msize::AccountRegistrationResponse},
+        {mid::AccountLogoutResponse, msize::AccountLogoutResponse},
+        {mid::AccountUpdateStatsResponse, msize::AccountUpdateStatsResponse},
+        {mid::GetAccountStatsResponse, msize::GetAccountStatsResponse},
+        {mid::JoinGameResponse, msize::JoinGameResponse},
+        {mid::GameListResponse, msize::GameListResponse},
+        {mid::GameInfoResponse, msize::GameInfoResponse},
+        {mid::ChatFwdMessage, msize::ChatFwdMessage},
+        {mid::GetPolicyResponse, msize::GetPolicyResponse},
+        {mid::GetAnnouncementsResponse, msize::GetAnnouncementsResponse},
+        {mid::TextFilterResponse, msize::TextFilterResponse},
+        {mid::PlayerListResponse, msize::PlayerListResponse},
+        {mid::AddToBuddyListFwdConfirmation, msize::AddToBuddyListFwdConfirmation},
+        {mid::GetBuddyInvitationsResponse, msize::GetBuddyInvitationsResponse},
+        {mid::GetBuddyListExtraInfoResponse, msize::GetBuddyListExtraInfoResponse},
+        {mid::RemoveFromBuddyListResponse, msize::RemoveFromBuddyListResponse},
+        {mid::AccountGetIDResponse, msize::AccountGetIDResponse}};
+    std::map<std::uint16_t, int> seen;
+    for (const Frame& f : h.inbox[2]) {
+        require(f.type < 0xF000, "a PS2 session got extension " + std::to_string(f.type));
+        if (f.type == rt::SystemMessage) {  // 133on1: the RT layer's message, variable length (0x00300450)
+            const auto m = decode_system_message(f.body);
+            require(m && m->text.size() < 0x80 && m->text.rfind("<SFO_ServerMessage>", 0) == 0,
+                    "the broadcast as an RT system message");
+            ++seen[f.type];
+            continue;
+        }
+        const auto it = sizes.find(f.type);
+        require(it != sizes.end(), "a PS2 session got a message the original never registered: " + std::to_string(f.type));
+        require(f.body.size() == it->second, "message " + std::to_string(f.type) + " body " + std::to_string(f.body.size()) +
+                                                 " bytes, not its original " + std::to_string(it->second));
+        const std::string body(f.body.begin(), f.body.end());
+        for (const char* badge : {"[PC]", "[PS2]", "[VITA]", "[PS4]", "[PS5]", "[NSW]"})
+            require(body.find(badge) == std::string::npos, std::string("a PS2 session got a platform badge ") + badge);
+        ++seen[f.type];
+    }
+    // 133on1: three ChatFwd (the chats) and the broadcast as an RT system message (NETMESS type 10).
+    require(seen[mid::ChatFwdMessage] == 3 && seen[rt::SystemMessage] == 1 &&
+                seen[mid::AddToBuddyListFwdConfirmation] == 1 &&
+                seen[mid::GetBuddyInvitationsResponse] == 1 && seen[mid::GetBuddyListExtraInfoResponse] == 1 &&
+                seen[mid::RemoveFromBuddyListResponse] == 1 && seen[mid::AccountGetIDResponse] == 1 &&
+                seen[mid::TextFilterResponse] == 1 && seen[mid::PlayerListResponse] == 3 &&
+                seen[mid::GameListResponse] == 1 && seen[mid::GameInfoResponse] == 1 && seen[mid::JoinGameResponse] == 1,
+            "the PS2 session plays the whole lobby");
+    for (const Frame& f : h.take(2, mid::PlayerListResponse)) {
+        const std::string nm = get_str(f.body, 0x20, 32);
+        require(nm == "PortHost" || nm == "Ps2Guy" || nm == "VitaGal", "a plain player name: " + nm);
+    }
+    for (const Frame& f : h.take(2, mid::ChatFwdMessage)) {
+        const std::string nm = get_str(f.body, 0x1c, 32);
+        require(nm == "PortHost" || nm == "VitaGal" || nm == "omega_server", "a plain chat name: " + nm);
+    }
+    require(get_i32(h.take_one(2, mid::JoinGameResponse).body, kStatusOffset) == status::InvalidPassword,
+            "the PS2 session's join is refused for the game password like any other");
+    require(h.server.games().count(world) == 1, "the PS2 session's AdminCommand did nothing (no kick)");
+    // The port clients get the badge data (the Roster names each platform) and the account / admin extras.
+    const auto roster = h.last_roster(3);
+    const auto ps2 = std::find_if(roster.begin(), roster.end(), [&](const RosterEntry& e) { return e.account_id == ps2_id; });
+    require(ps2 != roster.end() && platform_badge(ps2->platform) == "PS2", "a port client sees the PS2 badge");
+    require(!h.notices(3).empty(), "the port clients get the notices");
+    require(h.cheat_pushes(1) == std::vector<int>{0}, "the port host gets the cheat policy");
+}
+
+// PORT-ONLY (132on2c, cap::GamePassword): a host's ext::GamePassword protects its world; JoinGame's GamePassword
+// (+0x30) must match (else -978, InvalidPassword); only the host (with the capability) sets it.
+void test_game_password() {
+    Harness h;
+    h.connect(1, Platform::Pc);
+    h.connect(2, Platform::Pc);
+    h.connect(3, Platform::Pc, cap::All & ~cap::GamePassword);
+    h.connect_original(4);
+    const char* names[] = {"", "Host", "Guest", "NoCap", "Ps2"};
+    for (std::uint32_t c = 1; c <= 4; ++c) {
+        h.create(c, h.begin(c), names[c], "pw");
+        require(h.sign_in(c, names[c], "pw") == status::Success, std::string("login ") + names[c]);
+    }
+    const std::uint32_t world = h.host(1, "Host\t4\t0\t1\t0");
+    h.send(2, ext::GamePassword, ExtWriter().u32(world).str("hijack").bytes());  // not the host: ignored
+    h.send(1, ext::GamePassword, ExtWriter().u32(world).str("omega").bytes());
+    require(h.server.games().at(world).password == "omega", "the host's password set");
+    auto join_pw = [&](std::uint32_t c, const std::string& pw) {
+        h.send(c, mid::JoinGame, request::join_game("", world, pw));
+        return get_i32(h.take_one(c, mid::JoinGameResponse).body, kStatusOffset);
+    };
+    require(join_pw(2, "") == status::InvalidPassword, "no password refused -978");
+    require(join_pw(2, "wrong") == status::InvalidPassword, "a wrong password refused -978");
+    require(std::any_of(h.logs.begin(), h.logs.end(),
+                        [](const std::string& l) { return l.find("(wrong game password)") != std::string::npos; }),
+            "the refusal is logged");
+    require(join_pw(4, "") == status::InvalidPassword, "an original session's zero GamePassword refused too");
+    require(join_pw(2, "omega") == status::Success, "the right password joins");
+    const std::uint32_t world3 = h.host(3, "NoCap\t4\t0\t1\t0");
+    h.send(3, ext::GamePassword, ExtWriter().u32(world3).str("x").bytes());  // capability not announced: ignored
+    require(h.server.games().at(world3).password.empty(), "GamePassword needs the negotiated capability");
+    require(join_pw(4, "") == status::InvalidPassword, "world 1 still protected");
+    h.send(4, mid::JoinGame, request::join_game("", world3));
+    require(get_i32(h.take_one(4, mid::JoinGameResponse).body, kStatusOffset) == status::Success, "an open game joins");
+}
+
+void test_cheat_policy_mixed_games() {
+    Harness h;
+    h.connect(1, Platform::Pc);
+    h.connect(2, Platform::Pc);
+    h.connect_original(3);
+    const char* names[] = {"", "A", "B", "C"};
+    for (std::uint32_t c = 1; c <= 3; ++c) {
+        h.create(c, h.begin(c), names[c], "pw");
+        h.sign_in(c, names[c], "pw");
+    }
+    for (std::uint32_t c = 1; c <= 3; ++c) h.inbox[c].clear();
+    const std::uint32_t world = h.host(1);
+    h.join(2, world);
+    require(h.server.cheats_allowed_for(1) && h.server.cheats_allowed_for(2), "port-only game: cheats allowed");
+    require(h.cheat_pushes(1).empty() && h.cheat_pushes(2).empty(), "no change, no push");
+    h.join(3, world);
+    require(!h.server.cheats_allowed_for(1) && !h.server.cheats_allowed_for(2) && !h.server.cheats_allowed_for(3),
+            "a PS2 player in the world disables cheats for everyone in it");
+    require(h.cheat_pushes(1) == std::vector<int>{0} && h.cheat_pushes(2) == std::vector<int>{0}, "pushed off");
+    h.server.on_disconnect(3);
+    require(h.cheat_pushes(1) == std::vector<int>{1} && h.cheat_pushes(2) == std::vector<int>{1}, "pushed back on");
+    h.server.admin_command("cheats off", "console");
+    require(h.cheat_pushes(1) == std::vector<int>{0} && !h.server.cheats_allowed_for(1), "server setting off");
+    ServerConfig off;
+    off.allow_cheats = false;
+    Harness h2(off);
+    h2.connect(1, Platform::Pc);
+    ExtReader r(h2.take_one(1, ext::Welcome).body);
+    r.u16();
+    r.u32();
+    require(r.u8() == 0, "allow_cheats=0 reaches the welcome");
+}
+
+void test_policy_and_announcements() {
+    ServerConfig cfg;
+    cfg.usage_policy = std::string(300, 'u') + std::string(300, 'v');
+    cfg.privacy_policy = "";
+    cfg.announcements = {"First news", std::string(1500, 'n')};
+    Harness h(cfg);
+    h.connect(1, Platform::Pc);
+    const std::string key = h.begin(1);
+    h.send(1, mid::GetPolicy, request::policy(key, false));
+    auto rows = h.take(1, mid::GetPolicyResponse);
+    require(rows.size() == 3, "600 characters: three 255-character pages of text");
+    std::string text;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        require(get_str(rows[i].body, 0, 21) == "USAGE", "MessageID echoed (0x004473c0 strcmp)");
+        require(rows[i].body[0x11c] == (i + 1 == rows.size() ? 1 : 0), "EndOfText on the last only");
+        text += get_str(rows[i].body, 0x1c, 256);
+    }
+    require(text == cfg.usage_policy, "policy text reassembles");
+    h.send(1, mid::GetPolicy, request::policy(key, true));
+    rows = h.take(1, mid::GetPolicyResponse);
+    require(rows.size() == 1 && get_str(rows[0].body, 0, 21) == "PRIVACY" && get_i32(rows[0].body, kStatusOffset) == status::NoResult &&
+                rows[0].body[0x11c] == 1,
+            "an empty privacy policy: NoResult, the page is skipped");
+    h.send(1, mid::GetAnnouncements, request::announcements(key));
+    rows = h.take(1, mid::GetAnnouncementsResponse);
+    require(rows.size() == 3 && get_i32(rows[0].body, 0x1c) == 1 && get_str(rows[0].body, 0x20, 1000) == "First news" &&
+                get_i32(rows[1].body, 0x1c) == 2 && get_i32(rows[2].body, 0x1c) == 2 && rows[2].body[0x408] == 1 &&
+                rows[1].body[0x408] == 0,
+            "announcement rows: one id per announcement, long text chunked under its id");
+
+    // The admin edits the policy: version 2; a session that read version 1 must reconnect and accept again.
+    h.create(1, key, "Gabe", "pw");
+    require(h.sign_in(1, "Gabe", "pw") == status::Success, "login v1");
+    require(h.accounts.find("Gabe")->accepted_policy == 1, "v1 recorded");
+    h.connect(2, Platform::Pc);
+    const std::string key2 = h.begin(2);
+    h.send(2, mid::GetPolicy, request::policy(key2, false));
+    h.take(2, mid::GetPolicyResponse);
+    const std::string out = h.server.admin_command("policy usage New terms.\\nLine two.", "console");
+    require(h.server.config().policy_version == 2 && h.server.config().usage_policy == "New terms.\nLine two.", "policy edit: " + out);
+    h.server.on_disconnect(1);
+    h.send(2, mid::AccountLogin, request::login(key2, "Gabe", "pw"));
+    require(get_i32(h.take_one(2, mid::AccountLoginResponse).body, kStatusOffset) == status::PlayerNotPrivileged,
+            "a login after a policy change without reading it is refused");
+    require(!h.notices(2).empty(), "with the reason");
+    require(h.sign_in(2, "Gabe", "pw") == status::Success && h.accounts.find("Gabe")->accepted_policy == 2,
+            "reading the new policy, accepting, logging in records version 2");
+
+    h.server.admin_command("announce clear", "console");
+    h.server.admin_command("motd Server maintenance at 22:00", "console");
+    h.server.admin_command("announce add Second line", "console");
+    require(h.server.config().announcements == std::vector<std::string>({"Server maintenance at 22:00", "Second line"}), "announce / motd");
+    h.server.admin_command("announce del 2", "console");
+    require(h.server.config().announcements.size() == 1, "announce del");
+    h.server.admin_command("announce clear", "console");
+    h.send(2, mid::GetAnnouncements, request::announcements(""));
+    rows = h.take(2, mid::GetAnnouncementsResponse);
+    require(rows.size() == 1 && get_i32(rows[0].body, kStatusOffset) == status::NoResult && rows[0].body[0x408] == 1, "no announcements");
+
+    ServerConfig c2;
+    parse_policy_file(format_policy_file(h.server.config()), c2);
+    require(c2.policy_version == 2 && c2.usage_policy == "New terms.\nLine two." && c2.privacy_policy.empty() && c2.announcements.empty(),
+            "policy file round trip");
+    ServerConfig c3;
+    parse_policy_file("version=7\n[usage]\nU1\nU2\n[privacy]\nP\n[announcement]\nA one\n[announcement]\nA two\n", c3);
+    require(c3.policy_version == 7 && c3.usage_policy == "U1\nU2" && c3.privacy_policy == "P" &&
+                c3.announcements == std::vector<std::string>({"A one", "A two"}),
+            "policy file parse");
+    bool threw = false;
+    try {
+        ServerConfig c4;
+        parse_server_config("allow_cheats=1\nmotd=x\n", c4);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    require(threw, "unknown config keys throw");
+    ServerConfig c5;
+    const auto extra = parse_server_config("# c\nallow_cheats=0\nserver_name=Test\nport=12000\naccounts=a.txt\n", c5);
+    require(!c5.allow_cheats && c5.server_name == "Test" && c5.port == 12000 && extra.at("accounts") == "a.txt", "server config");
+
+    ServerConfig::GameModuleConfig legacy_uya;
+    legacy_uya.id = "rcuya";
+    legacy_uya.name = "Ratchet & Clank: Up Your Arsenal";
+    legacy_uya.status = "disabled";
+    legacy_uya.app_ids = {10684};
+    legacy_uya.regions_label = "NTSC/PAL (10684)";
+    legacy_uya.pool_mode = "remote";
+    legacy_uya.pool_endpoint = "uya.example.lan";
+    auto expected_uya = legacy_uya;
+    expected_uya.app_ids.push_back(10683);
+    expected_uya.regions_label = "NTSC-U (10684), PAL (10683)";
+    std::vector<ServerConfig::GameModuleConfig> modules;
+    require(parse_game_modules_config(format_game_modules_config({legacy_uya}), modules) && modules.front() == expected_uya,
+            "saved Up Your Arsenal defaults gain the PAL ID without losing admin settings");
+    auto custom_pal = legacy_uya;
+    custom_pal.id = "custom-pal";
+    custom_pal.app_ids = {10683};
+    require(parse_game_modules_config(format_game_modules_config({legacy_uya, custom_pal}), modules) &&
+                modules[0] == legacy_uya && modules[1] == custom_pal,
+            "the legacy upgrade preserves existing custom assignments of the PAL ID");
+}
+
+void test_tcp_loopback() {
+    AccountStore accounts({}, 1000);
+    TcpServer tcp;
+    std::string error;
+    if (!tcp.listen(0x7f000001u, 0, &error)) {
+        std::cout << "  (online TCP loopback skipped: " << error << ")\n";
+        return;
+    }
+    OmegaServer server(
+        accounts, ServerConfig{}, [&](std::uint32_t c, std::vector<std::uint8_t> f) { tcp.send(c, std::move(f)); },
+        [&](std::uint32_t c) { tcp.close(c); }, nullptr, [] { return std::uint64_t{0}; });
+    std::atomic<bool> stop{false};
+    std::thread thread([&] {
+        TcpServer::Events ev;
+        ev.connected = [&](std::uint32_t c, std::uint32_t ip) { server.on_connect(c, ip); };
+        ev.frame = [&](std::uint32_t c, const Frame& f) { server.on_frame(c, f); };
+        ev.disconnected = [&](std::uint32_t c) { server.on_disconnect(c); };
+        while (!stop) {
+            tcp.poll(10, ev);
+            server.tick();  // as omega_server's loop (the coalesced roster, 132on2h)
+        }
+    });
+    std::string failure;
+    try {
+        const std::string addr = "127.0.0.1:" + std::to_string(tcp.port());
+        OnlineClient a, b;
+        require(a.connect(addr, &error) && b.connect(addr, &error), "connect: " + error);
+        a.hello(Platform::Pc, 1);
+        b.hello(Platform::Pc, 1);
+        auto sign = [&](OnlineClient& c, const std::string& name) {
+            c.send_medius(mid::SessionBegin, request::session_begin("sb"));
+            const auto sb = c.wait_for(mid::SessionBeginResponse, 3000);
+            require(sb.has_value(), "session begin over TCP");
+            const std::string key = get_str(sb->body, kSessionKeyOffset, kSessionKeyLength);
+            c.send_medius(mid::AccountRegistration, request::registration(key, name, "pw"));
+            require(c.wait_for(mid::AccountRegistrationResponse, 3000).has_value(), "registration over TCP");
+            c.send_medius(mid::GetPolicy, request::policy(key, false));
+            require(!c.wait_for_list(mid::GetPolicyResponse, 0x11c, 3000).empty(), "policy over TCP");
+            c.send_medius(mid::AccountLogin, request::login(key, name, "pw"));
+            const auto lr = c.wait_for(mid::AccountLoginResponse, 3000);
+            require(lr && get_i32(lr->body, kStatusOffset) == 0, "login over TCP");
+            return static_cast<std::uint32_t>(get_i32(lr->body, 0x1c));
+        };
+        const std::uint32_t ida = sign(a, "TcpHost");
+        sign(b, "TcpJoin");
+        a.send_medius(mid::CreateGame, request::create_game("", "Tcp\t4\t0\t1\t0"));
+        const auto cg = a.wait_for(mid::CreateGameResponse, 3000);
+        require(cg.has_value(), "create over TCP");
+        const auto world = static_cast<std::uint32_t>(get_i32(cg->body, 0x1c));
+        b.send_medius(mid::JoinGame, request::join_game("", world));
+        const auto jg = b.wait_for(mid::JoinGameResponse, 3000);
+        require(jg && read_connect_info(jg->body, 0x20).ip == "127.0.0.1", "join over TCP");
+        for (int i = 0; i < 20 && b.platform_of(ida) != Platform::Pc; ++i) b.pump(20);
+        require(a.welcomed() && b.platform_of(ida) == Platform::Pc, "roster over TCP");
+    } catch (const std::exception& e) {
+        failure = e.what();
+    }
+    stop = true;
+    thread.join();
+    if (!failure.empty()) throw std::runtime_error(failure);
+}
+
+// 134p5n1 (the PS5's online start hung after the server's first answer): a client whose socket stays blocking (as
+// the PS5 runtime may leave it) still gets its answers and returns from wait_for / pump, because every recv after
+// the first waits for select(). Without the guards the second recv would wait for bytes the server never sends; the
+// server closes the connection after 4 s so such a failure ends instead of hanging the tests. The step trace names
+// the socket's state, the connect and the first reads.
+std::vector<std::string>* g_trace_lines = nullptr;
+
+void test_tcp_blocking_client_guard() {
+    AccountStore accounts({}, 1000);
+    TcpServer tcp;
+    std::string error;
+    if (!tcp.listen(0x7f000001u, 0, &error)) {
+        std::cout << "  (online TCP blocking-socket guard skipped: " << error << ")\n";
+        return;
+    }
+    std::vector<std::uint32_t> conns;
+    std::mutex conns_lock;
+    OmegaServer server(
+        accounts, ServerConfig{}, [&](std::uint32_t c, std::vector<std::uint8_t> f) { tcp.send(c, std::move(f)); },
+        [&](std::uint32_t c) { tcp.close(c); }, nullptr, [] { return std::uint64_t{0}; });
+    std::atomic<bool> stop{false}, done{false};
+    std::thread thread([&] {
+        TcpServer::Events ev;
+        ev.connected = [&](std::uint32_t c, std::uint32_t ip) {
+            server.on_connect(c, ip);
+            std::lock_guard<std::mutex> g(conns_lock);
+            conns.push_back(c);
+        };
+        ev.frame = [&](std::uint32_t c, const Frame& f) { server.on_frame(c, f); };
+        ev.disconnected = [&](std::uint32_t c) { server.on_disconnect(c); };
+        const auto start = std::chrono::steady_clock::now();
+        bool closed = false;
+        while (!stop) {
+            tcp.poll(10, ev);
+            server.tick();
+            if (!closed && !done && std::chrono::steady_clock::now() - start > std::chrono::seconds(4)) {
+                closed = true;  // the watchdog: a client stuck in recv gets its connection closed
+                std::lock_guard<std::mutex> g(conns_lock);
+                for (auto c : conns) tcp.close(c);
+            }
+        }
+    });
+    std::vector<std::string> lines;
+    g_trace_lines = &lines;
+    set_net_trace([](const std::string& line) {
+        if (g_trace_lines) g_trace_lines->push_back(line);
+    });
+    set_blocking_sockets_for_test(true);
+    std::string failure;
+    try {
+        const std::string addr = "127.0.0.1:" + std::to_string(tcp.port());
+        OnlineClient c;
+        require(c.connect(addr, &error), "blocking connect: " + error);
+        c.hello(Platform::Ps5, 1);
+        c.send_medius(mid::SessionBegin, request::session_begin("sb"));
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto sb = c.wait_for(mid::SessionBeginResponse, 3000);
+        require(sb.has_value() && c.connected(), "SessionBegin over a blocking socket");
+        const std::string key = get_str(sb->body, kSessionKeyOffset, kSessionKeyLength);
+        c.send_medius(mid::SetLocalizationParams, request::set_localization(key));
+        require(c.wait_for(mid::SetLocalizationParamsResponse, 3000).has_value(), "SetLocalizationParams over a blocking socket");
+        c.pump(20);  // nothing waiting: returns after its 20 ms
+        c.pump(0);
+        const auto took = std::chrono::steady_clock::now() - t0;
+        require(c.connected() && took < std::chrono::seconds(2), "the blocking client never waits in recv");
+        done = true;
+        bool socket_line = false, poll_line = false;
+        for (const auto& l : lines) {
+            socket_line = socket_line || (l.find("left blocking (test)") != std::string::npos &&
+                                          l.find("reads and writes wait for select()") != std::string::npos);
+            poll_line = poll_line || l.rfind("poll 1: select ", 0) == 0;
+        }
+        require(socket_line && poll_line, "the step trace names the blocking socket and the first poll");
+    } catch (const std::exception& e) {
+        failure = e.what();
+    }
+    set_blocking_sockets_for_test(false);
+    set_net_trace(nullptr);
+    g_trace_lines = nullptr;
+    stop = true;
+    thread.join();
+    if (!failure.empty()) throw std::runtime_error(failure);
+}
+
+#ifndef OMEGA_SERVER_STANDALONE
+// Checkpoint 132on2 (research/ONLINE.md section 9): the front end's lobby host (OnlineLobbyHost, the FrontendLobby
+// GuiOnlineConnect drives) against omega_server on 127.0.0.1: start, the one configuration row and MUIS server, the
+// DNAS bypass, the policy pages and the announcement rows, the leave.
+void test_online_lobby_host() {
+    AccountStore accounts({}, 1000);
+    TcpServer tcp;
+    std::string error;
+    if (!tcp.listen(0x7f000001u, 0, &error)) {
+        std::cout << "  (online lobby host skipped: " << error << ")\n";
+        return;
+    }
+    ServerConfig cfg;
+    cfg.server_name = "Lobby Test";
+    cfg.usage_policy = std::string(300, 'u');
+    cfg.privacy_policy = "Private.";
+    cfg.announcements = {"Welcome", "Second"};
+    OmegaServer server(
+        accounts, cfg, [&](std::uint32_t c, std::vector<std::uint8_t> f) { tcp.send(c, std::move(f)); },
+        [&](std::uint32_t c) { tcp.close(c); }, nullptr, [] { return std::uint64_t{0}; });
+    RelayCore relay(server.relay_limits(), [](std::uint32_t, std::uint16_t, std::vector<std::uint8_t>) {},
+                    [&](std::uint32_t c) { return server.world_of(c); });
+    server.set_relay(&relay, 10076);
+    std::atomic<bool> stop{false};
+    std::atomic<int> connected{0};
+    std::atomic<int> disconnected{0};
+    std::thread thread([&] {
+        TcpServer::Events ev;
+        ev.connected = [&](std::uint32_t c, std::uint32_t ip) {
+            server.on_connect(c, ip);
+            ++connected;
+        };
+        ev.frame = [&](std::uint32_t c, const Frame& f) { server.on_frame(c, f); };
+        ev.disconnected = [&](std::uint32_t c) {
+            server.on_disconnect(c);
+            ++disconnected;
+        };
+        while (!stop) {
+            tcp.poll(10, ev);
+            server.tick();
+        }
+    });
+    std::string failure;
+    try {
+        OnlineLobby::Options o;
+        o.server = "127.0.0.1:" + std::to_string(tcp.port());
+        omega::OnlineLobbyHost host(o);
+        require(!host.session(), "no session before start");
+        require(host.connect(0) == 0, "no connect before start");
+        require(host.start() == 1 && host.session() && !host.lobby().session_key().empty(), "start: " + host.lobby().last_error());
+        std::vector<omega::gui::LobbyConfig> configs;
+        std::vector<omega::gui::LobbyServer> servers;
+        require(host.configs(configs, servers) == 1 && configs.size() == 1 && configs[0].selected == 1 &&
+                    configs[0].name == "omega_server " + o.server,
+                "one configuration row naming the server");
+        require(servers.size() == 1 && servers[0].name == "SYPHONFILTER ONLINE QA" && servers[0].universe == "Lobby Test",
+                "one MUIS server with the original's default name (0048c138)");
+        host.disconnect();
+        require(host.session(), "0044c3c0's disconnect keeps the lobby session");
+        require(host.connect(0) == 1 && host.error() == 0 && host.dnas_result() == 0, "the DNAS bypass");
+        std::vector<omega::gui::LobbyUniverse> universes;
+        require(host.muis_connect(0, universes) == 1 && universes.size() == 1 && universes[0].id == 1 &&
+                    universes[0].name == "Lobby Test",
+                "one universe");
+        std::vector<std::string> usage, privacy;
+        require(host.policy(false, usage) == 1 && usage.size() == 2 && usage[0] + usage[1] == cfg.usage_policy,
+                "the usage policy in 255-character pages");
+        require(host.policy(true, privacy) == 1 && privacy.size() == 1 && privacy[0] == "Private.", "the privacy policy");
+        std::vector<omega::gui::LobbyAnnouncement> rows;
+        require(host.announcements(rows) == 1 && rows.size() == 2 && rows[0].id == 1 && rows[0].text == "Welcome" &&
+                    rows[1].id == 2 && rows[1].text == "Second",
+                "the announcement rows");
+        require(!host.notice().has_value(), "no lobby notice");
+        // 132on2e: the login's relay ticket reaches the RelayLink; the agent edit (0033fc80) uploads the record.
+        auto link = std::make_shared<omega::RelayLink>();
+        host.set_relay(omega::OnlineLobbyHost::RelayMode::Auto, link);
+        host.set_game_port(3658);
+        require(host.register_account("EditAgent", "pw") == 1, "register: " + host.lobby().last_error());
+        require(host.login("EditAgent", "pw") == 1, "login: " + host.lobby().last_error());
+        require(link->active && link->server.ip == 0x7f000001u && link->server.port == 10076 &&
+                    is_relay_virtual_ip(link->vip),
+                "the relay ticket reaches the link");
+        const auto log = host.take_log();
+        require(std::any_of(log.begin(), log.end(), [](const std::string& l) { return l.find("DNAS bypassed") != std::string::npos; }),
+                "the bypass is logged");
+        require(std::any_of(log.begin(), log.end(), [](const std::string& l) { return l.find("relay ticket") != std::string::npos; }),
+                "the relay ticket is logged");
+        host.agent_edited();
+        const auto edit_log = host.take_log();
+        require(std::any_of(edit_log.begin(), edit_log.end(),
+                            [](const std::string& l) { return l.find("stats uploaded (agent edit, status 0)") != std::string::npos; }),
+                "the agent edit uploads the record");
+        // AGNTINFO's record/cache, the contact test, and the live agency-cell host surface.
+        {
+            const auto me = static_cast<std::int32_t>(host.lobby().account_id());
+            std::array<std::uint8_t, 0xfc> rec{};
+            require(host.agent_stats(me, rec) && rec[0] == 0x0b, "AGNTINFO: the own record");
+            require(!host.is_contact(me), "AGNTINFO: not a contact (no contact list)");
+            std::array<std::uint8_t, 0xfc> none{};
+            require(!host.agent_stats(me + 1000, none) && host.error() == 1, "AGNTINFO: an unknown account's record");
+            require(!host.cell_member(), "the account begins outside a cell");
+            require(host.cell_create("omega") == 1 && host.cell_member() && host.cell_leader() &&
+                       host.cell_name() == "omega",
+                    "CreateClan creates and refreshes the player's cell");
+            require(host.cell_open() == 1 && host.cell_members().size() == 1 &&
+                       host.cell_members()[0].id == me,
+                    "AGENTCEL opens with the leader in its member list");
+            std::array<std::uint8_t, 0xfc> cell_record{};
+            require(host.agent_stats(me, cell_record), "the cell leader's updated statistics");
+            std::int32_t cell_id = -1;
+            std::memcpy(&cell_id, cell_record.data() + 0xe8, sizeof(cell_id));
+            require(cell_id > 0, "the statistics record carries the agency-cell ID");
+            require(host.cell_set_message("ready") == 1 && host.cell_message() == "ready",
+                    "AGENTCEL updates the cell message");
+            require(host.cell_invite(me) == 0 && host.error() == 0x1f,
+                    "the leader cannot invite an existing member");
+            require(host.cell_create(std::string(0x21, 'n')) == 0 && host.error() == 0x1b,
+                    "CreateClan: a name over 0x20 characters (error 0x1b)");
+            require(host.cell_resign() == 1 && !host.cell_member(), "the leader destroys the cell");
+            require(host.agent_stats(me, cell_record), "the former leader's updated statistics");
+            std::memcpy(&cell_id, cell_record.data() + 0xe8, sizeof(cell_id));
+            require(cell_id == -1, "leaving the cell clears statistics membership");
+            require(!host.game_cached(0) && !host.game_cached(12345) && host.game_cache_take().empty(),
+                    "no game cached outside a game or CONTACTS");
+            const auto cell_log = host.take_log();
+            require(std::any_of(cell_log.begin(), cell_log.end(),
+                               [](const std::string& l) { return l.find("agency cell 'omega' created") != std::string::npos; }),
+                    "the CreateClan success is logged");
+        }
+        // Split the game's reporting phase from connection ownership release.
+        // A native core still borrows this transport while World_Teardown runs.
+        auto network = omega::lan::LanLoopbackNetwork::make(omega::lan::lan_steady_clock(), 0x34110);
+        omega::lan::LanSessionConfig lc;
+        lc.game_port = 0;
+        lc.socket_factory = network->factory(omega::lan::lan_ipv4(10, 0, 0, 1));
+        lc.discovery.socket_factory = lc.socket_factory;
+        lc.discovery.send_beacons = lc.discovery.listen_for_beacons = false;
+        omega::lan::LanSession lan(lc);
+        host.set_lan(&lan);
+        host.set_game_port(0);
+        unsigned builds = 0;
+        host.set_stats_builder([&](std::span<std::uint8_t, kStatsBlobSize> out) {
+            ++builds;
+            const auto bytes = test_record(3, 100 + builds, 40, 10, 2);
+            std::copy(bytes.begin(), bytes.end(), out.begin());
+        });
+        for (unsigned room = 0; room < 2; ++room) {
+            require(host.create(1, 2, 0) == 1, "split exit: create game");
+            for (int i = 0; i < 200 && !host.in_game(); ++i) {
+                host.update();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            require(host.in_game() && lan.transport(), "split exit: game created");
+            auto* transport = lan.transport();
+            const auto before = builds;
+            (void)host.take_log();
+            host.level_exit(true);
+            host.level_exit(false);
+            host.level_frame();
+            require(host.in_game() && lan.transport() == transport && lan.hosting() && !lan.discovery(),
+                    "split exit: borrowed transport survives final reporting");
+            require(builds == before + 1, "split exit: repeated exit builds final record once");
+            const auto exit_log = host.take_log();
+            require(std::count_if(exit_log.begin(), exit_log.end(), [](const std::string& line) {
+                        return line.find("stats uploaded (game end, status 0)") != std::string::npos;
+                    }) == 1, "split exit: final record uploaded once");
+            require(std::none_of(exit_log.begin(), exit_log.end(), [](const std::string& line) {
+                        return line.find("online: PlayerReport") == 0 || line.find("online: WorldReport") == 0;
+                    }), "split exit: no periodic reports after final record");
+            host.level_end(false);  // legacy composed API must not re-upload
+            require(!host.in_game() && !lan.transport() && builds == before + 1,
+                    "split exit: later cleanup releases transport without another upload");
+        }
+        host.set_lan(nullptr);
+        host.leave(0);
+        require(!link->active, "the leave drops the relay ticket");
+        require(!host.session(), "leave ends the session");
+        for (int i = 0; i < 100 && disconnected == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        require(connected == 1 && disconnected == 1, "one connection, closed by the leave");
+    } catch (const std::exception& e) {
+        failure = e.what();
+    }
+    stop = true;
+    thread.join();
+    if (!failure.empty()) throw std::runtime_error(failure);
+}
+
+void test_online_settings() {
+    const auto def = omega::online_server_setting(omega::parse_port_settings(""));
+    require(def.host == "127.0.0.1" && def.port == 10075, "online_server default 127.0.0.1:10075");
+    const auto set = omega::online_server_setting(omega::parse_port_settings("online_server=omega.example.lan:12000\n"));
+    require(set.host == "omega.example.lan" && set.port == 12000, "online_server host:port");
+    const auto host_only = omega::online_server_setting(omega::parse_port_settings("online_server=192.168.1.5\n"));
+    require(host_only.host == "192.168.1.5" && host_only.port == 10075, "online_server host only");
+    const auto rejects = [](const char* text) {
+        try {
+            omega::online_server_setting(omega::parse_port_settings(text));
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    require(rejects("online_server=:10075\n") && rejects("online_server=h:0\n") && rejects("online_server=h:70000\n") &&
+                rejects("online_server=h:x\n"),
+            "online_server rejects a bad value");
+    // 132on2e: online_relay, online_game_port (default 3658, the original's DME peer port), online_upnp.
+    require(omega::online_relay_setting(omega::parse_port_settings("")) == "auto" &&
+                omega::online_relay_setting(omega::parse_port_settings("online_relay=force\n")) == "force" &&
+                omega::online_relay_setting(omega::parse_port_settings("online_relay=off\n")) == "off",
+            "online_relay auto|off|force, default auto");
+    require(omega::online_game_port_setting(omega::parse_port_settings("")) == 3658 &&
+                omega::online_game_port_setting(omega::parse_port_settings("online_game_port=0\n")) == 0 &&
+                omega::online_game_port_setting(omega::parse_port_settings("online_game_port=40000\n")) == 40000,
+            "online_game_port default 3658, 0 = system-picked");
+    require(omega::online_upnp_setting(omega::parse_port_settings("")) &&
+                !omega::online_upnp_setting(omega::parse_port_settings("online_upnp=0\n")),
+            "online_upnp default 1");
+    const auto rejects2 = [](auto fn, const char* text) {
+        try {
+            fn(omega::parse_port_settings(text));
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    require(rejects2(omega::online_relay_setting, "online_relay=yes\n") &&
+                rejects2(omega::online_game_port_setting, "online_game_port=70000\n") &&
+                rejects2(omega::online_game_port_setting, "online_game_port=x\n") &&
+                rejects2(omega::online_upnp_setting, "online_upnp=maybe\n"),
+            "the 132on2e settings reject a bad value");
+    require(!omega::online_platform_badges_setting(omega::parse_port_settings("")) &&
+                omega::online_platform_badges_setting(omega::parse_port_settings("online_platform_badges=1\n")) &&
+                !omega::online_platform_badges_setting(omega::parse_port_settings("online_platform_badges=0\n")),
+            "online_platform_badges default 0 since 134ui1, 1 shows");
+}
+#else
+void test_online_lobby_host() {}
+void test_online_settings() {}
+#endif
+
+// Checkpoint 132on2d (ONLINE.md §3.6): the statistics messages and the store; the finished game's result.
+void test_stats_and_results() {
+    const std::filesystem::path file = std::filesystem::current_path() / "online_test_stats.txt";
+    std::filesystem::remove(file);
+    for (int i = 1; i <= 3; ++i) std::filesystem::remove(backup_path(file, i));
+    Harness h;
+    h.server.stats() = StatsStore(file, 2, 5);
+    std::uint32_t ids[3] = {};
+    for (std::uint32_t c = 1; c <= 2; ++c) {
+        h.connect(c, Platform::Pc);
+        h.create(c, h.begin(c), c == 1 ? "Gabe" : "Lian", "pw");
+        require(h.sign_in(c, c == 1 ? "Gabe" : "Lian", "pw", &ids[c]) == status::Success, "login");
+    }
+    // GetAccountStats before a record: status 0, the name, zero bytes (002cbd40 starts a new record).
+    h.send(2, mid::GetAccountStats, request::get_account_stats("", static_cast<std::int32_t>(ids[1])));
+    Frame f = h.take_one(2, mid::GetAccountStatsResponse);
+    require(f.body.size() == msize::GetAccountStatsResponse && get_i32(f.body, kStatusOffset) == 0 &&
+                get_str(f.body, 0x1c, 32) == "Gabe" && f.body[0x48] == 0,
+            "GetAccountStats with no record");
+    h.send(2, mid::GetAccountStats, request::get_account_stats("", 99));
+    require(get_i32(h.take_one(2, mid::GetAccountStatsResponse).body, kStatusOffset) == status::AccountNotFound,
+            "GetAccountStats of an unknown account");
+    // AccountUpdateStats (17 -> 18) keeps a version-0xb record; others are ignored (still status 0, as Medius').
+    h.send(1, mid::AccountUpdateStats, request::account_update_stats("", test_record(3, 100, 40, 10, 2)));
+    f = h.take_one(1, mid::AccountUpdateStatsResponse);
+    require(f.body.size() == msize::AccountUpdateStatsResponse && get_i32(f.body, kStatusOffset) == 0, "update 18");
+    std::vector<std::uint8_t> bad = test_record(9, 1, 1, 1, 1);
+    bad[0] = 0x0a;
+    h.send(2, mid::AccountUpdateStats, request::account_update_stats("", bad));
+    require(get_i32(h.take_one(2, mid::AccountUpdateStatsResponse).body, kStatusOffset) == 0 && !h.server.stats().find(ids[2]),
+            "a record of another version is not kept");
+    h.send(2, mid::GetAccountStats, request::get_account_stats("", static_cast<std::int32_t>(ids[1])));
+    f = h.take_one(2, mid::GetAccountStatsResponse);
+    const auto got = decode_stats(std::span<const std::uint8_t>(f.body).subspan(0x48, kStatsBlobSize));
+    require(got.version == kStatsBlobVersion && got.rank == 3 && got.shots == 100 && got.hits == 40 && got.kills == 10 &&
+                got.deaths == 2 && got.accuracy == 40,
+            "GetAccountStats returns the record");
+    // A game: entry records, PlayerReports (1) in the level, the host's WorldReport (0) closing it, the host leaving.
+    h.send(2, mid::AccountUpdateStats, request::account_update_stats("", test_record(1, 20, 5, 1, 4)));
+    h.take(2, mid::AccountUpdateStatsResponse);
+    const std::uint32_t world = h.host(1, "Gabe\t4\t0\t1\t0");
+    require(get_i32(h.join(2, world).body, kStatusOffset) == 0, "join");
+    h.now += 90;
+    h.send(2, mid::PlayerReport, request::player_report("", static_cast<std::int32_t>(world), test_record(1, 35, 11, 3, 5)));
+    h.send(1, mid::PlayerReport, request::player_report("", static_cast<std::int32_t>(world), test_record(3, 130, 55, 12, 3)));
+    WorldReportFields wr;
+    wr.world = static_cast<std::int32_t>(world);
+    wr.player_count = 2;
+    wr.game_name = "Gabe\t4\t0\t1\t0";
+    wr.world_status = kWorldClosed;
+    h.send(2, mid::WorldReport, request::world_report("", wr));  // not the host: ignored
+    require(h.server.games().at(world).world_status != kWorldClosed, "a joiner's WorldReport is ignored");
+    h.send(1, mid::WorldReport, request::world_report("", wr));
+    require(h.server.games().at(world).world_status == kWorldClosed, "the host's WorldReport sets the world status");
+    h.connect(3, Platform::Pc);
+    h.create(3, h.begin(3), "Late", "pw");
+    require(h.sign_in(3, "Late", "pw") == status::Success, "late login");
+    require(get_i32(h.join(3, world).body, kStatusOffset) != 0, "a world reported closed refuses joins");
+    h.send(1, ext::LeaveGame, {});
+    require(h.server.games().count(world) == 0, "the host's leave closes the game");
+    const auto& results = h.server.stats().results();
+    require(results.size() == 1 && results[0].world == world && results[0].seconds == 90 && results[0].players.size() == 2,
+            "the finished game's result");
+    for (const auto& p : results[0].players) {
+        const auto e = decode_stats(p.entry), fin = decode_stats(p.final);
+        if (p.name == "Gabe") require(e.shots == 100 && fin.shots == 130 && fin.kills == 12, "the host's entry -> final");
+        else require(p.name == "Lian" && e.shots == 20 && fin.shots == 35 && fin.deaths == 5, "the joiner's entry -> final");
+    }
+    require(std::any_of(h.logs.begin(), h.logs.end(),
+                        [](const std::string& l) { return l.find("result:   Lian: +15 shots, +6 hits, +2 kills, +1 deaths") == 0; }),
+            "the result's log line");
+    require(h.server.stats().find(ids[1])->games == 1 && h.server.stats().find(ids[2])->games == 1, "games counted");
+    // A game nobody reported in (no PlayerReport / WorldReport): no result.
+    const std::uint32_t idle = h.host(1, "Idle\t4\t0\t1\t0");
+    h.send(1, ext::LeaveGame, {});
+    require(h.server.games().count(idle) == 0 && h.server.stats().results().size() == 1, "an unplayed game keeps no result");
+    // The admin console.
+    const std::string st = h.server.admin_command("stats Gabe", "console");
+    require(st.find("Gabe (id 1): rank 3, accuracy 42% (130 shots, 55 hits)") == 0 && st.find("1 finished game") != std::string::npos,
+            "stats NAME: " + st);
+    const std::string rs = h.server.admin_command("results 5", "console");
+    require(rs.find("finished games: 1") == 0 && rs.find("Lian: +15 shots") != std::string::npos, "results: " + rs);
+    // Persistence: the store is on disk (flushed at the game's end), with a backup after the next write.
+    StatsStore loaded(file);
+    loaded.load();
+    require(loaded.records().size() == 2 && loaded.results().size() == 1 && loaded.find(ids[2])->blob[0x10] == 35 &&
+                loaded.results()[0].players.size() == 2 && loaded.results()[0].game_name == h.server.stats().results()[0].game_name,
+            "the statistics file round trip");
+    h.server.stats().update(ids[1], test_record(4, 1, 1, 1, 1), h.now);
+    h.server.stats().save();
+    require(std::filesystem::exists(backup_path(file, 1)), "a backup is kept");
+    std::filesystem::remove(file);
+    for (int i = 1; i <= 3; ++i) std::filesystem::remove(backup_path(file, i));
+    // The PlayerReport of a PS2-kind session is the original message set: kept, answered with nothing.
+    h.connect_original(4);
+    h.create(4, h.begin(4), "Ps2Guy", "pw");
+    std::uint32_t ps2 = 0;
+    require(h.sign_in(4, "Ps2Guy", "pw", &ps2) == status::Success, "ps2 login");
+    h.send(4, mid::AccountUpdateStats, request::account_update_stats("", test_record(2, 8, 4, 1, 0)));
+    require(get_i32(h.take_one(4, mid::AccountUpdateStatsResponse).body, kStatusOffset) == 0 && h.server.stats().find(ps2),
+            "a PS2 session's record is kept");
+    for (const auto& fr : h.inbox[4]) require(fr.type < 0xF000, "a PS2 session receives no extension frame");
+}
+
+// Checkpoint 132on2d (ONLINE.md §6.10): the failed-login throttle, the frame rate limit, the connections per
+// address, the account creations per hour, the digest upgrade, the atomic writes with backups.
+void test_operations_limits() {
+    {
+        ServerConfig cfg;
+        cfg.login_failures = 3;
+        cfg.login_window = 600;
+        cfg.login_lockout = 300;
+        Harness h(cfg);
+        h.connect(1, Platform::Pc);
+        h.create(1, h.begin(1), "Gabe", "right");
+        for (int i = 0; i < 3; ++i) require(h.sign_in(1, "Gabe", "wrong") == status::InvalidPassword, "wrong password");
+        require(h.sign_in(1, "Gabe", "right") == status::PlayerNotPrivileged, "locked after 3 failures");
+        const auto n = h.notices(1);
+        require(!n.empty() && n.back().second.find("Too many failed logins") != std::string::npos, "the lock's notice");
+        h.connect(2, Platform::Pc, cap::All, 0x0a000002);
+        require(h.sign_in(2, "Gabe", "right") == status::Success, "another address is not locked by the name's failures");
+        h.server.on_disconnect(2);
+        require(h.server.admin_command("limits", "console").find("locked: gabe@127.0.0.1") != std::string::npos, "limits lists it");
+        h.now += 301;
+        require(h.sign_in(1, "Gabe", "right") == status::Success, "unlocked after the lockout");
+        require(h.sign_in(1, "Nobody", "x") == status::AccountNotFound, "unknown names count too");
+        h.server.on_disconnect(1);
+    }
+    {
+        ServerConfig cfg;
+        cfg.registrations_per_hour = 2;
+        Harness h(cfg);
+        h.connect(1, Platform::Pc);
+        const std::string key = h.begin(1);
+        require(h.create(1, key, "A1", "pw") == status::Success && h.create(1, key, "A2", "pw") == status::Success, "two");
+        require(h.create(1, key, "A3", "pw") != status::Success && !h.accounts.find("A3"), "the third in the hour is refused");
+        h.now += 3601;
+        require(h.create(1, key, "A3", "pw") == status::Success, "the next hour");
+    }
+    {
+        ServerConfig cfg;
+        cfg.max_conns_per_ip = 2;
+        Harness h(cfg);
+        h.connect(1, Platform::Pc);
+        h.connect(2, Platform::Pc);
+        h.connect(3, Platform::Pc);
+        require(!h.closed.count(1) && !h.closed.count(2) && h.closed.count(3), "the third connection from one address closes");
+        h.connect(4, Platform::Pc, cap::All, 0x0a000009);
+        require(!h.closed.count(4), "another address connects");
+    }
+    {
+        ServerConfig cfg;
+        cfg.message_rate = 10;
+        cfg.message_burst = 20;
+        Harness h(cfg);
+        h.connect(1, Platform::Pc);
+        for (int i = 0; i < 18; ++i) h.send(1, mid::SessionBegin, request::session_begin("sb"));
+        require(!h.closed.count(1), "within the burst");
+        h.now += 1;  // ten more frames' worth
+        for (int i = 0; i < 10; ++i) h.send(1, mid::SessionBegin, request::session_begin("sb"));
+        require(!h.closed.count(1), "the rate refills");
+        for (int i = 0; i < 5; ++i) h.send(1, mid::SessionBegin, request::session_begin("sb"));
+        require(h.closed.count(1), "a flood closes the connection");
+        require(std::any_of(h.logs.begin(), h.logs.end(), [](const std::string& l) { return l.find("limit: conn 1") == 0; }),
+                "the limit is logged");
+    }
+    {
+        const std::filesystem::path file = std::filesystem::current_path() / "online_test_rehash.txt";
+        std::filesystem::remove(file);
+        std::filesystem::remove(backup_path(file, 1));
+        {
+            AccountStore w(file, 1000);
+            w.set_backups(2, 0);
+            w.create("Old", "pw-old", 1);
+            w.save();
+            w.create("Second", "pw", 2);
+            w.save();
+        }
+        require(std::filesystem::exists(backup_path(file, 1)), "the accounts' backup");
+        AccountStore r(file, 2000);
+        r.load();
+        const std::uint32_t id = r.find("Old")->id;
+        require(r.find(id)->iterations == 1000 && r.upgrade_hash(id, "pw-old") && r.find(id)->iterations == 2000 &&
+                    !r.upgrade_hash(id, "pw-old") && r.check("Old", "pw-old", 0) == CheckResult::Ok,
+                "an older digest is upgraded at the login");
+        std::filesystem::remove(file);
+        std::filesystem::remove(backup_path(file, 1));
+        std::filesystem::remove(backup_path(file, 2));
+    }
+    {
+        const std::filesystem::path file = std::filesystem::current_path() / "online_test_atomic.txt";
+        for (int i = 0; i <= 3; ++i) std::filesystem::remove(i ? backup_path(file, i) : file);
+        write_file_atomic(file, "one", 2, 0);
+        write_file_atomic(file, "two", 2, 0);
+        write_file_atomic(file, "three", 2, 0);
+        write_file_atomic(file, "four", 2, 0);
+        auto read = [](const std::filesystem::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            std::stringstream s;
+            s << in.rdbuf();
+            return s.str();
+        };
+        require(read(file) == "four" && read(backup_path(file, 1)) == "three" && read(backup_path(file, 2)) == "two" &&
+                    !std::filesystem::exists(backup_path(file, 3)) && !std::filesystem::exists(file.string() + ".tmp"),
+                "atomic writes rotate the backups");
+        write_file_atomic(file, "five", 2, 3600);  // the newest backup is younger than the interval: none made
+        require(read(file) == "five" && read(backup_path(file, 1)) == "three", "one backup per interval");
+        for (int i = 0; i <= 3; ++i) std::filesystem::remove(i ? backup_path(file, i) : file);
+    }
+}
+
+}  // namespace
+
+// PORT-ONLY (132on2e, online_relay.hpp): the relay wire and the ticket / peer bodies.
+void test_relay_codec() {
+    RelayPacket d;
+    d.kind = relay::Kind::Data;
+    for (std::size_t i = 0; i < d.token.size(); ++i) d.token[i] = static_cast<std::uint8_t>(i * 7 + 1);
+    d.vip = 0xC6120002u;
+    d.payload = bytes("in-level datagram");
+    const auto enc = encode_relay(d);
+    require(enc.size() == relay::kHeaderSize + 16 + 4 + d.payload.size(), "Data size");
+    require(enc[0] == 'O' && enc[1] == 'R' && enc[2] == 'L' && enc[3] == '1', "the magic ORL1");
+    const auto back = decode_relay(enc);
+    require(back && back->kind == relay::Kind::Data && back->token == d.token && back->vip == d.vip && back->payload == d.payload,
+            "Data round trip");
+    for (const auto kind : {relay::Kind::Register, relay::Kind::Registered, relay::Kind::DataFrom, relay::Kind::Refused}) {
+        RelayPacket p;
+        p.kind = kind;
+        p.token = d.token;
+        p.vip = 0xC6120005u;
+        if (kind == relay::Kind::DataFrom) p.payload = bytes("x");
+        if (kind == relay::Kind::Refused) p.code = relay::UnknownToken;
+        const auto q = decode_relay(encode_relay(p));
+        require(q && q->kind == kind, "round trip of kind " + std::to_string(static_cast<int>(kind)));
+        if (kind == relay::Kind::Register) require(q->token == p.token, "Register token");
+        if (kind == relay::Kind::Registered || kind == relay::Kind::DataFrom) require(q->vip == p.vip, "vip");
+        if (kind == relay::Kind::Refused) require(q->code == relay::UnknownToken, "Refused code");
+    }
+    auto bad = enc;
+    bad[0] ^= 1;
+    require(!decode_relay(bad), "wrong magic refused");
+    require(!decode_relay(std::span<const std::uint8_t>(enc.data(), 10)), "short refused");
+    RelayPacket big = d;
+    big.payload.assign(relay::kMaxPayload + 1, 0);
+    require(!decode_relay(encode_relay(big)), "a payload above kMaxPayload refused");
+    require(!decode_relay(bytes("not a relay datagram at all, just in-level bytes")), "foreign bytes are not relay");
+
+    RelayTicket t{10076, 0xC6120001u, d.token};
+    const auto tb = decode_relay_ticket(encode_relay_ticket(t));
+    require(tb && tb->port == 10076 && tb->vip == t.vip && tb->token == t.token, "ticket round trip");
+    require(!decode_relay_ticket(encode_relay_ticket(RelayTicket{10076, 0x0A000001u, d.token})), "a ticket's vip is virtual");
+    const auto pb = decode_relay_peer(encode_relay_peer(RelayPeer{9, 0xC6120003u, relay::kVirtualPort}));
+    require(pb && pb->world == 9 && pb->vip == 0xC6120003u && pb->port == relay::kVirtualPort, "peer round trip");
+    require(!decode_relay_peer(encode_relay_peer(RelayPeer{0, 0xC6120003u, 1})), "a peer needs a world");
+    require(is_relay_virtual_ip(0xC6120001u) && is_relay_virtual_ip(0xC613FFFEu) && !is_relay_virtual_ip(0xC6140001u) &&
+                !is_relay_virtual_ip(0x7f000001u),
+            "the virtual range 198.18.0.0/15");
+    require(relay_vip_text(0xC6120001u) == "198.18.0.1", "vip text");
+}
+
+// PORT-ONLY (132on2e): RelayCore's forwarding (same world only, registered, not idle), its limits and refusals.
+void test_relay_core() {
+    struct Sent {
+        std::uint32_t ip;
+        std::uint16_t port;
+        RelayPacket p;
+    };
+    std::vector<Sent> sent;
+    std::map<std::uint32_t, std::uint32_t> worlds = {{1, 7}, {2, 7}, {3, 9}};
+    std::uint8_t next = 1;
+    RelayLimits limits;
+    limits.packet_rate = 5;
+    limits.byte_rate = 100000;
+    limits.idle_ms = 10000;
+    limits.max_endpoints = 3;
+    RelayCore core(
+        limits,
+        [&](std::uint32_t ip, std::uint16_t port, std::vector<std::uint8_t> b) {
+            const auto p = decode_relay(b);
+            require(p.has_value(), "the relay sends relay datagrams");
+            sent.push_back({ip, port, *p});
+        },
+        [&](std::uint32_t c) { return worlds.count(c) ? worlds[c] : 0u; },
+        [&] {
+            RelayToken t{};
+            t.fill(next++);
+            return t;
+        });
+    const auto ta = core.open(1, 10076, "A");
+    const auto tb = core.open(2, 10076, "B");
+    const auto tc = core.open(3, 10076, "C");
+    require(ta && tb && tc && ta->vip != tb->vip && ta->port == 10076, "three endpoints, distinct addresses");
+    require(!core.open(4, 10076, "D"), "relay_max_endpoints refuses a fourth");
+    auto reg = [&](const RelayTicket& t, std::uint32_t ip, std::uint16_t port, std::uint64_t now) {
+        RelayPacket p;
+        p.kind = relay::Kind::Register;
+        p.token = t.token;
+        core.on_datagram(ip, port, encode_relay(p), now);
+    };
+    auto data = [&](const RelayToken& tok, std::uint32_t ip, std::uint16_t port, std::uint32_t to, std::string text,
+                    std::uint64_t now) {
+        RelayPacket p;
+        p.kind = relay::Kind::Data;
+        p.token = tok;
+        p.vip = to;
+        p.payload = bytes(text);
+        core.on_datagram(ip, port, encode_relay(p), now);
+    };
+    reg(*ta, 0x0A000001u, 5001, 1000);
+    reg(*tb, 0x0A000002u, 5002, 1000);
+    reg(*tc, 0x0A000003u, 5003, 1000);
+    require(sent.size() == 3 && sent[0].p.kind == relay::Kind::Registered && sent[0].p.vip == ta->vip &&
+                sent[0].ip == 0x0A000001u && sent[0].port == 5001,
+            "Register answers Registered to the observed address");
+    sent.clear();
+    data(ta->token, 0x0A000001u, 5001, tb->vip, "hello B", 1100);
+    require(sent.size() == 1 && sent[0].p.kind == relay::Kind::DataFrom && sent[0].p.vip == ta->vip &&
+                sent[0].ip == 0x0A000002u && sent[0].port == 5002 && sent[0].p.payload == bytes("hello B"),
+            "A -> B forwarded as DataFrom A to B's address");
+    data(ta->token, 0x0A000001u, 5001, tc->vip, "to another world", 1100);
+    data(ta->token, 0x0A000001u, 5001, ta->vip, "to itself", 1100);
+    require(sent.size() == 1 && core.stats().dropped_world == 2, "another world (or itself) is never reached");
+    RelayToken forged{};
+    forged.fill(0xEE);
+    data(forged, 0x0A000009u, 6000, tb->vip, "forged", 1100);
+    require(sent.size() == 1 && core.stats().dropped_token == 1, "an unknown token's Data is dropped silently");
+    RelayTicket fake{10076, 0xC6120050u, forged};
+    reg(fake, 0x0A000009u, 6000, 1100);
+    require(sent.size() == 2 && sent[1].p.kind == relay::Kind::Refused && sent[1].p.code == relay::UnknownToken &&
+                sent[1].ip == 0x0A000009u,
+            "an unknown token's Register is Refused");
+    sent.clear();
+    // The rate: 5 datagrams per second with a one-second burst (three already spent above: the sender pays for its
+    // refused datagrams too).
+    for (int i = 0; i < 10; ++i) data(ta->token, 0x0A000001u, 5001, tb->vip, "burst", 1100);
+    require(sent.size() == 2 && core.stats().dropped_rate == 8, "relay_packet_rate limits the burst");
+    sent.clear();
+    data(ta->token, 0x0A000001u, 5001, tb->vip, "later", 2200);
+    require(sent.size() == 1, "the bucket refills");
+    // A moved endpoint (its router changed the mapping) is followed.
+    data(ta->token, 0x0A000001u, 5999, tb->vip, "moved", 2300);
+    data(tb->token, 0x0A000002u, 5002, ta->vip, "reply", 2300);
+    require(sent.back().port == 5999 && sent.back().p.vip == tb->vip, "the reply goes to A's new port");
+    // Idle: B silent past relay_idle no longer receives until it registers again.
+    sent.clear();
+    data(ta->token, 0x0A000001u, 5999, tb->vip, "after idle", 2300 + 10001);
+    require(sent.empty() && core.stats().dropped_unregistered == 1, "an idle destination receives nothing");
+    reg(*tb, 0x0A000002u, 5002, 12400);
+    sent.clear();
+    data(ta->token, 0x0A000001u, 5999, tb->vip, "back", 12400);
+    require(sent.size() == 1, "registered again");
+    // A closed endpoint (logout) is unreachable and its token dead.
+    core.close(2);
+    sent.clear();
+    data(ta->token, 0x0A000001u, 5999, tb->vip, "after close", 12500);
+    data(tb->token, 0x0A000002u, 5002, ta->vip, "dead token", 12500);
+    require(sent.empty() && !core.virtual_ip(2), "after close nothing is forwarded");
+    const std::string st = core.status(12500);
+    require(st.find("2 endpoint(s)") != std::string::npos && st.find("relay_packet_rate=5") != std::string::npos &&
+                st.find(relay_vip_text(ta->vip)) != std::string::npos,
+            "the console status: " + st);
+}
+
+// PORT-ONLY (132on2e): omega_server hands out relay tickets and peers only to port sessions with cap::Relay; a PS2
+// session never gets any; the endpoint closes with the login. And the HostEndpoint's UPnP external port.
+void test_relay_server() {
+    Harness h;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> udp;
+    RelayCore core(
+        h.server.relay_limits(), [&](std::uint32_t ip, std::uint16_t, std::vector<std::uint8_t> b) { udp.emplace_back(ip, b); },
+        [&](std::uint32_t c) { return h.server.world_of(c); });
+    h.server.set_relay(&core, 10076);
+    h.connect(1, Platform::Pc);
+    h.create(1, h.begin(1), "RelayHost", "pw");
+    require(h.sign_in(1, "RelayHost", "pw") == status::Success, "host login");
+    h.connect_original(2);
+    h.create(2, h.begin(2), "Ps2Guy", "pw");
+    require(h.sign_in(2, "Ps2Guy", "pw") == status::Success, "ps2 login");
+    h.connect(3, Platform::Pc, cap::All & ~cap::Relay);
+    h.create(3, h.begin(3), "NoRelay", "pw");
+    require(h.sign_in(3, "NoRelay", "pw") == status::Success, "no-relay login");
+    h.connect(4, Platform::Vita);
+    h.create(4, h.begin(4), "RelayJoin", "pw");
+    require(h.sign_in(4, "RelayJoin", "pw") == status::Success, "joiner login");
+    const auto t1 = decode_relay_ticket(h.take_one(1, ext::RelayTicket).body);
+    const auto t4 = decode_relay_ticket(h.take_one(4, ext::RelayTicket).body);
+    require(t1 && t4 && t1->port == 10076 && t1->vip != t4->vip, "the relay-capable port sessions get tickets");
+    require(h.take(3, ext::RelayTicket).empty(), "no ticket without cap::Relay");
+    require(core.endpoint_count() == 2 && !core.virtual_ip(2) && !core.virtual_ip(3), "endpoints only for 1 and 4");
+    const std::uint32_t world = h.host(1);
+    h.inbox[4].clear();
+    h.send(4, mid::JoinGame, request::join_game("", world));
+    std::size_t peer_at = 99, resp_at = 99;
+    for (std::size_t i = 0; i < h.inbox[4].size(); ++i) {
+        if (h.inbox[4][i].type == ext::RelayPeer && peer_at == 99) peer_at = i;
+        if (h.inbox[4][i].type == mid::JoinGameResponse && resp_at == 99) resp_at = i;
+    }
+    require(peer_at < resp_at && resp_at != 99, "the RelayPeer comes before the JoinGameResponse");
+    const auto peer = decode_relay_peer(h.inbox[4][peer_at].body);
+    require(peer && peer->world == world && peer->vip == t1->vip && peer->port == relay::kVirtualPort, "the host's virtual address");
+    require(h.server.world_of(4) == world && h.server.world_of(1) == world, "world_of");
+    require(get_i32(h.join(2, world).body, kStatusOffset) == 0 && get_i32(h.join(3, world).body, kStatusOffset) == 0,
+            "the others join directly");
+    require(h.take(3, ext::RelayPeer).empty(), "no peer without cap::Relay");
+    h.server.admin_command("broadcast hi", "console");
+    for (const Frame& f : h.inbox[2]) require(f.type < 0xF000, "a PS2 session got extension " + std::to_string(f.type));
+    const std::string status_text = h.server.admin_command("relay", "console");
+    require(status_text.find("2 endpoint(s)") != std::string::npos && status_text.find("UDP port 10076") != std::string::npos,
+            "the console's relay command: " + status_text);
+    h.server.on_disconnect(4);
+    require(!core.virtual_ip(4) && core.endpoint_count() == 1, "the endpoint closes with the login");
+
+    // HostEndpoint: the UPnP external port reaches joiners when the server sees the host at a public address.
+    Harness p;
+    p.server.on_connect(1, 0xCB007105u, ClientKind::Port);  // 203.0.113.5
+    {
+        HelloInfo hi;
+        hi.platform = Platform::Pc;
+        hi.build = 1;
+        hi.caps = cap::All;
+        p.server.on_frame(1, Frame{ext::Hello, encode_hello(hi)});
+    }
+    p.create(1, p.begin(1), "PubHost", "pw");
+    p.sign_in(1, "PubHost", "pw");
+    p.connect(2, Platform::Pc, cap::All, 0xC6336402u);  // 198.51.100.2
+    p.create(2, p.begin(2), "Joiner", "pw");
+    p.sign_in(2, "Joiner", "pw");
+    const std::uint32_t pw = p.host(1);
+    p.send(1, ext::HostEndpoint, ExtWriter().u32(pw).u16(3658).u16(3660).str("203.0.113.5").bytes());
+    require(read_connect_info(p.join(2, pw).body, 0x20).port == 3660, "a public host's joiners get the UPnP external port");
+    p.send(1, ext::HostEndpoint, ExtWriter().u32(pw).u16(3658).bytes());
+    require(p.server.games().at(pw).host_port == 3658, "the short HostEndpoint (no UPnP) is still accepted");
+    p.send(1, ext::HostEndpoint, ExtWriter().u32(pw).u16(3658).u16(3660).str("100.64.0.9").bytes());
+    require(std::any_of(p.logs.begin(), p.logs.end(),
+                        [](const std::string& l) { return l.find("a second NAT") != std::string::npos; }),
+            "a router address unlike the one the server sees is warned about");
+    Harness q;
+    q.connect(1, Platform::Pc, cap::All, 0xC0A80102u);  // 192.168.1.2: the server's own network
+    q.create(1, q.begin(1), "LanHost", "pw");
+    q.sign_in(1, "LanHost", "pw");
+    q.connect(2, Platform::Pc, cap::All, 0xC0A80103u);
+    q.create(2, q.begin(2), "LanJoin", "pw");
+    q.sign_in(2, "LanJoin", "pw");
+    const std::uint32_t qw = q.host(1);
+    q.send(1, ext::HostEndpoint, ExtWriter().u32(qw).u16(3658).u16(3660).str("203.0.113.5").bytes());
+    require(read_connect_info(q.join(2, qw).body, 0x20).port == 3658, "a private host's joiners get its local port");
+    require(is_private_ipv4(0x0A000001u) && is_private_ipv4(0xAC100001u) && is_private_ipv4(0xC0A80001u) &&
+                is_private_ipv4(0x7F000001u) && is_private_ipv4(0x64400001u) && is_private_ipv4(0xA9FE0001u) &&
+                !is_private_ipv4(0xCB007105u) && !is_private_ipv4(0x08080808u),
+            "is_private_ipv4");
+}
+
+#ifndef OMEGA_SERVER_STANDALONE
+// PORT-ONLY (132on2e, online_relay_socket.hpp): two game sockets talk through RelayCore over the loopback network: a
+// virtual address goes through the relay and comes back from the sender's virtual address; a real one goes direct.
+void test_relay_socket() {
+    std::uint64_t now = 1000;
+    const omega::lan::LanClock clock = [&] { return now; };
+    auto net = omega::lan::LanLoopbackNetwork::make(clock, 7);
+    const std::uint32_t server_ip = omega::lan::lan_ipv4(10, 0, 0, 100), ip_a = omega::lan::lan_ipv4(10, 0, 0, 1),
+                        ip_b = omega::lan::lan_ipv4(10, 0, 0, 2);
+    auto server_sock = net->socket(server_ip);
+    require(server_sock->open(10076, {}), "relay socket open");
+    std::map<std::uint32_t, std::uint32_t> worlds = {{1, 5}, {2, 5}};
+    RelayCore core(
+        RelayLimits{},
+        [&](std::uint32_t ip, std::uint16_t port, std::vector<std::uint8_t> b) { server_sock->send_to({ip, port}, b); },
+        [&](std::uint32_t c) { return worlds.count(c) ? worlds[c] : 0u; });
+    auto link_a = std::make_shared<omega::RelayLink>();
+    auto link_b = std::make_shared<omega::RelayLink>();
+    link_a->clock = clock;
+    link_b->clock = clock;
+    std::vector<std::string> log_a;
+    link_a->log = [&](const std::string& l) { log_a.push_back(l); };
+    link_a->set_ticket(server_ip, *core.open(1, 10076, "A"));
+    link_b->set_ticket(server_ip, *core.open(2, 10076, "B"));
+    auto a = omega::relay_socket_factory(net->factory(ip_a), link_a)();
+    auto b = omega::relay_socket_factory(net->factory(ip_b), link_b)();
+    require(a->open(0, {}) && b->open(47525, {}), "game sockets open");
+    std::array<std::uint8_t, 2048> buf{};
+    auto pump = [&] {
+        for (int round = 0; round < 3; ++round) {
+            now += 5;
+            omega::lan::LanAddress from;
+            while (auto n = server_sock->receive_from(from, buf))
+                core.on_datagram(from.ip, from.port, std::span<const std::uint8_t>(buf.data(), *n), now);
+        }
+        now += 5;
+    };
+    pump();
+    omega::lan::LanAddress from;
+    require(!a->receive_from(from, buf) && !b->receive_from(from, buf), "Registered is consumed");
+    require(link_a->registered && link_b->registered && core.stats().registers == 2, "both registered at open");
+    require(std::any_of(log_a.begin(), log_a.end(), [](const std::string& l) { return l.find("relay: registered as") != std::string::npos; }),
+            "the registration is logged");
+    const std::vector<std::uint8_t> hello = bytes("JOIN_REQ through the relay");
+    require(a->send_to({link_b->vip, relay::kVirtualPort}, hello), "send to a virtual address");
+    pump();
+    auto n = b->receive_from(from, buf);
+    require(n && std::vector<std::uint8_t>(buf.begin(), buf.begin() + *n) == hello && from.ip == link_a->vip &&
+                from.port == relay::kVirtualPort,
+            "B gets it from A's virtual address");
+    require(b->send_to(from, bytes("JOIN_ACK")), "reply to the virtual address");
+    pump();
+    n = a->receive_from(from, buf);
+    require(n && std::string(buf.begin(), buf.begin() + *n) == "JOIN_ACK" && from.ip == link_b->vip, "A gets the reply");
+    require(link_a->sent == 1 && link_a->received == 1 && core.stats().forwarded == 2, "the counters");
+    // A real address is not touched.
+    require(a->send_to({ip_b, 47525}, bytes("direct")), "direct send");
+    pump();
+    n = b->receive_from(from, buf);
+    require(n && std::string(buf.begin(), buf.begin() + *n) == "direct" && from.ip == ip_a, "direct datagrams pass through");
+    // The registration is kept alive and re-sent for a new ticket; a dead ticket is Refused.
+    const auto regs = core.stats().registers;
+    now += omega::RelayLink::kRegisterMs + 1;
+    a->receive_from(from, buf);
+    pump();
+    require(core.stats().registers == regs + 1, "Register every kRegisterMs");
+    core.close(1);
+    link_a->set_ticket(server_ip, RelayTicket{10076, link_a->vip, link_a->token});
+    a->receive_from(from, buf);
+    pump();
+    a->receive_from(from, buf);
+    require(link_a->refused == 1 && !link_a->registered, "a closed endpoint's Register is Refused");
+    link_b->clear();
+    require(!b->send_to({link_a->vip, relay::kVirtualPort}, hello), "without a ticket a virtual address is unreachable");
+}
+#else
+void test_relay_socket() {}
+#endif
+
+// PORT-ONLY (132on2e, online_upnp.hpp): the UPnP IGD client against a fake router (SSDP on 127.0.0.1, HTTP injected).
+void test_upnp() {
+    // The parsers.
+    const std::string ssdp = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nst: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n"
+                             "Location: http://127.0.0.1:5000/rootDesc.xml\r\n\r\n";
+    require(upnp_header(ssdp, "LOCATION") == std::optional<std::string>("http://127.0.0.1:5000/rootDesc.xml") &&
+                upnp_header(ssdp, "ST").value_or("").find("InternetGatewayDevice") != std::string::npos &&
+                !upnp_header(ssdp, "SERVER"),
+            "upnp_header is case-insensitive");
+    const auto u = upnp_parse_url("http://192.168.1.1:49152/ctl/IPConn");
+    require(u && u->ip == 0xC0A80101u && u->port == 49152 && u->path == "/ctl/IPConn", "upnp_parse_url");
+    const auto u2 = upnp_parse_url("http://10.0.0.1");
+    require(u2 && u2->port == 80 && u2->path == "/", "upnp_parse_url defaults");
+    require(!upnp_parse_url("https://10.0.0.1/") && !upnp_parse_url("ftp://x"), "upnp_parse_url: http only");
+    const std::string desc =
+        "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><serviceList>"
+        "<service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/ctl/L3F</controlURL></service>"
+        "</serviceList><deviceList><device><deviceList><device><serviceList>"
+        "<service><serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType><controlURL>/ctl/PPP</controlURL></service>"
+        "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>"
+        "<serviceId>urn:upnp-org:serviceId:WANIPConn1</serviceId><controlURL>/ctl/IPConn</controlURL></service>"
+        "</serviceList></device></deviceList></device></deviceList></device></root>";
+    const auto wan = upnp_find_wan_service(desc);
+    require(wan && wan->first == "urn:schemas-upnp-org:service:WANIPConnection:1" && wan->second == "/ctl/IPConn",
+            "WANIPConnection preferred over WANPPPConnection");
+    require(!upnp_find_wan_service("<root><serviceType>urn:x:service:Other:1</serviceType></root>"), "no WAN service");
+    require(upnp_http_body("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n") ==
+                "hello world",
+            "chunked body");
+    require(upnp_http_body("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") == "ok", "plain body");
+
+    // A fake router: SSDP answered on 127.0.0.1, the HTTP exchanges answered by the injected function.
+    UdpSocket router;
+    std::string error;
+    if (!router.open(0x7f000001u, 0, &error)) {
+        std::cout << "  (UPnP fake router skipped: " << error << ")\n";
+        return;
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<int> searches{0};
+    std::thread responder([&] {
+        while (!stop) {
+            if (auto d = router.receive()) {
+                const std::string text(d->bytes.begin(), d->bytes.end());
+                if (text.rfind("M-SEARCH", 0) != 0) continue;
+                ++searches;
+                const std::string reply = "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n"
+                                          "LOCATION: http://127.0.0.1:5000/rootDesc.xml\r\n\r\n";
+                router.send_to(d->ip, d->port, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(reply.data()), reply.size()));
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+    });
+    std::vector<std::string> requests;
+    int conflicts = 1;
+    UpnpOptions o;
+    o.ssdp_ip = 0x7f000001u;
+    o.ssdp_port = router.port();
+    o.discover_ms = 1500;
+    o.http = [&](std::uint32_t ip, std::uint16_t port, const std::string& req, int) -> std::optional<std::string> {
+        requests.push_back(req);
+        if (ip != 0x7f000001u || port != 5000) return std::nullopt;
+        auto ok = [](const std::string& body) {
+            return "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        };
+        if (req.rfind("GET /rootDesc.xml", 0) == 0) return ok(desc);
+        if (req.rfind("POST /ctl/IPConn", 0) != 0) return "HTTP/1.1 404 Not Found\r\n\r\n";
+        if (req.find("#AddPortMapping\"") != std::string::npos) {
+            if (conflicts-- > 0)
+                return std::string("HTTP/1.1 500 Internal Server Error\r\n\r\n<s:Envelope><s:Body><s:Fault><detail><UPnPError>"
+                                   "<errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription>"
+                                   "</UPnPError></detail></s:Fault></s:Body></s:Envelope>");
+            return ok("<s:Envelope><s:Body><u:AddPortMappingResponse/></s:Body></s:Envelope>");
+        }
+        if (req.find("#GetExternalIPAddress\"") != std::string::npos)
+            return ok("<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.7"
+                      "</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>");
+        if (req.find("#DeletePortMapping\"") != std::string::npos) return ok("<ok/>");
+        return "HTTP/1.1 500 Internal Server Error\r\n\r\n";
+    };
+    std::vector<std::string> log;
+    std::string failure;
+    try {
+        const UpnpMapping m = upnp_map_udp(3658, o, [&](const std::string& l) { log.push_back(l); });
+        require(m.mapped, "mapped: " + m.error);
+        require(searches >= 1 && m.gateway == "http://127.0.0.1:5000/rootDesc.xml", "SSDP found the router");
+        require(m.control_path == "/ctl/IPConn" && m.service_type.find("WANIPConnection") != std::string::npos,
+                "the control URL (relative, on the description's host)");
+        require(m.external_port == 3659 && m.internal_port == 3658, "718 ConflictInMappingEntry: the next port");
+        require(m.external_ip == "203.0.113.7", "GetExternalIPAddress");
+        require(m.internal_ip == 0x7f000001u, "the local address toward the router");
+        const auto add = std::find_if(requests.begin(), requests.end(),
+                                      [](const std::string& r) { return r.find("<NewExternalPort>3659<") != std::string::npos; });
+        require(add != requests.end() && add->find("<NewProtocol>UDP</NewProtocol>") != std::string::npos &&
+                    add->find("<NewInternalPort>3658<") != std::string::npos &&
+                    add->find("<NewInternalClient>127.0.0.1<") != std::string::npos &&
+                    add->find("SOAPAction: \"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping\"") != std::string::npos,
+                "the AddPortMapping request");
+        require(upnp_unmap(m, o, &error), "unmap: " + error);
+        require(requests.back().find("#DeletePortMapping\"") != std::string::npos &&
+                    requests.back().find("<NewExternalPort>3659<") != std::string::npos,
+                "DeletePortMapping of the external port");
+        conflicts = 100;
+        const UpnpMapping refused = upnp_map_udp(3658, o);
+        require(!refused.mapped && refused.error.find("718") != std::string::npos, "every port taken: refused with the reason");
+    } catch (const std::exception& e) {
+        failure = e.what();
+    }
+    stop = true;
+    responder.join();
+    router.close();
+    if (!failure.empty()) throw std::runtime_error(failure);
+    // No router at all: a clear error after discover_ms.
+    UdpSocket silent;
+    if (silent.open(0x7f000001u, 0, &error)) {
+        UpnpOptions q;
+        q.ssdp_ip = 0x7f000001u;
+        q.ssdp_port = silent.port();
+        q.discover_ms = 150;
+        const UpnpMapping none = upnp_map_udp(3658, q);
+        require(!none.mapped && none.error.find("no UPnP router answered") != std::string::npos, "no router: " + none.error);
+    }
+}
+
+// PORT-ONLY (132on2f, online_portmap.hpp): the PCP / NAT-PMP codecs and the chain against FakePortMapGateway.
+void test_portmap() {
+    const auto nm = natpmp::map_request(3658, 3659, 7200);
+    require(nm == std::vector<std::uint8_t>{0, 1, 0, 0, 0x0e, 0x4a, 0x0e, 0x4b, 0, 0, 0x1c, 0x20}, "NAT-PMP map request");
+    require(natpmp::external_address_request() == std::vector<std::uint8_t>{0, 0}, "NAT-PMP external address request");
+    const std::vector<std::uint8_t> nr{0, 129, 0, 0, 0, 0, 0, 9, 0x0e, 0x4a, 0x0e, 0x4b, 0, 0, 0x0e, 0x10};
+    const auto np = natpmp::parse(nr);
+    require(np && np->opcode == 129 && np->result == 0 && np->epoch == 9 && np->internal_port == 3658 &&
+                np->external_port == 3659 && np->lifetime == 3600,
+            "NAT-PMP map response");
+    const auto na = natpmp::parse(std::vector<std::uint8_t>{0, 128, 0, 0, 0, 0, 0, 1, 203, 0, 113, 7});
+    require(na && na->opcode == 128 && na->external_ip == 0xCB007107u, "NAT-PMP external address response");
+    require(!natpmp::parse(std::vector<std::uint8_t>{2, 129, 0, 0, 0, 0, 0, 0}) && !natpmp::parse(std::vector<std::uint8_t>{0, 129}),
+            "NAT-PMP: version 0 and 8 bytes at least");
+    require(natpmp::result_text(2) == "2 not authorized / refused", "NAT-PMP result text");
+    PcpNonce nonce{};
+    for (std::size_t i = 0; i < nonce.size(); ++i) nonce[i] = static_cast<std::uint8_t>(0xa0 + i);
+    const auto pm = pcp::map_request(0xC0A8010Au, nonce, 3658, 3658, 0, 7200);
+    require(pm.size() == 60 && pm[0] == 2 && pm[1] == 1 && pm[4] == 0 && pm[6] == 0x1c && pm[7] == 0x20 && pm[18] == 0xff &&
+                pm[19] == 0xff && pm[20] == 192 && pm[23] == 10 && pm[24] == 0xa0 && pm[35] == 0xab && pm[36] == 17 &&
+                pm[40] == 0x0e && pm[41] == 0x4a && pm[42] == 0x0e && pm[43] == 0x4a && pm[54] == 0xff && pm[56] == 0 && pm[59] == 0,
+            "PCP MAP request (RFC 6887 §7.1 / §11.1)");
+    std::vector<std::uint8_t> pr = pm;
+    pr[1] = 0x81;
+    pr[3] = 0;
+    pr[11] = 5;  // the epoch
+    pr[42] = 0x0e;
+    pr[43] = 0x4c;
+    pr[56] = 203;
+    pr[57] = 0;
+    pr[58] = 113;
+    pr[59] = 7;
+    const auto pp = pcp::parse(pr);
+    require(pp && pp->version == 2 && pp->opcode == 0x81 && pp->result == 0 && pp->lifetime == 7200 && pp->epoch == 5 &&
+                pp->nonce == nonce && pp->protocol == 17 && pp->internal_port == 3658 && pp->external_port == 3660 &&
+                pp->external_ip == 0xCB007107u,
+            "PCP MAP response");
+    const auto pv0 = pcp::parse(std::vector<std::uint8_t>{0, 129, 0, 1, 0, 0, 0, 0});
+    require(pv0 && pv0->version == 0 && pv0->result == 1, "PCP: a NAT-PMP gateway's version-0 reply");
+    require(!pcp::parse(pm), "PCP: a request is not a response");
+    require(pcp::result_text(2) == "2 NOT_AUTHORIZED" && pcp::result_text(99) == "99 unknown", "PCP result text");
+    require(std::string(portmap_method_name(PortMapMethod::NatPmp)) == "NAT-PMP" &&
+                FakePortMapGateway::parse_mode("natpmp") == FakePortMapGateway::Mode::NatPmp && !FakePortMapGateway::parse_mode("x"),
+            "names");
+
+    auto options = [](const FakePortMapGateway& g) {
+        PortMapOptions o;
+        o.upnp = false;
+        o.gateway_ip = 0x7f000001u;
+        o.gateway_port = g.port();
+        o.tries = 2;
+        o.first_wait_ms = 100;
+        o.nonce = [] {
+            PcpNonce n{};
+            n.fill(0x5a);
+            return n;
+        };
+        return o;
+    };
+    auto count = [](const std::vector<std::string>& v, const std::string& s) {
+        return std::count(v.begin(), v.end(), s);
+    };
+    {  // PCP: mapped (a taken port: the next), renewed, deleted.
+        FakePortMapGateway g(FakePortMapGateway::Mode::Pcp);
+        if (!g.ok()) {
+            std::cout << "  (port mapping fake gateway skipped: " << g.error() << ")\n";
+            return;
+        }
+        g.set_taken({3658});
+        std::vector<std::string> log;
+        const auto o = options(g);
+        const PortMapping m = portmap_udp(3658, o, [&](const std::string& l) { log.push_back(l); });
+        require(m.mapped && m.method == PortMapMethod::Pcp, "PCP mapped: " + m.error);
+        require(m.external_port == 3659 && m.internal_port == 3658 && m.external_ip == "203.0.113.7" && m.lifetime == 7200 &&
+                    m.internal_ip == 0x7f000001u && m.gateway == "127.0.0.1:" + std::to_string(g.port()),
+                "PCP: the next free port, the external address, the lifetime");
+        require(m.nonce[0] == 0x5a && !log.empty() && log[0].find("PCP: asking the gateway 127.0.0.1:") == 0, "PCP: logged");
+        const PortMapping r = portmap_renew(m, o);
+        require(r.mapped && r.external_port == 3659 && r.lifetime == 7200, "PCP renewal: " + r.error);
+        std::string error;
+        require(portmap_unmap(r, o, &error), "PCP delete: " + error);
+        const auto req = g.requests();
+        require(count(req, "pcp map 3658 lifetime 7200") >= 2 && count(req, "pcp map 3658 lifetime 0") >= 1 &&
+                    count(req, "natpmp map 3658 lifetime 7200") == 0,
+                "PCP: map, renew, delete; no NAT-PMP");
+    }
+    {  // NAT-PMP only: PCP's version-0 reply, then NAT-PMP and its external address.
+        FakePortMapGateway g(FakePortMapGateway::Mode::NatPmp, 0xC6336409u);
+        std::vector<std::string> log;
+        const auto o = options(g);
+        const PortMapping m = portmap_udp(3658, o, [&](const std::string& l) { log.push_back(l); });
+        require(m.mapped && m.method == PortMapMethod::NatPmp && m.external_port == 3658 && m.external_ip == "198.51.100.9" &&
+                    m.lifetime == 7200,
+                "NAT-PMP fallback: " + m.error);
+        require(std::any_of(log.begin(), log.end(),
+                            [](const std::string& l) { return l.find("PCP: the gateway speaks only NAT-PMP") == 0; }),
+                "the PCP step's reason is logged");
+        const PortMapping r = portmap_renew(m, o);
+        require(r.mapped && r.external_port == 3658, "NAT-PMP renewal: " + r.error);
+        std::string error;
+        require(portmap_unmap(r, o, &error), "NAT-PMP delete: " + error);
+        const auto req = g.requests();
+        require(count(req, "pcp map 3658 lifetime 7200") >= 1 && count(req, "natpmp map 3658 lifetime 7200") >= 2 &&
+                    count(req, "natpmp external address") >= 1 && count(req, "natpmp map 3658 lifetime 0") >= 1,
+                "NAT-PMP: PCP once, map, external address, renew, delete");
+    }
+    {  // Refused: both methods' reasons.
+        FakePortMapGateway g(FakePortMapGateway::Mode::Refuse);
+        const PortMapping m = portmap_udp(3658, options(g));
+        require(!m.mapped && m.error == "PCP: refused (2 NOT_AUTHORIZED); NAT-PMP: refused (2 not authorized / refused)",
+                "refused: " + m.error);
+    }
+    {  // Silent: no answer, `tries` sends each.
+        FakePortMapGateway g(FakePortMapGateway::Mode::Silent);
+        auto o = options(g);
+        o.tries = 1;
+        o.first_wait_ms = 50;
+        const PortMapping m = portmap_udp(3658, o);
+        require(!m.mapped && m.error.find("PCP: no answer from 127.0.0.1:") == 0 && m.error.find("; NAT-PMP: no answer") != std::string::npos,
+                "silent: " + m.error);
+        const auto req = g.requests();
+        require(count(req, "pcp map 3658 lifetime 7200") == 1 && count(req, "natpmp map 3658 lifetime 7200") == 1, "one send each");
+        PortMapping stale;
+        stale.mapped = true;
+        stale.method = PortMapMethod::NatPmp;
+        stale.gateway_ip = 0x7f000001u;
+        stale.internal_port = 3658;
+        stale.external_port = 3658;
+        const PortMapping r = portmap_renew(stale, o);
+        require(!r.mapped && r.error.find("NAT-PMP renewal: no answer") == 0, "a renewal with no answer: " + r.error);
+    }
+    PortMapOptions off;
+    off.upnp = off.pcp = off.natpmp = false;
+    const PortMapping none = portmap_udp(3658, off);
+    require(!none.mapped && none.error == "every method is off", "every method off");
+    require(portmap_unmap(none, off), "an unmapped mapping needs no delete");
+}
+
+#ifndef OMEGA_SERVER_STANDALONE
+// PORT-ONLY (132on2f): the host's connection-path notice (PCP through the fake gateway) reaches a port client's
+// screen; an original-kind session (no hello: what the PS2 sends) maps the port the same but gets no notice.
+void test_portmap_notices() {
+    AccountStore accounts({}, 1000);
+    TcpServer tcp;
+    std::string error;
+    if (!tcp.listen(0x7f000001u, 0, &error)) {
+        std::cout << "  (port mapping notices skipped: " << error << ")\n";
+        return;
+    }
+    FakePortMapGateway gateway(FakePortMapGateway::Mode::Pcp);
+    if (!gateway.ok()) {
+        std::cout << "  (port mapping notices skipped: " << gateway.error() << ")\n";
+        return;
+    }
+    OmegaServer server(
+        accounts, ServerConfig{}, [&](std::uint32_t c, std::vector<std::uint8_t> f) { tcp.send(c, std::move(f)); },
+        [&](std::uint32_t c) { tcp.close(c); }, nullptr, [] { return std::uint64_t{0}; });
+    std::atomic<bool> stop{false};
+    std::thread thread([&] {
+        TcpServer::Events ev;
+        ev.connected = [&](std::uint32_t c, std::uint32_t ip) { server.on_connect(c, ip); };
+        ev.frame = [&](std::uint32_t c, const Frame& f) { server.on_frame(c, f); };
+        ev.disconnected = [&](std::uint32_t c) { server.on_disconnect(c); };
+        while (!stop) {
+            tcp.poll(10, ev);
+            server.tick();
+        }
+    });
+    auto network = omega::lan::LanLoopbackNetwork::make(omega::lan::lan_steady_clock(), 0x132F);
+    auto lan_config = [&](std::uint32_t ip) {
+        omega::lan::LanSessionConfig c;
+        c.game_port = 0;
+        c.socket_factory = network->factory(ip);
+        c.discovery.socket_factory = network->factory(ip);
+        c.discovery.send_beacons = false;
+        c.discovery.listen_for_beacons = false;
+        return c;
+    };
+    std::string failure;
+    try {
+        auto run = [&](bool hello, const std::string& name, std::uint32_t ip) {
+            omega::lan::LanSession lan(lan_config(ip));
+            OnlineLobby::Options o;
+            o.server = "127.0.0.1:" + std::to_string(tcp.port());
+            o.hello = hello;
+            omega::OnlineLobbyHost host(o);
+            host.set_lan(&lan);
+            PortMapOptions pm;
+            pm.upnp = false;
+            pm.gateway_ip = 0x7f000001u;
+            pm.gateway_port = gateway.port();
+            pm.tries = 2;
+            pm.first_wait_ms = 100;
+            host.set_portmap(true, false, pm);
+            require(host.start() == 1, name + ": start: " + host.lobby().last_error());
+            auto joined = [&] {
+                std::string s;
+                for (const auto& l : host.take_log()) s += " | " + l;
+                return s;
+            };
+            auto step = [&](std::int32_t r, const std::string& what) {
+                if (r != 1) throw std::runtime_error("online server: " + name + ": " + what + " (" + host.lobby().last_error() + ")" + joined());
+            };
+            step(host.connect(0), "connect");
+            std::vector<std::string> pages;
+            step(host.policy(false, pages), "usage policy");
+            step(host.policy(true, pages), "privacy policy");
+            std::vector<omega::gui::LobbyAnnouncement> rows;
+            step(host.announcements(rows), "announcements");
+            step(host.register_account(name, "pw"), "register");
+            step(host.login(name, "pw"), "login");
+            step(host.create(1, 2, 0), "create");
+            std::vector<std::string> log;
+            bool mapped = false;
+            for (int i = 0; i < 300 && !mapped; ++i) {
+                host.update();
+                for (auto& l : host.take_log()) {
+                    mapped = mapped || l.find("online: port mapping: PCP: the gateway 127.0.0.1:") == 0;
+                    log.push_back(std::move(l));
+                }
+                if (!mapped) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            require(mapped, name + ": the PCP mapping is logged");
+            auto notices = host.take_path_notices();
+            const std::string unmapped = "pcp map " + std::to_string(lan.transport() ? lan.transport()->local_port() : 0) + " lifetime 0";
+            host.game_cleanup();
+            for (int i = 0; i < 100; ++i) {
+                const auto req = gateway.requests();
+                if (std::find(req.begin(), req.end(), unmapped) != req.end()) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            host.leave(0);
+            return std::make_pair(notices, log);
+        };
+        const auto [port_notices, port_log] = run(true, "PortHost", omega::lan::lan_ipv4(10, 0, 0, 1));
+        require(port_notices.size() == 1 && port_notices[0].rfind("Connection: PCP mapped ext port ", 0) == 0,
+                "the port client is told: " + (port_notices.empty() ? std::string("<none>") : port_notices[0]));
+        require(std::any_of(port_log.begin(), port_log.end(),
+                            [](const std::string& l) { return l.find("online: connection notice (port-only): Connection: PCP mapped ext port ") == 0; }),
+                "the notice is logged");
+        const auto [ps2_notices, ps2_log] = run(false, "Ps2Host", omega::lan::lan_ipv4(10, 0, 0, 2));
+        require(ps2_notices.empty(), "an original-kind session gets no notice");
+        require(std::none_of(ps2_log.begin(), ps2_log.end(),
+                             [](const std::string& l) { return l.find("connection notice") != std::string::npos; }),
+                "and none is logged");
+        const auto req = gateway.requests();
+        require(std::count_if(req.begin(), req.end(), [](const std::string& r) { return r.find(" lifetime 7200") != std::string::npos; }) >= 2,
+                "both hosts mapped their port");
+    } catch (const std::exception& e) {
+        failure = e.what();
+    }
+    stop = true;
+    thread.join();
+    if (!failure.empty()) throw std::runtime_error(failure);
+}
+#else
+void test_portmap_notices() {}
+#endif
+
+// PORT-ONLY (132on2f): the admin `status` health line.
+void test_admin_status() {
+    Harness h;
+    h.now += 90061;  // 1 day, 1 hour, 1 minute, 1 second
+    h.connect(1, Platform::Pc);
+    h.connect(2, Platform::Ps5);
+    h.connect_original(3);
+    h.create(1, h.begin(1), "Gabe", "pw");
+    h.create(2, h.begin(2), "Lian", "pw");
+    h.create(1, h.begin(1), "Banned", "pw");
+    require(h.sign_in(1, "Gabe", "pw") == status::Success && h.sign_in(2, "Lian", "pw") == status::Success, "sign in");
+    h.host(1);
+    h.server.admin_command("ban Banned perm", "console");
+    const std::string s = h.server.admin_command("status", "console");
+    auto has = [&](const std::string& part) { require(s.find(part) != std::string::npos, "status lacks '" + part + "': " + s); };
+    has("status ok: ");
+    has(", up 1d 01:01:01 (90061 s, since unix 1700000000)");
+    has("connections 3 (port 2, original 1), players logged in 2 (in a game 1, admins 0)");
+    has("games 1 (1 players in them, max_players ");
+    has("accounts 3 (banned 1), failed-login locks 0");
+    has("statistics: ");
+    has("relay: off (relay_port=0)");
+    require(h.server.admin_command("help", "console").find("status         (health:") != std::string::npos, "help lists status");
+    RelayCore relay(h.server.relay_limits(), [](std::uint32_t, std::uint16_t, std::vector<std::uint8_t>) {},
+                    [&](std::uint32_t c) { return h.server.world_of(c); });
+    h.server.set_relay(&relay, 10076);
+    const std::string r = h.server.admin_command("status", "console");
+    require(r.find("relay: UDP port 10076, endpoints ") != std::string::npos &&
+                r.find("datagrams received 0, forwarded 0 (0 bytes), dropped 0") != std::string::npos,
+            "status with the relay: " + r);
+    h.server.set_relay(nullptr, 0);
+}
+
+// PORT-ONLY test of the original wire (132on2g, ONLINE.md §3.7): the contact messages of SFOLobby_Contact.cc.
+void test_buddies() {
+    const std::filesystem::path file = std::filesystem::current_path() / "online_test_social.txt";
+    std::filesystem::remove(file);
+    Harness h;
+    h.server.social() = SocialStore(file);
+    std::uint32_t gabe = 0, lian = 0, mara = 0;
+    h.connect(1, Platform::Pc);
+    h.connect_original(2);
+    h.connect(3, Platform::Pc);
+    h.create(1, h.begin(1), "Gabe", "pw");
+    h.create(2, h.begin(2), "Lian", "pw");
+    h.create(3, h.begin(3), "Mara", "pw");
+    require(h.sign_in(1, "Gabe", "pw", &gabe) == 0 && h.sign_in(2, "Lian", "pw", &lian) == 0 &&
+                h.sign_in(3, "Mara", "pw", &mara) == 0,
+            "sign in");
+    auto status_of = [&](std::uint32_t c, std::uint16_t id) { return get_i32(h.take_one(c, id).body, kStatusOffset); };
+
+    // 132on2h: 23 -> 24 (00451370): a name's account id, +18 the id, +1c the status (any case; unknown -998).
+    h.send(1, mid::AccountGetID, request::account_get_id("", "lian"));
+    const Frame idr = h.take_one(1, mid::AccountGetIDResponse);
+    require(idr.body.size() == msize::AccountGetIDResponse && get_i32(idr.body, 0x1c) == status::Success &&
+                static_cast<std::uint32_t>(get_i32(idr.body, 0x18)) == lian,
+            "24: Lian's account id, status 0");
+    h.send(2, mid::AccountGetID, request::account_get_id("", "Nobody"));
+    require(get_i32(h.take_one(2, mid::AccountGetIDResponse).body, 0x1c) == status::AccountNotFound,
+            "24: an unknown name, -998 (the original session asks the same)");
+    // 258 -> 68; the online invitee gets 259 at once (its NETMESS type 1 message).
+    h.send(1, mid::AddToBuddyListConfirmation, request::buddy_add("", static_cast<std::int32_t>(lian)));
+    require(status_of(1, mid::AddToBuddyListConfirmationResponse) == status::Success, "invite Lian: 68 status 0");
+    const Frame fwd = h.take_one(2, mid::AddToBuddyListFwdConfirmation);
+    require(fwd.body.size() == msize::AddToBuddyListFwdConfirmation &&
+                static_cast<std::uint32_t>(get_i32(fwd.body, 0x18)) == gabe && get_str(fwd.body, 0x1c, 32) == "Gabe" &&
+                get_i32(fwd.body, 0x3c) == 1,
+            "259: the inviter's id and name, AddType 1");
+    h.send(1, mid::AddToBuddyListConfirmation, request::buddy_add("", static_cast<std::int32_t>(gabe)));
+    require(status_of(1, mid::AddToBuddyListConfirmationResponse) == status::AccountNotFound, "inviting oneself: -998");
+    h.send(1, mid::AddToBuddyListConfirmation, request::buddy_add("", 9999));
+    require(status_of(1, mid::AddToBuddyListConfirmationResponse) == status::AccountNotFound, "an unknown account: -998");
+    // Already forwarded: 261 lists nothing more for this login.
+    h.send(2, mid::GetBuddyInvitations, request::buddy_invitations());
+    const Frame none = h.take_one(2, mid::GetBuddyInvitationsResponse);
+    require(get_i32(none.body, kStatusOffset) == status::NoResult && none.body[0x44] == 1, "262: NoResult, EndOfList");
+    // 260: accepted (2) -> contacts of each other; the inviter hears it (133on1: the original's BuddyConfirmation event).
+    h.send(2, mid::AddToBuddyListFwdConfirmationResponse, request::buddy_answer("", static_cast<std::int32_t>(gabe), true));
+    require(h.inbox[2].empty(), "260 has no reply");
+    require(h.server.social().is_contact(gabe, lian) && h.server.social().is_contact(lian, gabe), "contacts both ways");
+    {
+        const auto ev = h.take(1, rt::SystemMessage);
+        require(ev.size() == 1 && decode_system_message(ev[0].body)->text == "<SFO_BuddyConfirmation>Lian\tACCEPT",
+                "the inviter gets <SFO_BuddyConfirmation>name\\tACCEPT (NETMESS 7)");
+    }
+
+    // 214 -> 215: one row per contact, its state (2 lobby, 3 in a game + the world).
+    h.send(1, mid::GetBuddyListExtraInfo, request::buddy_list());
+    Frame row = h.take_one(1, mid::GetBuddyListExtraInfoResponse);
+    require(row.body.size() == msize::GetBuddyListExtraInfoResponse && get_i32(row.body, kStatusOffset) == 0 &&
+                static_cast<std::uint32_t>(get_i32(row.body, 0x1c)) == lian && get_str(row.body, 0x20, 32) == "Lian" &&
+                get_i32(row.body, 0x40) == 2 && row.body[0xcc] == 1,
+            "215: Lian in the lobby, EndOfList");
+    // 134on4 batch 2: an original session's 253 is MediusCreateChannel (a lobby channel), so Lian (PS2) joins the
+    // game a port host (Mara) created; the original hosts its games through MGCL (ONLINE.md §8.6).
+    const std::uint32_t world = h.host(3, "Mara's game\t4\t0\t1\t0");
+    require(get_i32(h.join(2, world).body, kStatusOffset) == 0, "Lian joins Mara's game");
+    h.send(1, mid::GetBuddyListExtraInfo, request::buddy_list());
+    row = h.take_one(1, mid::GetBuddyListExtraInfoResponse);
+    require(get_i32(row.body, 0x40) == 3 && static_cast<std::uint32_t>(get_i32(row.body, 0x48)) == world &&
+                get_str(row.body, 0x8c, 64) == "Mara's game\t4\t0\t1\t0",
+            "215: Lian in a game");
+
+    // Offline: the invitation waits for the invitee's next login (261 -> 262), each delivered once.
+    h.server.on_disconnect(3);
+    h.send(1, mid::AddToBuddyListConfirmation, request::buddy_add("", static_cast<std::int32_t>(mara)));
+    require(status_of(1, mid::AddToBuddyListConfirmationResponse) == status::Success, "invite offline Mara");
+    h.send(1, mid::AddToBuddyListConfirmation, request::buddy_add("", static_cast<std::int32_t>(mara)));
+    require(status_of(1, mid::AddToBuddyListConfirmationResponse) == status::Success, "the same invitation again: kept once");
+    require(h.server.social().invitations(mara).size() == 1, "one pending invitation");
+    h.connect(4, Platform::Ps5);
+    require(h.sign_in(4, "Mara", "pw") == 0, "Mara back");
+    require(h.take(4, mid::AddToBuddyListFwdConfirmation).empty(), "no 259 at login: 261 lists it");
+    h.send(4, mid::GetBuddyInvitations, request::buddy_invitations());
+    const Frame inv = h.take_one(4, mid::GetBuddyInvitationsResponse);
+    require(get_i32(inv.body, kStatusOffset) == 0 && static_cast<std::uint32_t>(get_i32(inv.body, 0x1c)) == gabe &&
+                get_str(inv.body, 0x20, 32) == "Gabe" && get_i32(inv.body, 0x40) == 1 && inv.body[0x44] == 1,
+            "262: Gabe's invitation, EndOfList");
+    h.send(4, mid::GetBuddyInvitations, request::buddy_invitations());
+    require(status_of(4, mid::GetBuddyInvitationsResponse) == status::NoResult, "delivered once per login");
+    h.send(4, mid::AddToBuddyListFwdConfirmationResponse, request::buddy_answer("", static_cast<std::int32_t>(gabe), false));
+    require(!h.server.social().is_contact(gabe, mara) && h.server.social().invitations(mara).empty(), "declined");
+    {
+        const auto ev = h.take(1, rt::SystemMessage);
+        require(!ev.empty() && decode_system_message(ev.back().body)->text == "<SFO_BuddyConfirmation>Mara\tDECLINE",
+                "the inviter hears the decline (NETMESS 8)");
+    }
+
+    // 65 -> 66: one-sided.
+    h.send(1, mid::RemoveFromBuddyList, request::buddy_remove("", static_cast<std::int32_t>(lian)));
+    require(status_of(1, mid::RemoveFromBuddyListResponse) == status::Success, "66: removed");
+    h.send(1, mid::RemoveFromBuddyList, request::buddy_remove("", static_cast<std::int32_t>(lian)));
+    require(status_of(1, mid::RemoveFromBuddyListResponse) == status::NoResult, "66: not a contact");
+    require(!h.server.social().is_contact(gabe, lian) && h.server.social().is_contact(lian, gabe), "one-sided");
+    {
+        const auto ev = h.take(2, rt::SystemMessage);
+        require(ev.size() == 1 && decode_system_message(ev[0].body)->text == "<SFO_BuddyRemove>Gabe",
+                "the removed contact gets <SFO_BuddyRemove> (NETMESS 3), once");
+    }
+    h.send(1, mid::GetBuddyListExtraInfo, request::buddy_list());
+    const Frame empty = h.take_one(1, mid::GetBuddyListExtraInfoResponse);
+    require(get_i32(empty.body, kStatusOffset) == status::NoResult && empty.body[0xcc] == 1, "215: no contacts");
+    // Not logged in: WMError.
+    h.connect(5, Platform::Pc);
+    h.send(5, mid::GetBuddyListExtraInfo, request::buddy_list());
+    require(status_of(5, mid::GetBuddyListExtraInfoResponse) == status::WMError, "215 before a login");
+
+    require(h.server.admin_command("contacts Lian", "console").find("\n  Gabe (online)") != std::string::npos,
+            "the console's contacts");
+    // The store on disk (written at each change).
+    SocialStore again(file);
+    again.load();
+    require(again.is_contact(lian, gabe) && !again.is_contact(gabe, lian), "the social store reloads");
+    std::filesystem::remove(file);
+}
+
+void test_agency_cells() {
+    const std::filesystem::path file = std::filesystem::current_path() / "online_test_cells.txt";
+    std::filesystem::remove(file);
+    Harness h;
+    h.server.social() = SocialStore(file);
+    std::uint32_t gabe = 0, lian = 0, mara = 0;
+    for (std::uint32_t c = 1; c <= 3; ++c) h.connect(c, Platform::Pc);
+    h.create(1, h.begin(1), "Gabe", "pw");
+    h.create(2, h.begin(2), "Lian", "pw");
+    h.create(3, h.begin(3), "Mara", "pw");
+    require(h.sign_in(1, "Gabe", "pw", &gabe) == 0 && h.sign_in(2, "Lian", "pw", &lian) == 0 &&
+                h.sign_in(3, "Mara", "pw", &mara) == 0,
+            "agency-cell accounts sign in");
+
+    h.send(1, mid::CreateClan, request::clan_create("", "Omega"));
+    const auto created = h.take_one(1, mid::CreateClanResponse);
+    require(created.body.size() == msize::CreateClanResponse &&
+                get_i32(created.body, kStatusOffset) == status::Success && get_i32(created.body, 0x1c) > 0,
+            "CreateClan creates a cell");
+    const auto clan = get_i32(created.body, 0x1c);
+    h.send(3, mid::CreateClan, request::clan_create("", "omega"));
+    require(get_i32(h.take_one(3, mid::CreateClanResponse).body, kStatusOffset) == status::ClanNameInUse,
+            "cell names are case-insensitively unique");
+
+    h.send(1, mid::GetMyClans, request::clan_get_mine(""));
+    const auto mine = h.take_one(1, mid::GetMyClansResponse);
+    require(mine.body.size() == msize::GetMyClansResponse &&
+                get_i32(mine.body, kStatusOffset) == status::Success && get_i32(mine.body, 0x1c) == clan &&
+                get_str(mine.body, 0x24, 32) == "Omega" && get_i32(mine.body, 0x44) == static_cast<std::int32_t>(gabe) &&
+                mine.body[0x16c] == 1,
+            "GetMyClans returns the created cell");
+
+    h.send(1, mid::InvitePlayerToClan, request::clan_invite("", static_cast<std::int32_t>(lian), "Join us"));
+    require(get_i32(h.take_one(1, mid::InvitePlayerToClanResponse).body, kStatusOffset) == status::Success,
+            "the leader can invite");
+    // 133on1: no unsolicited 101; the invitee's 20-second CheckMyClanInvitations (004498c0) finds it, with the
+    // ClanInvitationID +1c equal to the leader's account +f0 (004482e0's duplicate test).
+    require(h.take(2, mid::CheckMyClanInvitationsResponse).empty(), "no unsolicited invitation response (133on1)");
+    h.send(2, mid::CheckMyClanInvitations, request::clan_invitations(""));
+    const auto forwarded = h.take_one(2, mid::CheckMyClanInvitationsResponse);
+    require(get_i32(forwarded.body, kStatusOffset) == status::Success &&
+                get_i32(forwarded.body, 0x20) == clan && get_str(forwarded.body, 0x28, 200) == "Join us" &&
+                get_i32(forwarded.body, 0xf0) == static_cast<std::int32_t>(gabe) &&
+                get_i32(forwarded.body, 0x1c) == static_cast<std::int32_t>(gabe) &&
+                get_str(forwarded.body, 0xf4, 32) == "Gabe" && forwarded.body[0x114] == 1,
+            "the invitee's CheckMyClanInvitations lists the invitation keyed by the leader");
+    const auto invitation = get_i32(forwarded.body, 0x1c);
+    h.send(2, mid::RespondToClanInvitation, request::clan_answer("", invitation, true));
+    require(get_i32(h.take_one(2, mid::RespondToClanInvitationResponse).body, kStatusOffset) == status::Success,
+            "the invitation can be accepted");
+    {
+        const auto ev = h.take_one(1, rt::SystemMessage);
+        const auto m = decode_system_message(ev.body);
+        require(m && m->text == "<SFO_ClanConfirmation>Omega\tLian\tACCEPT", "the leader gets the ClanConfirmation event");
+        const auto e = sysmsg::event(m->severity, m->text);
+        require(e.kind == sysmsg::Event::Kind::Lobby && e.type == 4 && e.s1 == "Omega" && e.s0 == "Lian",
+                "0x00445f90 makes it NETMESS type 4 (s1 the cell, s0 the invitee)");
+    }
+
+    h.send(1, mid::GetClanMemberListExtraInfo, request::clan_members(clan));
+    const auto members = h.take(1, mid::GetClanMemberListExtraInfoResponse);
+    require(members.size() == 2 && get_str(members[0].body, 0x20, 32) == "Gabe" &&
+                get_str(members[1].body, 0x20, 32) == "Lian" && members[1].body[0x1d8] == 1,
+            "the member list contains leader and invitee");
+
+    h.send(1, mid::SendClanMessage, request::clan_set_message("", "Ready for deployment"));
+    require(get_i32(h.take_one(1, mid::SendClanMessageResponse).body, kStatusOffset) == status::Success,
+            "the leader sets the cell message");
+    h.send(2, mid::GetMyClanMessages, request::clan_get_message("", clan));
+    const auto message = h.take_one(2, mid::GetMyClanMessagesResponse);
+    require(get_i32(message.body, kStatusOffset) == status::Success &&
+                get_str(message.body, 0x20, 200) == "Ready for deployment" && message.body[0xe8] == 1,
+            "a member reads the cell message");
+    h.send(2, mid::SendClanMessage, request::clan_set_message("", "No"));
+    require(get_i32(h.take_one(2, mid::SendClanMessageResponse).body, kStatusOffset) == status::NotClanLeader,
+            "a member cannot change the cell message");
+    {  // 133on1: 0044a420's GetAllClanMessages / DeleteClanMessage
+        h.send(1, mid::GetAllClanMessages, request::clan_get_all_messages(""));
+        const auto all = h.take_one(1, mid::GetAllClanMessagesResponse);
+        require(all.body.size() == msize::GetAllClanMessagesResponse && get_i32(all.body, kStatusOffset) == 0 &&
+                    get_i32(all.body, 0x1c) == clan && get_str(all.body, 0x20, 200) == "Ready for deployment" &&
+                    all.body[0xec] == 1,
+                "GetAllClanMessages lists the cell's message");
+        h.send(2, mid::DeleteClanMessage, request::clan_delete_message("", clan));
+        require(get_i32(h.take_one(2, mid::DeleteClanMessageResponse).body, kStatusOffset) == status::NotClanLeader,
+                "a member cannot delete it");
+        h.send(1, mid::DeleteClanMessage, request::clan_delete_message("", clan + 7));
+        require(get_i32(h.take_one(1, mid::DeleteClanMessageResponse).body, kStatusOffset) == status::DataDoesNotExist,
+                "another id does not exist");
+        h.send(1, mid::DeleteClanMessage, request::clan_delete_message("", clan));
+        require(get_i32(h.take_one(1, mid::DeleteClanMessageResponse).body, kStatusOffset) == status::Success,
+                "the leader deletes it");
+        h.send(1, mid::GetAllClanMessages, request::clan_get_all_messages(""));
+        const auto none = h.take_one(1, mid::GetAllClanMessagesResponse);
+        require(get_i32(none.body, kStatusOffset) == 1 && none.body[0xec] == 1, "then none is listed (status 1)");
+        h.send(1, mid::SendClanMessage, request::clan_set_message("", "Ready for deployment"));
+        h.take_one(1, mid::SendClanMessageResponse);
+    }
+
+    SocialStore persisted(file);
+    persisted.load();
+    require(persisted.clan_for(gabe) && persisted.clan_for(lian) &&
+                persisted.clan_for(gabe)->message == "Ready for deployment",
+            "agency-cell state reloads from the social store");
+
+    h.send(1, mid::RemovePlayerFromClan,
+           request::clan_remove("", static_cast<std::int32_t>(lian), clan));
+    require(get_i32(h.take_one(1, mid::RemovePlayerFromClanResponse).body, kStatusOffset) == status::Success,
+            "the leader removes a member");
+    require(decode_system_message(h.take_one(2, rt::SystemMessage).body)->text == "<SFO_ClanKick>Omega\tGabe",
+            "the removed member gets the ClanKick event (133on1)");
+    // Mara joins (a declined invitation first: the leader hears DECLINE), then resigns: the leader hears ClanResign.
+    h.send(1, mid::InvitePlayerToClan, request::clan_invite("", static_cast<std::int32_t>(mara), "x"));
+    h.take_one(1, mid::InvitePlayerToClanResponse);
+    h.send(3, mid::RespondToClanInvitation, request::clan_answer("", static_cast<std::int32_t>(gabe), false));
+    require(get_i32(h.take_one(3, mid::RespondToClanInvitationResponse).body, kStatusOffset) == status::Success &&
+                decode_system_message(h.take_one(1, rt::SystemMessage).body)->text ==
+                    "<SFO_ClanConfirmation>Omega\tMara\tDECLINE",
+            "a declined invitation tells the leader DECLINE");
+    h.send(1, mid::InvitePlayerToClan, request::clan_invite("", static_cast<std::int32_t>(mara), "x"));
+    h.take_one(1, mid::InvitePlayerToClanResponse);
+    h.send(3, mid::RespondToClanInvitation, request::clan_answer("", static_cast<std::int32_t>(gabe), true));
+    h.take_one(3, mid::RespondToClanInvitationResponse);
+    h.take_one(1, rt::SystemMessage);
+    h.send(3, mid::RemovePlayerFromClan, request::clan_remove("", static_cast<std::int32_t>(mara), clan));
+    require(get_i32(h.take_one(3, mid::RemovePlayerFromClanResponse).body, kStatusOffset) == status::Success &&
+                decode_system_message(h.take_one(1, rt::SystemMessage).body)->text == "<SFO_ClanResign>Omega\tMara",
+            "a resignation tells the leader ClanResign");
+    h.send(1, mid::InvitePlayerToClan, request::clan_invite("", static_cast<std::int32_t>(mara), "x"));
+    h.take_one(1, mid::InvitePlayerToClanResponse);
+    h.send(3, mid::RespondToClanInvitation, request::clan_answer("", static_cast<std::int32_t>(gabe), true));
+    h.take_one(3, mid::RespondToClanInvitationResponse);
+    h.take_one(1, rt::SystemMessage);
+    h.send(1, mid::DisbandClan, request::clan_disband("", clan));
+    require(get_i32(h.take_one(1, mid::DisbandClanResponse).body, kStatusOffset) == status::Success,
+            "the leader disbands the cell");
+    {
+        const auto m = decode_system_message(h.take_one(3, rt::SystemMessage).body);
+        const auto e = sysmsg::event(m->severity, m->text);
+        require(m->text == "<SFO_ClanDisband>Omega\tGabe" && e.type == 6 && e.s1 == "Omega" && e.s0 == "Gabe" &&
+                    h.take(1, rt::SystemMessage).empty(),
+                "the other members get the ClanDisband event (NETMESS 6), the leader none");
+    }
+    h.send(1, mid::GetMyClans, request::clan_get_mine(""));
+    require(get_i32(h.take_one(1, mid::GetMyClansResponse).body, kStatusOffset) != status::Success,
+            "the disbanded cell is gone");
+    std::filesystem::remove(file);
+}
+
+// 133on1 (ONLINE.md §3.7): ParseSystemMessage 0x00446340 / SFOLobby_Callback_SystemMessage 0x00445f90 cases, the
+// connect's SetLocalizationParams (163 -> 164) and the RT system message's encoding.
+void test_system_messages() {
+    using sysmsg::Event;
+    // the tag table and the field split / trim
+    auto p = sysmsg::parse("<SFO_ClanKick> Omega \t Gabe\t");
+    require(p.code == sysmsg::ClanKick && p.fields.size() == 3 && p.fields[0] == "Omega" && p.fields[1] == "Gabe" &&
+                p.fields[2].empty(),
+            "ParseSystemMessage splits at tabs and trims");
+    p = sysmsg::parse("plain text\tstays");
+    require(p.code == sysmsg::ServerMessage && p.fields.size() == 1 && p.fields[0] == "plain text\tstays",
+            "an untagged text is code 0 with one untrimmed field");
+    p = sysmsg::parse("<SFO_ServerMessage>a\tb\tc\td\te");
+    require(p.fields.size() == 4 && p.fields[3] == "d\te", "at most four fields (the fourth keeps the rest)");
+    require(sysmsg::parse("<SFO_ClanResign>").fields.size() == 1, "a bare tag has one empty field");
+    require(sysmsg::compose(sysmsg::BuddyConfirmation, {"Li\tan", "ACCEPT"}) == "<SFO_BuddyConfirmation>Li an\tACCEPT",
+            "compose joins with tabs and blanks a field's tab");
+    // 0x00445f90's routing
+    auto e = sysmsg::event(0, "Server going down");
+    require(e.kind == Event::Kind::Lobby && e.type == 10 && e.s1 == "Server going down", "plain text: NETMESS 10");
+    e = sysmsg::event(sysmsg::kSeverityBig, "Server going down");
+    require(e.kind == Event::Kind::Big && e.type == 0 && e.s1 == "Server going down", "severity 100: the +38 list");
+    e = sysmsg::event(0, "<SFO_CheatDetection>x");
+    require(e.kind == Event::Kind::Big && e.type == 9 && e.s1 == "x", "CheatDetection: the +38 list, one field");
+    e = sysmsg::event(0, "<SFO_CheatDetection>x\ty");
+    require(e.kind == Event::Kind::Big && e.s1.empty(), "CheatDetection with two fields: an empty text");
+    require(sysmsg::event(0, "<SFO_ClanKick>Omega").kind == Event::Kind::None, "ClanKick needs two fields");
+    require(sysmsg::event(0, "<SFO_ClanConfirmation>Omega\tLian\taccept").type == 4 &&
+                sysmsg::event(0, "<SFO_ClanConfirmation>Omega\tLian\tno").type == 5,
+            "ClanConfirmation: ACCEPT case-insensitive -> 4, else 5");
+    e = sysmsg::event(0, "<SFO_BuddyConfirmation>Lian\tACCEPT");
+    require(e.type == 7 && e.s0 == "Lian" && e.s1.empty(), "BuddyConfirmation -> 7, s0 the name");
+    require(sysmsg::event(0, "<SFO_BuddyConfirmation>Lian\tDECLINE").type == 8, "BuddyConfirmation decline -> 8");
+    e = sysmsg::event(0, "<SFO_BuddyRemove>Lian");
+    require(e.type == 3 && e.s0 == "Lian", "BuddyRemove -> 3");
+    require(sysmsg::event(0, "<SFO_ClanResign>Omega\tMara").type == 11, "ClanResign -> 11");
+    require(sysmsg::event(0, std::string(0x80, 'a')).kind == Event::Kind::None &&
+                sysmsg::event(sysmsg::kSeverityBig, std::string(0x80, 'a')).kind == Event::Kind::Big &&
+                sysmsg::event(sysmsg::kSeverityBig, std::string(0x200, 'a')).kind == Event::Kind::None,
+            "the 0x80 / 0x200 limits");
+    e = sysmsg::event(0, "<SFO_ClanKick>Omega\t" + std::string(0x20, 'n'));
+    require(e.s0 == std::string(0x20, 'n') + "Omega", "an unterminated 32-byte s0 reads on into s1");
+    // wire
+    const auto body = encode_system_message(0, 2, 1, "<SFO_BuddyRemove>Lian");
+    const auto m = decode_system_message(body);
+    require(body.size() == 4 + 21 && m && m->severity == 0 && m->encoding == 2 && m->language == 1 && m->end == 1 &&
+                m->text == "<SFO_BuddyRemove>Lian",
+            "the RT system message body (0x00300450)");
+    require(!decode_system_message(std::vector<std::uint8_t>{1, 2}), "a short RT body is refused");
+    // the server: SetLocalizationParams and the encoding it uses afterwards
+    Harness h;
+    h.connect_original(1);
+    const std::string key = h.begin(1);
+    h.send(1, mid::SetLocalizationParams, request::set_localization(key));
+    const auto loc = h.take_one(1, mid::SetLocalizationParamsResponse);
+    require(loc.body.size() == msize::SetLocalizationParamsResponse && get_i32(loc.body, kStatusOffset) == 0,
+            "SetLocalizationParams (163) is answered by 164 with status 0");
+    h.create(1, key, "Ps2", "pw");
+    require(h.sign_in(1, "Ps2", "pw") == 0, "the original-kind session signs in");
+    h.send(1, mid::SetLocalizationParams, request::set_localization(key));
+    h.take_one(1, mid::SetLocalizationParamsResponse);
+    h.server.admin_command("broadcast hello there", "test");
+    const auto sm = h.take(1, rt::SystemMessage);
+    require(!sm.empty(), "an original session gets the server's line as an RT system message");
+    const auto d = decode_system_message(sm.back().body);
+    require(d && d->encoding == 2 && d->language == 1 && d->text.rfind("<SFO_ServerMessage>", 0) == 0 &&
+                sysmsg::event(d->severity, d->text).type == 10,
+            "with the session's encoding / language, as NETMESS type 10");
+}
+
+// 133on1 (ONLINE_DEPLOY.md §9): a deterministic fuzz of everything that reads bytes from the network: the frame
+// reader, the extension / RT / roster / hello / mod-report decoders, the game-name and system-message parsers, and the
+// server's dispatch of every message type with random, truncated and mutated bodies from port and original sessions,
+// logged in and not. Nothing may throw or crash, and the server must still serve a fresh session afterwards.
+void test_protocol_fuzz() {
+    std::uint64_t seed = 0x9e3779b97f4a7c15ull;
+    auto next = [&] {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return seed;
+    };
+    auto random_bytes_n = [&](std::size_t n) {
+        std::vector<std::uint8_t> v(n);
+        for (auto& b : v) b = static_cast<std::uint8_t>(next());
+        return v;
+    };
+    // 1. the stream framing
+    for (int round = 0; round < 300; ++round) {
+        FrameReader r;
+        for (int k = 0; k < 20 && !r.bad(); ++k) {
+            auto chunk = random_bytes_n(next() % 64);
+            if (next() % 3 == 0) {  // a plausible header: small length, a known-ish type
+                const auto body = random_bytes_n(next() % 40);
+                chunk = encode_frame(static_cast<std::uint16_t>(next()), body);
+                if (next() % 2) chunk.resize(next() % (chunk.size() + 1));
+            }
+            r.feed(chunk);
+            while (const auto f = r.next()) require(f->body.size() <= kMaxFrameBody, "a frame within the limit");
+        }
+    }
+    // 2. the decoders and parsers
+    for (int round = 0; round < 3000; ++round) {
+        const auto b = random_bytes_n(next() % 300);
+        (void)decode_hello(b);
+        (void)decode_roster(b);
+        (void)decode_mod_report(b);
+        if (const auto m = decode_system_message(b)) (void)sysmsg::event(m->severity, m->text);
+        const std::string text(b.begin(), b.end());
+        (void)parse_game_name(text);
+        (void)sysmsg::parse(text);
+        // tagged texts with random fields
+        static const char* const tags[] = {"<SFO_ServerMessage>", "<SFO_ClanKick>", "<SFO_ClanDisband>",
+                                           "<SFO_ClanResign>", "<SFO_ClanConfirmation>", "<SFO_BuddyConfirmation>",
+                                           "<SFO_BuddyRemove>", "<SFO_CheatDetection>"};
+        std::string tagged = tags[next() % 8];
+        for (std::size_t i = 0, n = next() % 8; i < n; ++i)
+            tagged += (next() % 2 ? "\t" : "") + std::string(next() % 40, static_cast<char>('A' + next() % 26));
+        (void)sysmsg::event(static_cast<std::uint8_t>(next() % 2 ? 100 : next()), tagged);
+        ExtReader x(b);
+        for (int k = 0; k < 8; ++k) (void)(next() % 2 ? x.str().size() : x.u32());
+    }
+    // 3. the server's dispatch
+    ServerConfig cfg;
+    cfg.message_rate = 0;
+    cfg.login_failures = 0;
+    cfg.registrations_per_hour = 0;
+    cfg.login_attempts_per_ip = 0;
+    cfg.login_attempts_per_account = 0;
+    cfg.chat_per_minute = 0;
+    cfg.chat_per_minute_ip = 0;
+    cfg.chat_flood_kick = 0;
+    cfg.flood_block_after = 0;
+    cfg.max_conns_per_ip = 0;
+    cfg.admin_token = "tok";
+    Harness h(cfg);
+    const std::vector<std::uint16_t> ids = {
+        mid::SessionBegin, mid::AccountLogin, mid::AccountRegistration, mid::AccountLogout, mid::AccountUpdateStats,
+        mid::GetAccountStats, mid::PlayerReport, mid::WorldReport, mid::CreateGame, mid::JoinGame, mid::GameList,
+        mid::GameInfo, mid::ChatMessage, mid::GetPolicy, mid::GetAnnouncements, mid::GetAllAnnouncements,
+        mid::TextFilter, mid::PlayerList, mid::RemoveFromBuddyList, mid::GetBuddyListExtraInfo,
+        mid::AddToBuddyListConfirmation, mid::AddToBuddyListFwdConfirmationResponse, mid::GetBuddyInvitations,
+        mid::AccountGetID, mid::CreateClan, mid::DisbandClan, mid::GetClanByID, mid::GetClanByName,
+        mid::RemovePlayerFromClan, mid::InvitePlayerToClan, mid::CheckMyClanInvitations, mid::RespondToClanInvitation,
+        mid::GetMyClanMessages, mid::SendClanMessage, mid::GetMyClans, mid::GetClanMemberListExtraInfo,
+        mid::SetLocalizationParams, mid::GetAllClanMessages, mid::DeleteClanMessage, rt::SystemMessage, ext::Hello,
+        ext::AdminCommand, ext::HostEndpoint,
+        ext::LeaveGame, ext::GamePassword, ext::ModReport, ext::RecentPlayers, ext::ChatFilter};
+    // valid requests to mutate
+    std::vector<std::vector<std::uint8_t>> seeds = {
+        request::session_begin("sb"), request::login("", "Fuzz", "pw"), request::registration("", "Fuzz", "pw"),
+        request::create_game("", "Room\t4\t0\t1\t0"), request::join_game("", 1), request::chat("", "hi"),
+        request::clan_create("", "Cell"), request::clan_invite("", 2, "x"), request::clan_answer("", 1, true),
+        request::world_report("", WorldReportFields{}), request::set_localization("")};
+    for (std::uint32_t c = 1; c <= 6; ++c) {
+        if (c % 2) h.connect(c, Platform::Pc);
+        else h.connect_original(c);
+    }
+    for (std::uint32_t c = 1; c <= 4; ++c) {
+        const std::string name = "Fz" + std::to_string(c);
+        h.create(c, h.begin(c), name, "pw");
+        h.sign_in(c, name, "pw");
+    }
+    for (int round = 0; round < 20000; ++round) {
+        const std::uint32_t c = 1 + static_cast<std::uint32_t>(next() % 6);
+        std::uint16_t type = next() % 10 ? ids[next() % ids.size()] : static_cast<std::uint16_t>(next());
+        std::vector<std::uint8_t> body;
+        switch (next() % 3) {
+        case 0: body = random_bytes_n(next() % 0x300); break;
+        case 1:
+            body = std::vector<std::uint8_t>(next() % 0x200, 0);
+            for (int k = 0, n = static_cast<int>(next() % 6); k < n && !body.empty(); ++k)
+                body[next() % body.size()] = static_cast<std::uint8_t>(next());
+            break;
+        default:
+            body = seeds[next() % seeds.size()];
+            for (int k = 0, n = static_cast<int>(next() % 6); k < n && !body.empty(); ++k)
+                body[next() % body.size()] = static_cast<std::uint8_t>(next());
+            if (next() % 3 == 0) body.resize(next() % (body.size() + 1));
+            break;
+        }
+        try {
+            h.server.on_frame(c, Frame{type, std::move(body)});
+            if (round % 500 == 0) h.server.tick();
+        } catch (const std::exception& e) {
+            require(false, "the server threw on fuzz round " + std::to_string(round) + " (type " +
+                               std::to_string(type) + "): " + e.what());
+        }
+        if (h.closed.count(c)) {  // a closed session reconnects (the fuzz keeps six alive)
+            h.server.on_disconnect(c);
+            h.closed.erase(c);
+            if (c % 2) h.connect(c, Platform::Pc);
+            else h.connect_original(c);
+        }
+        if (round % 1000 == 0) h.inbox.clear();
+    }
+    h.inbox.clear();
+    h.connect(9, Platform::Pc);
+    const std::string key = h.begin(9);
+    require(key.size() == 16, "the server still serves a fresh session after the fuzz");
+    require(h.create(9, key, "AfterFuzz", "pw") == status::Success && h.sign_in(9, "AfterFuzz", "pw") == status::Success,
+            "and signs it up and in");
+}
+
+// 134on5 (ONLINE.md §8.7): the original client's RT security (online_rt_crypto.hpp) and the key exchange in
+// RtSession. The RSA keys below are freshly generated 512-bit TEST pairs (e = 17), not the disc's key.
+namespace sec_test {
+const char* kServerKeyText =
+    "# test key, generated for these tests\n"
+    "n=0xc7e5341992d87eaf702ba5242ac0382f211e7b7f115d38f5d99ad61a2588fc320fbb48a5e19c7930f4038c521055b4d9c38271a6db8565032cbfdd7cd678b057\n"
+    "e=17\n"
+    "d=0x7595e26965704a85510a9d60919e3f2ac8300c68dd09a909169750c41614581c67c49f23447a3e5312c181f5fd22534863e067acb609957439d4b130008e3241\n";
+const char* kClientKeyText =
+    "{\"n\": \"0xa66a3d6710947f9e0233557b14b341c38b5586002830a2e19faf73a650b8927c58d3536dc3f3c7e942af1bf58ef68b4e9e2e5b41ab3ffbf4a5573f842130daa5\", "
+    "\"e\": \"17\", "
+    "\"d\": \"0x92d6362dc355da03e3d2f1123f70fdcaa81e490f3285446cba1347ed1a0c4502e205fcfad676ec41650e90804fbeaeb73c436680b8abe0c2037d5d1f35e48c85\"}";
+
+std::vector<std::uint8_t> encrypted_message(std::uint8_t type, std::vector<std::uint8_t> data, std::uint8_t ctx,
+                                            const rtcrypto::Block& rc_key, const rtcrypto::Block* rsa_n = nullptr) {
+    const std::uint32_t h = rtcrypto::rt_hash(data, ctx);
+    if (rsa_n) rtcrypto::rsa_encrypt17(*rsa_n, data);
+    else rtcrypto::rc_encrypt(rc_key, h, data);
+    std::vector<std::uint8_t> m = {static_cast<std::uint8_t>(type | 0x80), static_cast<std::uint8_t>(data.size()),
+                                   static_cast<std::uint8_t>(data.size() >> 8)};
+    for (int k = 0; k < 4; ++k) m.push_back(static_cast<std::uint8_t>(h >> (8 * k)));
+    m.insert(m.end(), data.begin(), data.end());
+    return m;
+}
+
+// Splits RT bytes from the server into messages, decrypting context 3 with rc_key; checks every hash.
+struct Msg {
+    std::uint8_t type;
+    std::vector<std::uint8_t> data;
+    bool encrypted;
+};
+std::vector<Msg> open_messages(std::span<const std::uint8_t> bytes, const rtcrypto::Block& rc_key) {
+    std::vector<Msg> out;
+    std::size_t at = 0;
+    while (bytes.size() - at >= 3) {
+        const std::uint8_t type = bytes[at];
+        const std::size_t len = bytes[at + 1] | static_cast<std::size_t>(bytes[at + 2]) << 8;
+        const bool enc = (type & 0x80) && len;
+        const std::size_t head = enc ? 7 : 3;
+        require(bytes.size() - at >= head + len, "a whole RT message");
+        std::vector<std::uint8_t> data(bytes.begin() + static_cast<std::ptrdiff_t>(at + head),
+                                       bytes.begin() + static_cast<std::ptrdiff_t>(at + head + len));
+        if (enc) {
+            const std::uint32_t h = bytes[at + 3] | static_cast<std::uint32_t>(bytes[at + 4]) << 8 |
+                                    static_cast<std::uint32_t>(bytes[at + 5]) << 16 | static_cast<std::uint32_t>(bytes[at + 6]) << 24;
+            require(rtcrypto::hash_context(h) == rtcrypto::kCtxClientSession, "the session encrypts with context 3");
+            rtcrypto::rc_decrypt(rc_key, h, data);
+            require(rtcrypto::rt_hash(data, 3) == h, "its hash checks out after RCDecrypt");
+        }
+        out.push_back(Msg{static_cast<std::uint8_t>(type & 0x7f), data, enc});
+        at += head + len;
+    }
+    require(at == bytes.size(), "no trailing bytes");
+    return out;
+}
+}  // namespace sec_test
+
+void test_original_security() {
+    using namespace sec_test;
+    // SHA-1 (FIPS 180-4 example) and the 4-byte hash with its context bits
+    const std::string abc = "abc";
+    const auto d = rtcrypto::sha1(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(abc.data()), 3));
+    require(to_hex(d) == "a9993e364706816aba3e25717850c26c9cd0d89d", "SHA-1 of abc");
+    // The RC cipher against a vector computed with the Horizon server's independent PS2_RC4 (key i*7+3, context 3)
+    rtcrypto::Block key{};
+    for (std::size_t i = 0; i < 64; ++i) key[i] = static_cast<std::uint8_t>(i * 7 + 3);
+    const std::string pt = "SFOS RT test vector 134on5";
+    std::vector<std::uint8_t> buf(pt.begin(), pt.end());
+    const std::uint32_t h = rtcrypto::rt_hash(buf, 3);
+    require(h == 0x67de24bau, "the hash word: SHA-1 bytes 0..3 little endian, context 3 in the top bits");
+    rtcrypto::rc_encrypt(key, h, buf);
+    require(to_hex(buf) == "d1343f25b5ab24ee4a0c06dc9f71cbdf611408fe90a999aca6ad", "RCEncrypt matches the vector");
+    rtcrypto::rc_decrypt(key, h, buf);
+    require(std::string(buf.begin(), buf.end()) == pt, "RCDecrypt inverts it");
+    require(!rtcrypto::hash_present(0x00000000u) && !rtcrypto::hash_present(0xE0000000u) && rtcrypto::hash_present(0x60000001u),
+            "a header without hash bits is plaintext");
+
+    // The key file: the plain and the JSON shapes, the pair check, the refusals
+    const auto server = rtcrypto::parse_rsa_key(kServerKeyText);
+    const auto client = rtcrypto::parse_rsa_key(kClientKeyText);
+    require(rtcrypto::rsa_pair_consistent(server) && rtcrypto::rsa_pair_consistent(client), "the test pairs check out");
+    auto broken = server;
+    broken.d[0] ^= 2;
+    require(!rtcrypto::rsa_pair_consistent(broken), "a wrong d is caught");
+    bool threw = false;
+    try { (void)rtcrypto::parse_rsa_key("n=0x10001\ne=3\nd=5\n"); } catch (const std::exception&) { threw = true; }
+    require(threw, "e other than 17 is refused");
+    threw = false;
+    try { (void)rtcrypto::parse_rsa_key("n=0xc7e5\n"); } catch (const std::exception&) { threw = true; }
+    require(threw, "a key file without d is refused");
+    threw = false;
+    try { (void)rtcrypto::parse_big("0x1" + std::string(128, '0')); } catch (const std::exception&) { threw = true; }
+    require(threw, "a number over 512 bits is refused");
+    require(rtcrypto::parse_big("255")[0] == 0xff && rtcrypto::parse_big("0x0102")[1] == 1, "decimal and hex, little endian");
+
+    // The disc's public key from an ELF: a synthetic ELF32 LE with one PT_LOAD covering 0x00492bf0
+    std::vector<std::uint8_t> elf(0x4000, 0);
+    const std::uint8_t ident[] = {0x7f, 'E', 'L', 'F', 1, 1, 1};
+    std::copy(std::begin(ident), std::end(ident), elf.begin());
+    auto put32 = [&](std::size_t o, std::uint32_t v) {
+        for (int k = 0; k < 4; ++k) elf[o + k] = static_cast<std::uint8_t>(v >> (8 * k));
+    };
+    put32(0x1c, 0x34);
+    elf[0x2a] = 0x20;
+    elf[0x2c] = 1;
+    put32(0x34, 1);           // PT_LOAD
+    put32(0x38, 0x100);       // offset
+    put32(0x3c, 0x00490000);  // vaddr
+    put32(0x44, 0x3000);      // filesz
+    std::copy(server.n.begin(), server.n.end(), elf.begin() + 0x100 + 0x2bf0);
+    const auto pub = rtcrypto::read_disc_public_key(elf);
+    require(pub && *pub == server.n, "KM_GetMediusPublicKey's 64 bytes read from the executable");
+    elf[1] = 'X';
+    require(!rtcrypto::read_disc_public_key(elf), "no ELF, no key");
+
+    // The key exchange (0x00300248) and the encrypted session
+    const auto server_key = std::make_shared<rtcrypto::RsaKey>(server);
+    rtcrypto::Block rc{};
+    for (std::size_t i = 0; i < 64; ++i) rc[i] = static_cast<std::uint8_t>(0xa0 ^ (i * 13));
+    RtSession s(3);
+    s.set_security(server_key, true, [&] { return rc; });
+    const std::vector<std::uint8_t> client_pub(client.n.begin(), client.n.end());
+    auto out = s.feed(encrypted_message(rtmsg::ClientCryptKeyPublic, client_pub, rtcrypto::kCtxRsa, rc, &server.n));
+    require(!out.close && s.secure(), "the client's key (0x92, RSA to the server key) is taken");
+    require(out.to_client.size() == 3 + 4 + 64 && out.to_client[0] == (rtmsg::ServerCryptKeyPeer | 0x80) &&
+                out.to_client[1] == 64 && out.to_client[2] == 0,
+            "type 0x93: 64 bytes after the hash");
+    {
+        std::vector<std::uint8_t> k(out.to_client.begin() + 7, out.to_client.end());
+        rtcrypto::rsa_decrypt(client, k);
+        const std::uint32_t kh = out.to_client[3] | static_cast<std::uint32_t>(out.to_client[4]) << 8 |
+                                 static_cast<std::uint32_t>(out.to_client[5]) << 16 |
+                                 static_cast<std::uint32_t>(out.to_client[6]) << 24;
+        require(rtcrypto::hash_context(kh) == rtcrypto::kCtxRsa && rtcrypto::rt_hash(k, 7) == kh,
+                "the client's private key opens it (context 7, the hash checks)");
+        rtcrypto::Block got;
+        std::copy(k.begin(), k.end(), got.begin());
+        require(rtcrypto::less_than(got, client.n), "the RC key is below the client's modulus");
+        rc = got;  // the session may have lowered it below the client's modulus
+    }
+    // the connect, now RC-encrypted (context 3); the answers come back encrypted
+    std::vector<std::uint8_t> connect = {1, 8, 0x84, 0, 0, 0xab, 0x28, 0, 0};
+    connect.resize(9 + 64, 0);
+    auto conn_bytes = encrypted_message(rtmsg::ClientConnectTcp, connect, 3, rc);
+    out = s.feed(std::span<const std::uint8_t>(conn_bytes.data(), 6));  // split inside the hash
+    require(!out.connected, "a partial encrypted message waits");
+    out = s.feed(std::span<const std::uint8_t>(conn_bytes.data() + 6, conn_bytes.size() - 6));
+    require(out.connected && out.app_id == 10411, "the encrypted connect supplies the software ID");
+    auto msgs = open_messages(out.to_client, rc);
+    require(msgs.size() == 2 && msgs[0].encrypted && msgs[0].type == rtmsg::ServerConnectAccept && msgs[0].data[0] == 1 &&
+                msgs[1].type == rtmsg::ServerConnectComplete,
+            "accept and complete, encrypted with context 3");
+    // app messages: 0x8b, and 0x83 with its plain u16 target
+    std::vector<std::uint8_t> app = {rtmsg::kMediusChannel, static_cast<std::uint8_t>(mid::SessionBegin)};
+    const auto sb = request::session_begin("sb");
+    app.insert(app.end(), sb.begin(), sb.end());
+    auto both = encrypted_message(rtmsg::ClientAppToServer, app, 3, rc);
+    {
+        std::vector<std::uint8_t> body = {1, 49, 0, 0};
+        const std::uint32_t th = rtcrypto::rt_hash(body, 3);
+        rtcrypto::rc_encrypt(rc, th, body);
+        const std::vector<std::uint8_t> single = {0x83, 6, 0, static_cast<std::uint8_t>(th), static_cast<std::uint8_t>(th >> 8),
+                                                  static_cast<std::uint8_t>(th >> 16), static_cast<std::uint8_t>(th >> 24),
+                                                  0xff, 0xff, body[0], body[1], body[2], body[3]};
+        both.insert(both.end(), single.begin(), single.end());
+    }
+    out = s.feed(both);
+    require(out.medius.size() == 2 && out.medius[0].type == mid::SessionBegin && out.medius[0].body == sb &&
+                out.medius[1].type == 49 && out.medius[1].body.size() == 2,
+            "encrypted 0x0b and 3 decrypt to the same Medius frames");
+    // the echo and a server frame, sealed
+    out = s.feed(encrypted_message(rtmsg::ClientEcho, {0xa5}, 3, rc));
+    msgs = open_messages(out.to_client, rc);
+    require(msgs.size() == 1 && msgs[0].type == rtmsg::ServerEcho && msgs[0].data == std::vector<std::uint8_t>{0xa5},
+            "the echo answer is encrypted too");
+    std::vector<std::uint8_t> resp(msize::SessionBeginResponse, 7);
+    const auto sealed = s.seal(RtSession::from_server_frame(Frame{mid::SessionBeginResponse, resp}));
+    msgs = open_messages(sealed, rc);
+    require(msgs.size() == 1 && msgs[0].type == rtmsg::ServerApp && msgs[0].data[1] == mid::SessionBeginResponse &&
+                std::equal(resp.begin(), resp.end(), msgs[0].data.begin() + 2),
+            "a Medius response goes as 0x8a");
+    // a tampered message is dropped
+    auto bad = encrypted_message(rtmsg::ClientAppToServer, app, 3, rc);
+    bad.back() ^= 1;
+    out = s.feed(bad);
+    require(out.medius.empty() && !out.log.empty(), "a message whose hash fails is dropped");
+
+    // encrypt_replies off: the exchange still happens, the answers go plain
+    RtSession p(4);
+    p.set_security(server_key, false, [&] { return rc; });
+    (void)p.feed(encrypted_message(rtmsg::ClientCryptKeyPublic, client_pub, rtcrypto::kCtxRsa, rc, &server.n));
+    out = p.feed(encrypted_message(rtmsg::ClientConnectTcp, connect, 3, rc));
+    require(out.connected && out.to_client[0] == rtmsg::ServerConnectAccept, "plain replies when asked");
+    // the wrong key: the hash of the client's key fails, the session closes with the reason
+    RtSession w(5);
+    w.set_security(std::make_shared<rtcrypto::RsaKey>(client));
+    out = w.feed(encrypted_message(rtmsg::ClientCryptKeyPublic, client_pub, rtcrypto::kCtxRsa, rc, &server.n));
+    require(out.close && !w.secure(), "a key that is not the disc's is reported and the session closed");
+    // no key at all: the old behaviour (the DISABLE_SECURITY patch path)
+    RtSession none(6);
+    out = none.feed(encrypted_message(rtmsg::ClientCryptKeyPublic, client_pub, rtcrypto::kCtxRsa, rc, &server.n));
+    require(out.close, "without original_rt_key an encrypting client is closed with the reason");
+    RtSession none2(6);
+    out = none2.feed(rt_message(rtmsg::ClientCryptKeyPublic, client_pub));
+    require(out.close, "and so is a plain 0x12");
+    // fuzz a keyed session after the exchange
+    std::uint64_t seed = 777;
+    for (int i = 0; i < 300; ++i) {
+        RtSession f(1);
+        f.set_security(server_key, true, [&] { return rc; });
+        (void)f.feed(encrypted_message(rtmsg::ClientCryptKeyPublic, client_pub, rtcrypto::kCtxRsa, rc, &server.n));
+        std::vector<std::uint8_t> junk(seed % 200);
+        for (auto& b : junk) b = static_cast<std::uint8_t>((seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 56);
+        if (!junk.empty()) junk[0] |= 0x80;
+        (void)f.feed(junk);
+    }
+}
+
+// 134on5 (online_dns.hpp): the optional DNS responder and its forwarder.
+void test_dns_responder() {
+    DnsResponder dns;
+    dns.add(kMasHostName, 0x0a010203u);
+    for (const char* n : kDnasHostNames) dns.add(n, 0x0a010204u);
+    dns.add("*.example.test", 0x0a010205u);
+    auto r = dns.handle(dns_query(0x1234, "syphonfilter-prod.pdonline.scea.com"), false);
+    int rcode = -1;
+    require(r.kind == DnsResponder::Kind::Answer && r.reply[0] == 0x12 && r.reply[1] == 0x34 &&
+                dns_first_a(r.reply, &rcode) == 0x0a010203u && rcode == 0,
+            "the MAS name answers with the server's address");
+    r = dns.handle(dns_query(1, "GATE1.US.DNAS.PLAYSTATION.ORG."), false);
+    require(r.kind == DnsResponder::Kind::Answer && dns_first_a(r.reply) == 0x0a010204u, "a DNAS name, any case");
+    r = dns.handle(dns_query(2, "a.b.example.test"), false);
+    require(dns_first_a(r.reply) == 0x0a010205u, "a wildcard entry");
+    require(dns.handle(dns_query(2, "example.test"), false).kind == DnsResponder::Kind::Refuse, "the wildcard is below its suffix");
+    r = dns.handle(dns_query(3, kMasHostName, 28), false);
+    require(r.kind == DnsResponder::Kind::Answer && !dns_first_a(r.reply, &rcode) && rcode == 0,
+            "another type for our name: an empty NOERROR answer");
+    r = dns.handle(dns_query(4, "www.google.com"), false);
+    require(r.kind == DnsResponder::Kind::Refuse && !dns_first_a(r.reply, &rcode) && rcode == 5, "a foreign name is refused");
+    require(dns.handle(dns_query(4, "www.google.com"), true).kind == DnsResponder::Kind::Forward,
+            "or forwarded when an upstream is set");
+    auto response = dns_query(5, kMasHostName);
+    response[2] |= 0x80;
+    require(dns.handle(response, false).kind == DnsResponder::Kind::Ignore, "a response datagram is ignored");
+    require(dns.handle(std::vector<std::uint8_t>(5, 0), false).kind == DnsResponder::Kind::Ignore, "a short datagram is ignored");
+    // the forwarder
+    DnsForwarder fw(1000);
+    const auto q = dns_query(0xbeef, "www.google.com");
+    const auto up = fw.outgoing(q, 0xc0a80002u, 5353, 0);
+    require(up.size() == q.size() && fw.pending() == 1, "the query goes upstream");
+    auto answer = up;
+    answer[2] |= 0x80;
+    auto back = fw.incoming(answer, 10);
+    require(back && back->ip == 0xc0a80002u && back->port == 5353 && back->reply[0] == 0xbe && back->reply[1] == 0xef,
+            "the answer returns to its asker with the asker's id");
+    require(!fw.incoming(answer, 20), "only once");
+    (void)fw.outgoing(q, 1, 1, 0);
+    (void)fw.outgoing(q, 1, 1, 5000);
+    require(fw.pending() == 1, "an unanswered query expires");
+    // fuzz
+    std::uint64_t seed = 99;
+    for (int i = 0; i < 3000; ++i) {
+        std::vector<std::uint8_t> junk(seed % 80);
+        for (auto& b : junk) b = static_cast<std::uint8_t>((seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 56);
+        if (junk.size() > 5) junk[4] = 0, junk[5] = 1;
+        (void)dns.handle(junk, i & 1);
+        (void)dns_first_a(junk);
+    }
+}
+
+// 133on1 (ONLINE.md §8.4): the original client's SCE-RT layer (online_rt.hpp) and the MAS -> MLS resume.
+void test_original_wire() {
+    RtSession rt(7);
+    // the client's connect (0x002fea88): 1.8.0x84, target 0, software id, 64 zero bytes, 4 bytes of data
+    std::vector<std::uint8_t> connect = {1, 8, 0x84, 0, 0, 0xab, 0x28, 0, 0};
+    connect.resize(9 + 64, 0);
+    connect.insert(connect.end(), {0xde, 0xad, 0xbe, 0xef});
+    auto bytes = rt_message(rtmsg::ClientConnectTcp, connect);
+    // split across two reads
+    auto out = rt.feed(std::span<const std::uint8_t>(bytes.data(), 5));
+    require(out.to_client.empty() && !rt.connected(), "a partial RT message waits");
+    out = rt.feed(std::span<const std::uint8_t>(bytes.data() + 5, bytes.size() - 5));
+    require(out.connected && rt.connected() && out.app_id == 10411, "the split connect supplies the software ID");
+    const auto& w = out.to_client;
+    require(w.size() == 3 + 23 + 3 + 2 && w[0] == rtmsg::ServerConnectAccept && w[1] == 23 && w[2] == 0 && w[3] != 0 &&
+                w[4] >= 7 && w[6] == 7 && w[7] == 0 && w[26] == rtmsg::ServerConnectComplete && w[27] == 2,
+            "type 7 (b0 != 0, b1 >= 7 as 0x003017b0 needs, the client index) then type 26");
+    // an app message: channel 1, SessionBegin (27)
+    std::vector<std::uint8_t> app = {rtmsg::kMediusChannel, static_cast<std::uint8_t>(mid::SessionBegin)};
+    const auto sb = request::session_begin("sb");
+    app.insert(app.end(), sb.begin(), sb.end());
+    const auto app_bytes = rt_message(rtmsg::ClientAppToServer, app);
+    {
+        RtSession pending(1);
+        auto early = pending.feed(app_bytes);
+        require(early.medius.empty() && !early.log.empty(), "Medius is not dispatched before an RT connect");
+        const auto truncated = pending.feed(rt_message(rtmsg::ClientConnectTcp, std::span(connect).first(8)));
+        require(truncated.close && !truncated.connected && truncated.to_client.empty(),
+                "an incomplete RT connect cannot enter a default game's protocol");
+    }
+    const auto both = [&] {
+        auto v = app_bytes;
+        const auto t = rt_message(rtmsg::ClientAppSingle, std::vector<std::uint8_t>{0xff, 0xff, 1, 49, 0, 0});
+        v.insert(v.end(), t.begin(), t.end());
+        return v;
+    }();
+    out = rt.feed(both);
+    require(out.medius.size() == 2 && out.medius[0].type == mid::SessionBegin && out.medius[0].body == sb &&
+                out.medius[1].type == 49 && out.medius[1].body.size() == 2,
+            "types 0x0b and 3 carry [channel 1][Medius id][struct]");
+    // 134on5: an encrypted message is [type|0x80][u16 data length][u32 hash][data]; a context this session holds no
+    // key for (3 before any key exchange) is logged and dropped
+    out = rt.feed(std::vector<std::uint8_t>{0x80 | rtmsg::ClientAppToServer, 2, 0, 0x11, 0x22, 0x33, 0x60, 1, 2});
+    require(out.medius.empty() && !out.log.empty() && !out.close, "an encrypted message without its key is logged and dropped");
+    out = rt.feed(bytes);
+    require(out.close && !out.connected && out.to_client.empty(), "a second connect cannot change the RT identity");
+    RtSession keyed(1);
+    out = keyed.feed(rt_message(rtmsg::ClientCryptKeyPublic, std::vector<std::uint8_t>(64, 1)));
+    require(out.close, "a client that sends its RSA key (security on) is closed with the reason");
+    // server -> client
+    std::vector<std::uint8_t> resp(msize::SessionBeginResponse, 0);
+    auto wrapped = RtSession::from_server_frame(Frame{mid::SessionBeginResponse, resp});
+    require(wrapped.size() == 3 + 2 + resp.size() && wrapped[0] == rtmsg::ServerApp && wrapped[3] == 1 &&
+                wrapped[4] == mid::SessionBeginResponse,
+            "a Medius response as type 10 [1][id][struct]");
+    wrapped = RtSession::from_server_frame(Frame{rt::SystemMessage, encode_system_message(0, 2, 1, "x")});
+    require(wrapped.size() == 3 + 5 && wrapped[0] == rtmsg::ServerSystemMessage, "the system message as type 28");
+    require(RtSession::from_server_frame(Frame{ext::Notice, {1}}).empty(), "no extension on the original wire");
+    std::string note;
+    // 134on4: a class-4 registration goes as channel 4 and its per-class index (GetBuddyInvitationsResponse 262 =
+    // RegisterPackets' class-4 entry 9); an id past the 270 registrations is not sent (noted).
+    wrapped = RtSession::from_server_frame(Frame{mid::GetBuddyInvitationsResponse, resp}, &note);
+    require(wrapped.size() == 3 + 2 + resp.size() && wrapped[3] == 4 && wrapped[4] == 9 && note.empty(),
+            "262 goes as channel 4, sub-type 9");
+    require(RtSession::from_server_frame(Frame{static_cast<std::uint16_t>(mid::kClass4Base + mid::kClass4Count), resp},
+                                         &note).empty() && !note.empty(),
+            "an id past the registrations is not sent (noted)");
+    // fuzz the session
+    std::uint64_t seed = 12345;
+    for (int i = 0; i < 2000; ++i) {
+        RtSession f(1);
+        std::vector<std::uint8_t> junk(seed % 300);
+        for (auto& b : junk) b = static_cast<std::uint8_t>((seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 56);
+        (void)f.feed(junk);
+    }
+    // the MAS -> MLS resume: an original login, its connection closed, a new one carrying its SessionKey
+    ServerConfig cfg;
+    cfg.original_port = 10075;
+    cfg.port = 10080;
+    Harness h(cfg);
+    {
+        // The dashboard status is not a switch for the original wire protocol.
+        h.server.find_game_module_mutable("rcuya")->status = "online";
+        for (const std::int32_t app_id : {10684, 10683}) {
+            RtSession uya(1);
+            put_i32(connect, 5, app_id);
+            auto req = rt_message(rtmsg::ClientConnectTcp, connect);
+            req.insert(req.end(), app_bytes.begin(), app_bytes.end());
+            const auto reply = uya.feed(req);
+            const auto conn = static_cast<std::uint32_t>(app_id);
+            h.connect_original(conn);
+            require(reply.connected && reply.app_id == app_id &&
+                        !h.server.accept_original_client(conn, reply.app_id, uya.client_info()),
+                    "both Up Your Arsenal regions are identified but refused on the Omega Strain listener");
+            for (const auto& frame : reply.medius) h.server.on_frame(conn, frame);
+            require(h.take(conn, mid::SessionBeginResponse).empty(), "a refused client cannot begin an Omega Strain session");
+        }
+    }
+    h.connect_original(1);
+    std::uint32_t id = 0;
+    h.create(1, h.begin(1), "Ps2Agent", "pw");
+    h.inbox.clear();
+    h.send(1, mid::SessionBegin, request::session_begin("sb"));
+    const std::string key = get_str(h.take_one(1, mid::SessionBeginResponse).body, kSessionKeyOffset, kSessionKeyLength);
+    h.send(1, mid::GetPolicy, request::policy(key, false));
+    h.send(1, mid::GetPolicy, request::policy(key, true));
+    h.send(1, mid::AccountLogin, request::login(key, "Ps2Agent", "pw"));
+    const auto login = h.take_one(1, mid::AccountLoginResponse);
+    id = static_cast<std::uint32_t>(get_i32(login.body, 0x1c));
+    require(get_i32(login.body, kStatusOffset) == 0, "the original logs in");
+    bool port_seen = false;
+    for (std::size_t o = 0x28; o + 2 <= login.body.size(); ++o)
+        if (login.body[o] == (10075 & 0xff) && login.body[o + 1] == (10075 >> 8)) port_seen = true;
+    require(port_seen, "its ConnectInfo names the original port");
+    h.server.on_disconnect(1);
+    h.connect_original(2);
+    h.send(2, mid::GetAccountStats, request::get_account_stats(key, static_cast<std::int32_t>(id)));
+    const auto stats = h.take_one(2, mid::GetAccountStatsResponse);
+    require(get_i32(stats.body, kStatusOffset) != status::WMError, "the new connection resumed the login");
+    h.connect_original(3);
+    h.send(3, mid::GetAccountStats, request::get_account_stats("0123456789abcdef", static_cast<std::int32_t>(id)));
+    require(get_i32(h.take_one(3, mid::GetAccountStatsResponse).body, kStatusOffset) == status::WMError,
+            "another key resumes nothing");
+}
+
+// 134on4 (ONLINE.md §8.5): the retail client's connect, region list, login and MLS move on the original wire, each
+// request built as bytes from the decomp's layouts (the API's NetSendMessage size, the SFOLobby code that fills it).
+void test_original_connect_flow() {
+    // -- the RT layer: the bytes the retail disc sent in the first PCSX2 run (server.log of 2026-11-01).
+    RtSession rt(1);
+    std::vector<std::uint8_t> connect = {1, 8, 0x84, 1, 0, 0xab, 0x28, 0, 0};
+    connect.resize(9 + 64, 0);
+    auto out = rt.feed(rt_message(rtmsg::ClientConnectTcp, connect));
+    require(out.connected, "connect accepted");
+    // "0b 1e 00 01 03 31 00 ... 01 00 00 00": channel 1, registration 3 = SessionBegin (MediusSessionBegin 0x00469000,
+    // 0x1c bytes: MessageID "1", ConnectionClass 1 at +0x18, SFOLobby_SessionBeginRequest 0x0044cbe0).
+    std::vector<std::uint8_t> logged = {0x0b, 0x1e, 0x00, 0x01, 0x03, 0x31};
+    logged.resize(3 + 0x1e, 0);
+    logged[3 + 2 + 0x18] = 1;
+    out = rt.feed(logged);
+    require(out.medius.size() == 1 && out.medius[0].type == mid::MediusSessionBegin &&
+                out.medius[0].body.size() == msize::MediusSessionBegin && out.medius[0].body[0] == '1' &&
+                get_i32(out.medius[0].body, 0x18) == 1,
+            "the logged first app message is SessionBegin (3, 0x1c bytes)");
+    // the keep-alive "05 01 00 a5" (0x002fddf0) is answered with type 5 and the same byte (0x002ff760)
+    out = rt.feed(std::vector<std::uint8_t>{0x05, 0x01, 0x00, 0xa5});
+    require(out.to_client == std::vector<std::uint8_t>({0x05, 0x01, 0x00, 0xa5}) && out.medius.empty() && !out.close,
+            "the RT echo is answered");
+    // class 4: DnasSignature (MediusDnasSignature 0x004691d8: NetSendMessage(.., 4, entry 10, 0x50, ..))
+    std::vector<std::uint8_t> dnas = {4, 10};
+    dnas.resize(2 + msize::DnasSignature, 0);
+    dnas[2] = '1';
+    out = rt.feed(rt_message(rtmsg::ClientAppToServer, dnas));
+    require(out.medius.size() == 1 && out.medius[0].type == mid::DnasSignature &&
+                out.medius[0].body.size() == msize::DnasSignature,
+            "channel 4 entry 10 is DnasSignature (263)");
+    out = rt.feed(rt_message(rtmsg::ClientAppToServer, std::vector<std::uint8_t>{4, 17, 0}));
+    require(out.medius.empty() && !out.log.empty(), "a class-4 index past its 17 entries is logged, not served");
+    out = rt.feed(std::vector<std::uint8_t>{0x01, 0x00, 0x00});
+    require(out.close && !out.log.empty(), "type 1, the client's disconnect, closes the session");
+
+    // -- the server: SFOLobby_ConnectUniverse 0x00442b50 (Authenticate + region list), the GUI's policy pages, the
+    // login (ACNTLOGN) and the MLS move, on an original session.
+    ServerConfig cfg;
+    cfg.original_port = 10075;
+    cfg.port = 10080;
+    cfg.server_name = "Omega Lobby";
+    Harness h(cfg);
+    h.connect_original(1);
+    auto mk = [](std::size_t size, const std::string& message_id, const std::string& key = "") {
+        std::vector<std::uint8_t> b(size, 0);
+        put_str(b, 0, 21, message_id);
+        if (!key.empty()) put_str(b, 0x15, 17, key);
+        return b;
+    };
+    std::vector<std::uint8_t> sb = mk(0x1c, "1");
+    put_i32(sb, 0x18, 1);
+    h.send(1, mid::MediusSessionBegin, sb);
+    const Frame sbr = h.take_one(1, mid::MediusSessionBeginResponse);
+    const std::string key = get_str(sbr.body, 0x1c, 17);
+    require(sbr.body.size() == 0x30 && get_i32(sbr.body, 0x18) == 0 && key.size() == 16 && sbr.body[0] == '1',
+            "SessionBeginResponse (4): 0x30 bytes, status +18 = 0, SessionKey +1c (handler 0x0046c8b0)");
+    h.send(1, mid::DnasSignature, mk(0x50, "1", key));
+    require(h.inbox[1].empty(), "the DNAS signature post has no answer");
+    h.send(1, mid::SessionBegin, mk(0x26, "1", key));  // registration 27 = GetMyIP (SFOLobby_GetMyIP 0x0044c620)
+    const Frame ip = h.take_one(1, mid::SessionBeginResponse);
+    require(ip.body.size() == 0x30 && get_str(ip.body, 0x15, 0x2c - 0x15) == "127.0.0.1" && get_i32(ip.body, 0x2c) == 0,
+            "GetMyIPResponse (28): the address at +15, status +2c (SFOLobby_Callback_GetMyIP 0x00446d00)");
+    std::vector<std::uint8_t> loc = mk(0x30, "1", key);  // 0044d3d0: CharacterEncoding 2, Language
+    put_i32(loc, 0x28, 2);
+    put_i32(loc, 0x2c, 1);
+    h.send(1, mid::SetLocalizationParams, loc);
+    require(get_i32(h.take_one(1, mid::SetLocalizationParamsResponse).body, 0x18) == 0, "SetLocalizationParams (163 -> 164)");
+    h.send(1, mid::GetLocations, mk(0x26, "1", key));  // SFOLobby_ServerMuisGetRegionList 0x00442d80
+    const auto regions = h.take(1, mid::GetLocationsResponse);
+    static constexpr const char* kExpectedRegions[6] = {
+        "USA",
+        "EUROPE",
+        "ASIA",
+        "USA (CHEATS ALLOWED)",
+        "EUROPE (CHEATS ALLOWED)",
+        "ASIA (CHEATS ALLOWED)",
+    };
+    require(regions.size() == 6, "the region list (141): 6 rows (USA, EUROPE, ASIA + CHEATS ALLOWED variants)");
+    for (std::size_t i = 0; i < 6; ++i) {
+        require(regions[i].body.size() == 0x64 &&
+                    get_i32(regions[i].body, 0x18) == static_cast<std::int32_t>(i + 1) &&
+                    get_str(regions[i].body, 0x1c, 64) == kExpectedRegions[i] &&
+                    get_i32(regions[i].body, 0x5c) == 0 &&
+                    regions[i].body[0x60] == (i + 1 == 6 ? 1 : 0),
+                "GetLocations row " + std::to_string(i + 1) + ": LocationID +18, name +1c, status +5c 0, EndOfList +60 (0x00446ea0)");
+        require(std::string_view(OmegaServer::location_name(static_cast<std::int32_t>(i + 1))) == kExpectedRegions[i],
+                "OmegaServer::location_name matches region " + std::to_string(i + 1));
+    }
+    require(std::string_view(OmegaServer::location_name(99)) == "USA", "unknown location_id defaults to USA");
+    for (std::int32_t loc_id : {99, 2, 3, 4, 5, 6, 1}) {
+        std::vector<std::uint8_t> pick = mk(0x2c, "1", key);  // SFOLobby_RegionSelect 0x00442840
+        put_i32(pick, 0x28, loc_id);
+        h.send(1, mid::PickLocation, pick);
+        const Frame picked = h.take_one(1, mid::PickLocationResponse);
+        require(picked.body.size() == 0x1c && get_i32(picked.body, 0x18) == status::Success,
+                "PickLocation (142 -> 143, 0x1c)");
+    }
+    // GuiOnlineConnect_DnasRetry 0x0029d390 -> Start: announcements, usage policy, privacy policy
+    h.send(1, mid::GetAnnouncements, mk(0x2c, "", key));
+    for (const auto& f : h.take(1, mid::GetAnnouncementsResponse))
+        require(f.body.size() == msize::GetAnnouncementsResponse, "GetAnnouncementsResponse is 0x40c bytes");
+    std::vector<std::uint8_t> usage = mk(0x2c, "USAGE", key), privacy = mk(0x2c, "PRIVACY", key);
+    put_i32(privacy, 0x28, 1);
+    h.send(1, mid::GetPolicy, usage);
+    h.send(1, mid::GetPolicy, privacy);
+    const auto pol = h.take(1, mid::GetPolicyResponse);
+    require(!pol.empty() && pol.back().body.size() == 0x120 && pol.back().body[0x11c] == 1 &&
+                get_str(pol.back().body, 0, 21) == "PRIVACY",
+            "GetPolicyResponse (72): 0x120 bytes, the echoed MessageID, EndOfText +11c");
+    // ACNTLOGN: AccountRegistration (0x6c: name +2c, password +4c), AccountLogin (0x66: name +26, password +46)
+    std::vector<std::uint8_t> reg = mk(0x6c, "1", key);
+    put_str(reg, 0x2c, 32, "Ps2Retail");
+    put_str(reg, 0x4c, 32, "pw");
+    h.send(1, mid::AccountRegistration, reg);
+    const Frame regr = h.take_one(1, mid::AccountRegistrationResponse);
+    require(regr.body.size() == 0x20 && get_i32(regr.body, 0x18) == 0, "AccountRegistration (9 -> 10)");
+    std::vector<std::uint8_t> login = mk(0x66, "1", key);
+    put_str(login, 0x26, 32, "Ps2Retail");
+    put_str(login, 0x46, 32, "pw");
+    h.send(1, mid::AccountLogin, login);
+    const Frame lr = h.take_one(1, mid::AccountLoginResponse);
+    const std::int32_t account = get_i32(lr.body, 0x1c);
+    require(lr.body.size() == 0xc4 && get_i32(lr.body, 0x18) == 0 && account > 0, "AccountLogin (7 -> 8, 0xc4)");
+    // the MLS move (0044ce60) while the MAS connection is still open: UpdateUserState (0x18: key +0, state 1 +14)
+    h.connect_original(2);
+    std::vector<std::uint8_t> state(0x18, 0);
+    put_str(state, 0, 17, key);
+    put_i32(state, 0x14, 1);
+    h.send(2, mid::UpdateUserState, state);
+    require(h.inbox[2].empty(), "UpdateUserState has no answer");
+    std::vector<std::uint8_t> info = mk(0x2c, "1", key);  // SFOLobby_GetAgentDetails: PlayerInfo (49), account +28
+    put_i32(info, 0x28, account);
+    h.send(2, mid::GetAccountStats, info);
+    const Frame ir = h.take_one(2, mid::GetAccountStatsResponse);
+    require(ir.body.size() == 0x148 && get_i32(ir.body, 0x18) != status::WMError,
+            "the MLS connection took the login over by its SessionKey");
+    h.server.on_disconnect(1);
+    h.send(2, mid::GetAccountStats, info);
+    require(get_i32(h.take_one(2, mid::GetAccountStatsResponse).body, 0x18) != status::WMError,
+            "and keeps it when the MAS connection closes");
+    // MediusJoinGame 0x00469c10 sends registration 243 (0xc4: world id +28)
+    std::vector<std::uint8_t> join = mk(0xc4, "1", key);
+    put_i32(join, 0x28, 999);
+    put_i32(join, 0x50, 2);
+    h.send(2, mid::JoinGameRequest, join);
+    require(h.take_one(2, mid::JoinGameResponse).body.size() == msize::JoinGameResponse, "243 is served as JoinGame (-> 36)");
+    // SessionEnd (5 -> 6, 0x1c)
+    h.send(2, mid::SessionEnd, mk(0x26, "1", key));
+    const Frame se = h.take_one(2, mid::SessionEndResponse);
+    require(se.body.size() == 0x1c && get_i32(se.body, 0x18) == 0, "SessionEnd (5 -> 6)");
+    // a port session's 27 is still the port's session start (PORT-ONLY)
+    h.connect(3, Platform::Pc);
+    require(h.begin(3).size() == 16, "the port's own 27 still starts a session");
+}
+
+// 134on4 batch 2: an original request as the decomp's API fills it (MessageID, SessionKey +0x15).
+std::vector<std::uint8_t> original_request(std::size_t size, const std::string& message_id, const std::string& key) {
+    std::vector<std::uint8_t> b(size, 0);
+    put_str(b, 0, 21, message_id);
+    if (!key.empty()) put_str(b, 0x15, 17, key);
+    return b;
+}
+
+// The original's connect and login on connection c (SessionBegin 3, the usage policy, AccountRegistration,
+// AccountLogin): its SessionKey.
+std::string original_login(Harness& h, std::uint32_t c, const std::string& name, Frame* login_response = nullptr) {
+    h.connect_original(c);
+    std::vector<std::uint8_t> sb = original_request(0x1c, "1", "");
+    put_i32(sb, 0x18, 1);
+    h.send(c, mid::MediusSessionBegin, sb);
+    const std::string key = get_str(h.take_one(c, mid::MediusSessionBeginResponse).body, 0x1c, 17);
+    h.send(c, mid::GetPolicy, original_request(0x2c, "USAGE", key));
+    h.take(c, mid::GetPolicyResponse);
+    std::vector<std::uint8_t> reg = original_request(0x6c, "1", key);
+    put_str(reg, 0x2c, 32, name);
+    put_str(reg, 0x4c, 32, "pw");
+    h.send(c, mid::AccountRegistration, reg);
+    h.take(c, mid::AccountRegistrationResponse);
+    std::vector<std::uint8_t> login = original_request(0x66, "1", key);
+    put_str(login, 0x26, 32, name);
+    put_str(login, 0x46, 32, "pw");
+    h.send(c, mid::AccountLogin, login);
+    const Frame lr = h.take_one(c, mid::AccountLoginResponse);
+    require(get_i32(lr.body, 0x18) == 0, "original login " + name);
+    if (login_response) *login_response = lr;
+    return key;
+}
+
+// The move SFOLobby_JoinChannel 0x00452050 makes after a successful JoinChannel (and the login's MLS move, 0x0044ce60):
+// the old connection closes, a new one sends UpdateUserState (73: SessionKey +0, state 1 +0x14).
+void original_move(Harness& h, std::uint32_t from, std::uint32_t to, const std::string& key) {
+    h.server.on_disconnect(from);
+    h.connect_original(to);
+    std::vector<std::uint8_t> state(0x18, 0);
+    put_str(state, 0, 17, key);
+    put_i32(state, 0x14, 1);
+    h.send(to, mid::UpdateUserState, state);
+}
+
+// 134on4 batch 2 (ONLINE.md §8.6): the lobby channels of the original client, every request as the decomp builds it.
+void test_original_channels() {
+    ServerConfig cfg;
+    cfg.original_port = 10075;
+    cfg.port = 10080;
+    cfg.public_ip = "10.0.0.5";
+    Harness h(cfg);
+    const std::string ka = original_login(h, 1, "AgentA");
+    original_move(h, 1, 2, ka);  // the MLS move
+    // 0x004526d0: FindWorldByName (0x6c: MessageID "" (D_004c0fa8), the name +0x26, +0x68 = 1)
+    auto find = [&](std::uint32_t c, const std::string& key, const std::string& name) {
+        std::vector<std::uint8_t> f = original_request(0x6c, "", key);
+        put_str(f, 0x26, 0x42, name);
+        put_i32(f, 0x68, 1);
+        h.send(c, mid::FindWorldByName, f);
+        return h.take(c, mid::FindWorldByNameResponse);
+    };
+    auto rows = find(2, ka, "MediusLobby_1");
+    require(rows.size() == 1 && rows[0].body.size() == 0x90 && get_i32(rows[0].body, 0x18) == 1 && rows[0].body[0x8c] == 1,
+            "no channel yet: one 0x90 row, status 1 (MediusNoResult, what 0x00451ed0 tests), EndOfList +8c");
+    // SFOLobby_CreateChannel 0x004524c0 (253 = class 4 entry 0, 0x94: AppID +28, MaxPlayers +2c, name +30, password +70)
+    auto create = [&](std::uint32_t c, const std::string& key, const std::string& name, std::int32_t max) {
+        std::vector<std::uint8_t> cc = original_request(0x94, "1", key);
+        put_i32(cc, 0x28, 10411);
+        put_i32(cc, 0x2c, max);
+        put_str(cc, 0x30, 64, name);
+        h.send(c, mid::CreateGame, cc);
+        return h.take_one(c, mid::CreateGameResponse);
+    };
+    const Frame made = create(2, ka, "MediusLobby_1_0:", 64);
+    const std::int32_t lobby = get_i32(made.body, 0x1c);
+    require(made.body.size() == 0x20 && get_i32(made.body, 0x18) == 0 && lobby > 0 && h.server.games().empty() &&
+                h.server.channel_count() == 1,
+            "an original's 253 creates a channel (34: status +18, id +1c), not a game");
+    require(get_i32(create(2, ka, "MediusLobby_10_0:", 64).body, 0x18) == 0, "a second channel");
+    rows = find(2, ka, "MediusLobby_1");
+    require(rows.size() == 1 && get_i32(rows[0].body, 0x18) == 0 && get_i32(rows[0].body, 0x44) == lobby &&
+                get_str(rows[0].body, 0x48, 64) == "MediusLobby_1_0:" && get_i32(rows[0].body, 0x1c) == 10411 &&
+                rows[0].body[0x8c] == 1,
+            "the prefix finds \"MediusLobby_1_0:\" only (func_00452a70 files it by its '_0'), world id +44, name +48");
+    rows = find(2, ka, "MediusLobby_1_0:");
+    require(rows.size() == 1 && get_i32(rows[0].body, 0x44) == lobby, "the exact name (SFOLobby_FindChannel)");
+    // SFOLobby_JoinChannel 0x00452050 (0x4c: MessageID "1", the id +0x28) -> 38 (0xb8: status +18, ConnectInfo +1c)
+    auto join = [&](std::uint32_t c, const std::string& key, std::int32_t id) {
+        std::vector<std::uint8_t> j = original_request(0x4c, "1", key);
+        put_i32(j, 0x28, id);
+        h.send(c, mid::JoinChannel, j);
+        return h.take_one(c, mid::JoinChannelResponse);
+    };
+    const Frame joined = join(2, ka, lobby);
+    require(joined.body.size() == 0xb8 && get_i32(joined.body, 0x18) == 0 && get_i32(joined.body, 0x1c) == 1 &&
+                get_str(joined.body, 0x1c + 4 + 4, 16) == "10.0.0.5" && get_i32(joined.body, 0x1c + 4 + 0x14) == 10075 &&
+                get_i32(joined.body, 0x1c + 0x34) == lobby && get_str(joined.body, 0x1c + 0x78, 17) == ka,
+            "JoinChannelResponse: ConnectInfo (public_ip, the original port, the channel, the SessionKey)");
+    original_move(h, 2, 3, ka);
+    // SFOLobby_ChannelInfoRequest 0x00451d70 (0x2c, id +28) -> 54 (0x64: name +1c, active +5c, max +60)
+    auto info = [&](std::uint32_t c, const std::string& key, std::int32_t id) {
+        std::vector<std::uint8_t> q = original_request(0x2c, "1", key);
+        put_i32(q, 0x28, id);
+        h.send(c, mid::ChannelInfo, q);
+        return h.take_one(c, mid::ChannelInfoResponse);
+    };
+    Frame ci = info(3, ka, lobby);
+    require(ci.body.size() == 0x64 && get_i32(ci.body, 0x18) == 0 && get_str(ci.body, 0x1c, 64) == "MediusLobby_1_0:" &&
+                get_i32(ci.body, 0x5c) == 1 && get_i32(ci.body, 0x60) == 64,
+            "ChannelInfo after the move: one player of 64");
+    // a second agent joins the same lobby; a third one goes to a mission room
+    const std::string kb = original_login(h, 4, "AgentB");
+    original_move(h, 4, 5, kb);
+    require(get_i32(join(5, kb, lobby).body, 0x18) == 0, "B joins the lobby");
+    original_move(h, 5, 6, kb);
+    require(get_i32(info(6, kb, lobby).body, 0x5c) == 2, "two players in the lobby");
+    const std::string kc = original_login(h, 7, "AgentC");
+    original_move(h, 7, 8, kc);
+    const std::int32_t room = get_i32(create(8, kc, "Carthage_1_0:", 8).body, 0x1c);
+    require(get_i32(join(8, kc, room).body, 0x18) == 0, "C joins a mission room");
+    original_move(h, 8, 9, kc);
+    // 004516e0's PlayerList (0x1c: +0x18 the channel, lobby +0x1eac): the channel's players only
+    std::vector<std::uint8_t> pl(0x1c, 0);
+    put_str(pl, 0, 21, "1");
+    put_i32(pl, 0x18, lobby);
+    h.send(3, mid::PlayerList, pl);
+    const auto players = h.take(3, mid::PlayerListResponse);
+    std::set<std::string> names;
+    for (const auto& f : players) names.insert(get_str(f.body, 0x20, 32));
+    require(players.size() == 2 && names.count("AgentA") && names.count("AgentB") && players.back().body[0xcc] == 1,
+            "the lobby's player list: A and B, not C");
+    // room chat (MediusSendChatMessage, 0x70: +28 type 0, +30 text) stays in the channel
+    std::vector<std::uint8_t> chat = original_request(0x70, "1", ka);
+    put_str(chat, 0x30, 64, "hello lobby");
+    h.send(3, mid::ChatMessage, chat);
+    const auto got_b = h.take(6, mid::ChatFwdMessage);
+    require(got_b.size() == 1 && get_str(got_b[0].body, 0x40, 64) == "hello lobby" && get_str(got_b[0].body, 0x1c, 32) == "AgentA",
+            "B gets A's room chat");
+    require(h.take(9, mid::ChatFwdMessage).empty(), "C (another channel) does not");
+    // SFOLobby_FilterGameListByMyMission 0x0044e1a0: SetGameListFilter (0x34) -> 79 (0x1c)
+    std::vector<std::uint8_t> filt = original_request(0x34, "4", kc);
+    put_i32(filt, 0x28, 4);
+    put_i32(filt, 0x2c, 2);
+    put_i32(filt, 0x30, 1);
+    h.send(9, mid::SetGameListFilter, filt);
+    const Frame fr = h.take_one(9, mid::SetGameListFilterResponse);
+    require(fr.body.size() == 0x1c && get_i32(fr.body, 0x18) == 0 && get_str(fr.body, 0, 21) == "4", "SetGameListFilter (78 -> 79)");
+    // refusals: an unknown channel, a full one (MaxPlayers 1)
+    require(get_i32(join(9, kc, 999).body, 0x18) == status::GameNotFound, "an unknown channel is refused");
+    const std::int32_t tiny = get_i32(create(9, kc, "Tiny_1_0:", 1).body, 0x1c);
+    require(get_i32(join(9, kc, tiny).body, 0x18) == 0, "C takes the one place");
+    require(get_i32(join(6, kb, tiny).body, 0x18) == status::RequestDenied && get_i32(info(6, kb, tiny).body, 0x5c) == 1,
+            "a full channel is refused (ChannelInfo: 1 of 1, so HandleOverflowJoinChannel tries the next room)");
+    // the port's own 253 still creates its game
+    h.connect(20, Platform::Pc);
+    h.create(20, h.begin(20), "PortHost", "pw");
+    require(h.sign_in(20, "PortHost", "pw") == 0, "port host signs in");
+    h.host(20);
+    require(h.server.games().size() == 1, "a port client's 253 is still the port's game create");
+
+    // Banning an online original (PS2) player sends <SFO_CheatDetection> with the custom reason, remaining time, and
+    // return date; logging back in as a banned PS2 player succeeds AccountLogin and sends <SFO_CheatDetection> on
+    // ChannelInfo completion so GuiCommandCenter immediately kicks the player with the modal popup instead of -989.
+    require(parse_ban_duration("2h") == 7200ull && parse_ban_duration("30m") == 1800ull &&
+                parse_ban_duration("45s") == 45ull && parse_ban_duration("1h30m15s") == 5415ull &&
+                parse_ban_duration("7d") == 7ull * 86400 && parse_ban_duration("2w") == 14ull * 86400 &&
+                parse_ban_duration("1y") == 365ull * 86400 && parse_ban_duration("indefinite") == kBanForever,
+            "ban duration units: hours, minutes, seconds, compound, days, weeks, years, indefinite");
+    require(h.server.admin_command("ban AgentB 2w Team killing in co-op", "console") == "banned AgentB for 2w",
+            "ban online PS2 player for 2 weeks");
+    const Frame kick_sys = h.take_one(6, rt::SystemMessage);
+    const std::string kick_text = decode_system_message(kick_sys.body).value().text;
+    require(kick_text.rfind("<SFO_CheatDetection>You have been banned for breaking the rules. Team killing in co-op.", 0) == 0 &&
+                kick_text.find("Remaining: 2w") != std::string::npos && kick_text.find("Return: ") != std::string::npos,
+            "online PS2 ban sends <SFO_CheatDetection> with custom reason, remaining time, and return date: " + kick_text);
+    require(!h.closed.count(6), "socket stays open briefly so PS2 reads the CheatDetection frame");
+    h.now += 6;
+    h.server.tick();
+    require(h.closed.count(6), "socket closes after ban_kick_until");
+
+    // Banned PS2 player logs back in after 1 day + 19 seconds (total 86425s elapsed out of 2w): AccountLogin succeeds (0),
+    // joins lobby channel, and gets kicked on ChannelInfo with updated remaining time including hours, minutes, and seconds.
+    h.now += 86419;
+    h.connect_original(30, 0x0a000042u);
+    std::vector<std::uint8_t> sb = original_request(0x1c, "1", "");
+    put_i32(sb, 0x18, 1);
+    h.send(30, mid::MediusSessionBegin, sb);
+    const std::string kb2 = get_str(h.take_one(30, mid::MediusSessionBeginResponse).body, 0x1c, 17);
+    std::vector<std::uint8_t> pol = original_request(0x2c, "USAGE", kb2);
+    h.send(30, mid::GetPolicy, pol);
+    h.take(30, mid::GetPolicyResponse);
+    std::vector<std::uint8_t> lreq = original_request(0x66, "1", kb2);
+    put_str(lreq, 0x26, 32, "AgentB");
+    put_str(lreq, 0x46, 32, "pw");
+    h.send(30, mid::AccountLogin, lreq);
+    require(get_i32(h.take_one(30, mid::AccountLoginResponse).body, 0x18) == status::Success,
+            "banned PS2 login returns Success instead of -989");
+    original_move(h, 30, 31, kb2);
+    require(get_i32(join(31, kb2, lobby).body, 0x18) == status::Success, "banned PS2 joins lobby channel");
+    original_move(h, 31, 32, kb2);
+    require(get_i32(info(32, kb2, lobby).body, 0x18) == status::Success, "banned PS2 receives ChannelInfoResponse");
+    const Frame login_sys = h.take_one(32, rt::SystemMessage);
+    const std::string login_ban_text = decode_system_message(login_sys.body).value().text;
+    require(login_ban_text.rfind("<SFO_CheatDetection>You have been banned for breaking the rules. Team killing in co-op.", 0) == 0 &&
+                login_ban_text.find("Remaining: 1w 5d 23h 59m 35s") != std::string::npos,
+            "banned PS2 login kicked immediately on ChannelInfo with remaining hours, minutes, and seconds: " + login_ban_text);
+}
+
+// 134on4 batch 3 (ONLINE.md §8.7): an original host's game through MGCL (class 3), every message as the decomp's
+// MGCLInitialize 0x002cf648 lays it out.
+// 134x2 (research/ORIGINAL_P2P_WIRE.md section 7): a port host that negotiated cap::OriginalWire hosts on the original
+// wire, so every joiner of its game gets ConnectInfo Type 2 (the port joiner then joins with OriginalLanTransport); a
+// port host without it keeps Type 1 for port joiners.
+void test_original_wire_port_host() {
+    Harness h;
+    h.connect(1, Platform::Pc);  // cap::All: with cap::OriginalWire
+    h.connect(2, Platform::Pc);
+    h.connect(3, Platform::Pc, cap::All & ~cap::OriginalWire);
+    h.connect(4, Platform::Pc, cap::All & ~cap::OriginalWire);
+    const char* names[] = {"", "OwHost", "OwJoin", "LtHost", "LtJoin"};
+    for (std::uint32_t c = 1; c <= 4; ++c)
+        require(h.create(c, h.begin(c), names[c], "pw") == status::Success && h.sign_in(c, names[c], "pw") == status::Success,
+                std::string("original wire: login ") + names[c]);
+    const auto w1 = h.host(1);
+    const Frame j = h.join(2, w1);
+    require(get_i32(j.body, kStatusOffset) == 0 && get_i32(j.body, 0x20) == kNetConnectionTypePeerToPeerUdp &&
+                get_i32(j.body, 0x24) == kNetAddressTypeExternal && get_i32(j.body, 0x3c) == kNetAddressTypeInternal &&
+                get_str(j.body, 0x40, 16) == "127.0.0.1",
+            "original wire: a port host with cap::OriginalWire gives its port joiner Type 2, {1, host} {2, host}");
+    const auto w3 = h.host(3);
+    const Frame k = h.join(4, w3);
+    require(get_i32(k.body, kStatusOffset) == 0 && get_i32(k.body, 0x20) != kNetConnectionTypePeerToPeerUdp,
+            "original wire: a port host without it keeps Type 1 for a port joiner");
+}
+
+void test_original_mgcl_host() {
+    // the RT layer: channel 3 both ways
+    {
+        RtSession rt(1);
+        std::vector<std::uint8_t> connect = {1, 8, 0x84, 1, 0, 0xab, 0x28, 0, 0};
+        connect.resize(9 + 64, 0);
+        (void)rt.feed(rt_message(rtmsg::ClientConnectTcp, connect));
+        std::vector<std::uint8_t> app = {3, 15};
+        app.resize(2 + msize::MgclCreateGameOnMeRequest, 0);
+        auto out = rt.feed(rt_message(rtmsg::ClientAppToServer, app));
+        require(out.medius.size() == 1 && out.medius[0].type == mid::MgclCreateGameOnMeRequest &&
+                    out.medius[0].body.size() == 0x1d4,
+                "channel 3 entry 15 is CreateGameOnMe");
+        const auto w = RtSession::from_server_frame(Frame{mid::MgclJoinGameRequest, std::vector<std::uint8_t>(0xb4, 0)});
+        require(w.size() == 3 + 2 + 0xb4 && w[0] == rtmsg::ServerApp && w[3] == 3 && w[4] == 9,
+                "the MGCL JoinGame request goes as channel 3, entry 9");
+    }
+    // 134on7: the NAT service probe and answer, byte for byte (func_0030EA40 / process_nat_resolution_timeslice
+    // 0x0030d610): 4 bytes with byte 2 0xe4 (0, 1, 3 unset) -> 6 bytes, the IPv4 in network order, the port big-endian.
+    {
+        const std::uint8_t probe[4] = {0x5a, 0x00, 0xe4, 0x7f};
+        const auto a = nat_service_answer(probe, 0x0A010192u /* 10.1.1.146 */, 3658);
+        require(a && (*a == std::array<std::uint8_t, 6>{10, 1, 1, 146, 0x0e, 0x4a}),
+                "the NAT answer: 0a 01 01 92 0e 4a for 10.1.1.146:3658");
+        const std::uint8_t heartbeat[4] = {0, 0, 0, 0xd4};
+        require(!nat_service_answer(heartbeat, 0x0A010192u, 3658), "the 0xd4 heartbeat gets no answer");
+        const std::uint8_t longer[5] = {0, 0, 0xe4, 0, 0};
+        require(!nat_service_answer(longer, 0x0A010192u, 3658), "only a 4-byte probe is answered");
+        require(!nat_service_answer(std::span<const std::uint8_t>(probe, 3), 0x0A010192u, 3658), "a 3-byte datagram is not");
+    }
+    // 134on7: without a NAT service the SessionBegin answer's first address stays type 1, which NetIResolveAddr
+    // 0x002e0f90 refuses (the PCSX2 run of 2026-11-01: 771 -> 772, then nothing, "Failed to create mission").
+    {
+        ServerConfig plain;
+        plain.original_port = 10075;
+        plain.port = 10080;
+        plain.public_ip = "10.0.0.5";
+        Harness h0(plain);
+        h0.connect_original(3);
+        std::vector<std::uint8_t> sb(0x38, 0);
+        put_str(sb, 0, 21, "1");
+        put_i32(sb, 0x20, 2);
+        h0.send(3, mid::MgclSessionBeginRequest, sb);
+        const Frame r0 = h0.take_one(3, mid::MgclSessionBeginResponse);
+        require(get_i32(r0.body, 0x1c) == 1, "nat_port 0: no NAT service address (type 1)");
+        Frame l0;
+        (void)original_login(h0, 4, "NoNat", &l0);
+        require(get_i32(l0.body, 0x44) == 1 && get_i32(l0.body, 0x58) == 10075,
+                "nat_port 0: the login's second NetAddress stays the server's (type 1)");
+    }
+    ServerConfig cfg;
+    cfg.original_port = 10075;
+    cfg.port = 10080;
+    cfg.public_ip = "10.0.0.5";
+    cfg.nat_port = 10076;
+    Harness h(cfg);
+    Frame login_a;
+    const std::string ka = original_login(h, 1, "HostA", &login_a);
+    // 134on8: the login answer (0xc4) against MediusUniqueCallbackAccountLoginResponseHandler 0x0046c9a0 /
+    // SFOLobby_Callback_AccountLogin 0x004475e0: status +18, the account id +1c, ConnectInfo +28 (Type 1, the MLS
+    // address {1, text, port} +2c, the NAT service +44 that MediusSetNatServiceAddress 0x00467d18 keeps: {3, the
+    // server's text, nat_port}, WorldID +5c, SessionKey +a0, AccessKey +b1).
+    {
+        const auto& b = login_a.body;
+        std::vector<std::uint8_t> want(0xc4, 0);
+        std::copy(b.begin(), b.begin() + 0x15, want.begin());
+        put_i32(want, 0x1c, get_i32(b, 0x1c));
+        put_i32(want, 0x20, 1);
+        put_i32(want, 0x28, 1);
+        put_i32(want, 0x2c, 1);
+        put_str(want, 0x30, 16, "10.0.0.5");
+        put_i32(want, 0x40, 10075);
+        put_i32(want, 0x44, 3);
+        put_str(want, 0x48, 16, "10.0.0.5");
+        put_i32(want, 0x58, 10076);
+        put_str(want, 0xa0, 17, ka);
+        std::copy(b.begin() + 0xb1, b.begin() + 0xc2, want.begin() + 0xb1);  // the AccessKey
+        require(b.size() == 0xc4 && get_i32(b, 0x1c) > 0 && get_str(b, 0xb1, 17).size() == 16 && b == want,
+                "AccountLoginResponse bytes: the NAT service 3 / 10.0.0.5 / 10076 as the second NetAddress (+44)");
+    }
+    original_move(h, 1, 2, ka);
+    std::uint32_t host_id = 0;
+    for (const auto& p : h.server.players())
+        if (p.name == "HostA") host_id = p.account_id;
+    require(host_id != 0, "the host is logged in");
+    // SFOMGCL_Connect_MAS 0x004449c0: a new RT connection; ServerSessionBegin (entry 3, 0x38)
+    h.connect_original(3);
+    std::vector<std::uint8_t> sb(0x38, 0);
+    put_str(sb, 0, 21, "1");
+    put_i32(sb, 0x18, 1);      // the LocationID (lobby +0x1f38)
+    put_i32(sb, 0x1c, 10411);  // KM_GetSoftwareID
+    put_i32(sb, 0x20, 2);
+    h.send(3, mid::MgclSessionBeginRequest, sb);
+    const Frame sbr = h.take_one(3, mid::MgclSessionBeginResponse);
+    const std::string mkey = get_str(sbr.body, 0x90, 17);
+    require(sbr.body.size() == 0xb4 && sbr.body[0x15] == 0 && get_i32(sbr.body, 0x18) == 1 && mkey.size() == 16,
+            "ServerSessionBeginResponse (entry 4): Confirmation +15 0, the MGCL SessionKey +90 (0x00445260)");
+    // 134on7: MGCLInitialize's entry-4 fields (Msg04): +18 Type, +1c / +20 / +30 the first NetAddress, which
+    // GlobalMediusTypeServerSessionBeginCallback 0x002cef90 keeps as the NAT service: type 3, the server's address
+    // text (process_nat_resolution_timeslice compares the answer's source with it), the NAT UDP port.
+    {
+        std::vector<std::uint8_t> want(0xb4, 0);
+        std::copy(sbr.body.begin(), sbr.body.begin() + 0x15, want.begin());  // the MessageID echo
+        put_i32(want, 0x18, 1);
+        put_i32(want, 0x1c, 3);
+        put_str(want, 0x20, 16, "10.0.0.5");
+        put_i32(want, 0x30, 10076);
+        put_i32(want, 0x34, 1);
+        put_str(want, 0x38, 16, "10.0.0.5");
+        put_i32(want, 0x48, 10075);
+        put_str(want, 0x90, 17, mkey);
+        std::copy(sbr.body.begin() + 0xa1, sbr.body.begin() + 0xb2, want.begin() + 0xa1);  // the AccessKey
+        require(get_str(sbr.body, 0, 21) == "1" && sbr.body == want,
+                "ServerSessionBeginResponse bytes: NAT service 3 / 10.0.0.5 / 10076 at +1c, the server at +34");
+    }
+    // ServerAuthentication (entry 1, 0x4c: TrustLevel +18, NetAddress +1c: type 1, IP +20, port +30)
+    std::vector<std::uint8_t> auth(0x4c, 0);
+    put_str(auth, 0, 21, "1");
+    put_i32(auth, 0x18, 1);
+    put_i32(auth, 0x1c, 1);
+    put_str(auth, 0x20, 16, "192.168.1.20");
+    put_i32(auth, 0x30, 2002);
+    h.send(3, mid::MgclAuthenticationRequest, auth);
+    const Frame ar = h.take_one(3, mid::MgclAuthenticationResponse);
+    require(ar.body.size() == 0xb4 && ar.body[0x15] == 0 && get_str(ar.body, 0x90, 17) == mkey &&
+                get_i32(ar.body, 0x18 + 4 + 0x14) == 10075,
+            "ServerAuthenticationResponse (entry 2): the ConnectInfo of the reconnect (0x00444e10)");
+    // MGCLDisconnect, then the reconnect's ServerReport (entry 0, 0x20: the MGCL key +0), no answer
+    h.server.on_disconnect(3);
+    h.connect_original(4);
+    std::vector<std::uint8_t> rep(0x20, 0);
+    put_str(rep, 0, 17, mkey);
+    rep[0x12] = 1;
+    rep[0x14] = 4;
+    h.send(4, mid::MgclServerReport, rep);
+    require(h.inbox[4].empty(), "ServerReport has no answer");
+    // SFOMGCL_CreateGameOnSelf 0x00444460: CreateGameOnMe (entry 15, 0x1d4)
+    auto create_on_me = [&](std::uint32_t c) {
+        std::vector<std::uint8_t> cg(0x1d4, 0);
+        put_str(cg, 0, 21, "1");
+        put_str(cg, 0x15, 64, "HostA\t4\t2\t1\t" + std::to_string(host_id));  // SFOLobby_CreateGame's "%s\t%d\t%d\t%d\t%d"
+        put_i32(cg, 0x55, static_cast<std::int32_t>(host_id));                 // GameStats: 00585e70 (creator, mission)
+        put_i32(cg, 0x55 + 4, 2);
+        put_i32(cg, 0x178, 10411);
+        put_i32(cg, 0x17c, 4);
+        put_i32(cg, 0x180, 1);
+        put_i32(cg, 0x1d0, 1);
+        h.send(c, mid::MgclCreateGameOnMeRequest, cg);
+        return h.take_one(c, mid::MgclCreateGameOnMeResponse);
+    };
+    const Frame cr = create_on_me(4);
+    const std::uint32_t world = static_cast<std::uint32_t>(get_i32(cr.body, 0x18));
+    require(cr.body.size() == 0x1c && cr.body[0x15] == 0 && world > 0 && h.server.games().count(world) &&
+                h.server.games().at(world).host_account == host_id && h.server.games().at(world).host_port == 2002,
+            "CreateGameOnMeResponse (entry 16): Confirmation 0, the MediusWorldID +18; the game is the host's");
+    // a PS2 joiner lists it, reads its info and joins (243 -> MGCL JoinGame to the host -> 36)
+    const std::string kb = original_login(h, 5, "JoinerB");
+    original_move(h, 5, 6, kb);
+    std::vector<std::uint8_t> gl = original_request(0x30, "1", kb);
+    h.send(6, mid::GameList, gl);
+    const auto list = h.take(6, mid::GameListResponse);
+    require(list.size() == 1 && static_cast<std::uint32_t>(get_i32(list[0].body, 0x1c)) == world &&
+                get_str(list[0].body, 0x20, 64) == "HostA\t4\t2\t1\t" + std::to_string(host_id),
+            "the game list shows the MGCL game");
+    std::vector<std::uint8_t> gi = original_request(0x2c, "1", kb);
+    put_i32(gi, 0x28, static_cast<std::int32_t>(world));
+    h.send(6, mid::GameInfo, gi);
+    const Frame info = h.take_one(6, mid::GameInfoResponse);
+    require(static_cast<std::uint32_t>(get_i32(info.body, 0x34)) == host_id && get_i32(info.body, 0x38) == 2 &&
+                get_i32(info.body, 0x184) == 1,
+            "GameInfo: the host's GameStats (+34 creator, +38 mission), world status 1 (open, 0x0044e430)");
+    auto join = [&](std::uint32_t c, const std::string& key) {
+        std::vector<std::uint8_t> j = original_request(0xc4, "1", key);
+        put_i32(j, 0x28, static_cast<std::int32_t>(world));
+        put_i32(j, 0x50, 2);
+        h.send(c, mid::JoinGameRequest, j);
+    };
+    join(6, kb);
+    require(h.take(6, mid::JoinGameResponse).empty(), "the joiner waits for the host");
+    const Frame ask = h.take_one(4, mid::MgclJoinGameRequest);
+    require(ask.body.size() == 0xb4 && static_cast<std::uint32_t>(get_i32(ask.body, 0x18 + 0x34)) == world &&
+                get_str(ask.body, 0x18 + 0x78, 17) == kb,
+            "MGCL JoinGame (entry 9, 0xb4): the joiner's ConnectInfo +18 (the world +4c, its SessionKey +90)");
+    std::vector<std::uint8_t> yes(0x68, 0);
+    put_str(yes, 0, 21, get_str(ask.body, 0, 21));  // Callback_ServerJoinGame 0x004451b0 echoes the MessageID
+    h.send(4, mid::MgclJoinGameResponse, yes);
+    const Frame jr = h.take_one(6, mid::JoinGameResponse);
+    require(jr.body.size() == 0xbc && get_i32(jr.body, 0x18) == 0 && get_i32(jr.body, 0x1c) == 2 &&
+                get_str(jr.body, 0x20 + 8, 16) == "127.0.0.1" && get_i32(jr.body, 0x20 + 4 + 0x14) == 2002,
+            "the host accepted: 36 with the host's address and its MGCL port");
+    // 134on8: the JoinGameResponse (0xbc) against SFOLobby_Callback_JoinGame 0x0044e280 (+0x20.. to lobby +0x1c50,
+    // the ConnectInfo Net_StartSessionSingleTry 0x0042a960 -> Net_ConnectGame 0x0042ab00 copies, 0x9c bytes) and
+    // NetIConnect 0x002e0118: Type 2 (peer-to-peer UDP, NetConnect_PeerToPeerUDP 0x002e0760), the host as
+    // {1 external, 2 internal} with the ServerAuthentication's port, the world +54, the joiner's SessionKey +98.
+    {
+        const auto& b = jr.body;
+        std::vector<std::uint8_t> want(0xbc, 0);
+        std::copy(b.begin(), b.begin() + 0x15, want.begin());
+        put_i32(want, 0x1c, 2);
+        put_i32(want, 0x20, 2);
+        put_i32(want, 0x24, 1);
+        put_str(want, 0x28, 16, "127.0.0.1");
+        put_i32(want, 0x38, 2002);
+        put_i32(want, 0x3c, 2);
+        put_str(want, 0x40, 16, "127.0.0.1");
+        put_i32(want, 0x50, 2002);
+        put_i32(want, 0x54, static_cast<std::int32_t>(world));
+        put_str(want, 0x98, 17, kb);
+        std::copy(b.begin() + 0xa9, b.begin() + 0xba, want.begin() + 0xa9);  // the AccessKey
+        require(b == want, "JoinGameResponse bytes: ConnectInfo Type 2, {1, host, 2002} {2, host, 2002}, the world");
+    }
+    // 134x1: a port joiner of the original host's game gets ConnectInfo Type 2 as well (the original wire is needed).
+    h.connect(9, Platform::Pc);
+    require(h.create(9, h.begin(9), "PortP", "pw") == status::Success && h.sign_in(9, "PortP", "pw") == status::Success,
+            "port joiner login");
+    h.send(9, mid::JoinGame, request::join_game("", world));
+    const Frame ask_p = h.take_one(4, mid::MgclJoinGameRequest);
+    std::vector<std::uint8_t> yes_p(0x68, 0);
+    put_str(yes_p, 0, 21, get_str(ask_p.body, 0, 21));
+    h.send(4, mid::MgclJoinGameResponse, yes_p);
+    const Frame pj = h.take_one(9, mid::JoinGameResponse);
+    require(get_i32(pj.body, 0x18) == 0 && get_i32(pj.body, 0x20) == 2 && get_i32(pj.body, 0x24) == 1 &&
+                get_i32(pj.body, 0x3c) == 2 && get_str(pj.body, 0x40, 16) == "127.0.0.1" && get_i32(pj.body, 0x50) == 2002,
+            "a port joiner of an original host: Type 2, {1, host, 2002} {2, host, 2002}");
+    require(read_connect_info(pj.body, 0x20).port == 2002, "the port client's reader still finds the host's port");
+    // the host refuses a second joiner (Confirmation nonzero)
+    const std::string kc = original_login(h, 7, "JoinerC");
+    original_move(h, 7, 8, kc);
+    join(8, kc);
+    const Frame ask2 = h.take_one(4, mid::MgclJoinGameRequest);
+    std::vector<std::uint8_t> no(0x68, 0);
+    put_str(no, 0, 21, get_str(ask2.body, 0, 21));
+    no[0x15] = 1;
+    h.send(4, mid::MgclJoinGameResponse, no);
+    require(get_i32(h.take_one(8, mid::JoinGameResponse).body, 0x18) == status::RequestDenied, "the host refused: -985");
+    // EndGameOnMe (entry 17, 0x1c: the world +18) -> entry 18 (0x16)
+    std::vector<std::uint8_t> end(0x1c, 0);
+    put_str(end, 0, 21, "1");
+    put_i32(end, 0x18, static_cast<std::int32_t>(world));
+    h.send(4, mid::MgclEndGameOnMeRequest, end);
+    const Frame er = h.take_one(4, mid::MgclEndGameOnMeResponse);
+    require(er.body.size() == 0x16 && er.body[0x15] == 0 && !h.server.games().count(world), "EndGameOnMe closes it");
+    // a second game; losing the MGCL connection closes it
+    const std::uint32_t world2 = static_cast<std::uint32_t>(get_i32(create_on_me(4).body, 0x18));
+    require(h.server.games().count(world2), "a second game");
+    h.server.on_disconnect(4);
+    require(!h.server.games().count(world2), "the host's MGCL connection closed: the game is gone");
+}
+
+// 134on6 (ONLINE.md §8.8): two original clients (two PCSX2 copies) in one lobby channel, then one hosts through MGCL
+// and the other joins. Each request is laid out as the decomp's API builds it (the helpers above). The two consoles
+// come from different addresses here as in the PCSX2 pair (each copy on its own host adapter).
+void test_original_two_clients() {
+    ServerConfig cfg;
+    cfg.original_port = 10075;
+    cfg.port = 10080;
+    cfg.public_ip = "10.0.0.5";
+    Harness h(cfg);
+    // both log in and make the MLS move
+    const std::string ka = original_login(h, 1, "AgentA");
+    original_move(h, 1, 2, ka);
+    const std::string kb = original_login(h, 11, "AgentB");
+    original_move(h, 11, 12, kb);
+    std::uint32_t id_a = 0, id_b = 0;
+    for (const auto& p : h.server.players()) {
+        if (p.name == "AgentA") id_a = p.account_id;
+        if (p.name == "AgentB") id_b = p.account_id;
+    }
+    require(id_a && id_b && id_a != id_b, "two original accounts are logged in");
+    // the main lobby channel: A's FindWorldByName finds none and A creates it (SFOLobby_CreateChannel 0x004524c0);
+    // B finds it by the same name and joins (SFOLobby_JoinChannel 0x00452050); each then moves its connection
+    auto find = [&](std::uint32_t c, const std::string& key, const std::string& name) {
+        std::vector<std::uint8_t> f = original_request(0x6c, "", key);
+        put_str(f, 0x26, 0x42, name);
+        put_i32(f, 0x68, 1);
+        h.send(c, mid::FindWorldByName, f);
+        return h.take(c, mid::FindWorldByNameResponse);
+    };
+    require(get_i32(find(2, ka, "MediusLobby_1").at(0).body, 0x18) == 1, "no channel yet");
+    std::vector<std::uint8_t> cc = original_request(0x94, "1", ka);
+    put_i32(cc, 0x28, 10411);
+    put_i32(cc, 0x2c, 64);
+    put_str(cc, 0x30, 64, "MediusLobby_1_0:");
+    h.send(2, mid::CreateGame, cc);
+    const std::int32_t lobby = get_i32(h.take_one(2, mid::CreateGameResponse).body, 0x1c);
+    auto join_channel = [&](std::uint32_t c, const std::string& key) {
+        std::vector<std::uint8_t> j = original_request(0x4c, "1", key);
+        put_i32(j, 0x28, lobby);
+        h.send(c, mid::JoinChannel, j);
+        return get_i32(h.take_one(c, mid::JoinChannelResponse).body, 0x18);
+    };
+    require(join_channel(2, ka) == 0, "A joins the lobby channel");
+    original_move(h, 2, 3, ka);
+    const auto rows = find(12, kb, "MediusLobby_1");
+    require(rows.size() == 1 && get_i32(rows[0].body, 0x44) == lobby, "B finds A's channel by name");
+    require(join_channel(12, kb) == 0, "B joins the same channel");
+    original_move(h, 12, 13, kb);
+    // the player list (004516e0: PlayerList 0x1c, the channel +0x18) from both sides
+    auto players = [&](std::uint32_t c) {
+        std::vector<std::uint8_t> pl(0x1c, 0);
+        put_str(pl, 0, 21, "1");
+        put_i32(pl, 0x18, lobby);
+        h.send(c, mid::PlayerList, pl);
+        std::set<std::string> names;
+        const auto list = h.take(c, mid::PlayerListResponse);
+        for (const auto& f : list) names.insert(get_str(f.body, 0x20, 32));
+        require(!list.empty() && list.back().body[0xcc] == 1, "the player list ends with EndOfList");
+        return names;
+    };
+    const std::set<std::string> both = {"AgentA", "AgentB"};
+    require(players(3) == both, "A's player list names A and B");
+    require(players(13) == both, "B's player list names A and B");
+    // chat both ways (MediusSendChatMessage, 0x70: +28 type 0, +30 text): ChatFwd (sender +1c, text +40)
+    auto chat = [&](std::uint32_t c, const std::string& key, const std::string& text) {
+        std::vector<std::uint8_t> m = original_request(0x70, "1", key);
+        put_str(m, 0x30, 64, text);
+        h.send(c, mid::ChatMessage, m);
+    };
+    chat(3, ka, "Hello from A");
+    auto fwd = h.take(13, mid::ChatFwdMessage);
+    require(fwd.size() == 1 && get_str(fwd[0].body, 0x1c, 32) == "AgentA" && get_str(fwd[0].body, 0x40, 64) == "Hello from A",
+            "B gets A's chat line");
+    chat(13, kb, "Hi A, this is B");
+    fwd = h.take(3, mid::ChatFwdMessage);
+    require(fwd.size() == 1 && get_str(fwd[0].body, 0x1c, 32) == "AgentB" && get_str(fwd[0].body, 0x40, 64) == "Hi A, this is B",
+            "A gets B's reply");
+    // A hosts through MGCL (SFOMGCL_Connect_MAS 0x004449c0): ServerSessionBegin, ServerAuthentication, the
+    // reconnect's ServerReport, then CreateGameOnMe (SFOMGCL_CreateGameOnSelf 0x00444460)
+    h.connect_original(4);
+    std::vector<std::uint8_t> sb(0x38, 0);
+    put_str(sb, 0, 21, "1");
+    put_i32(sb, 0x18, 1);
+    put_i32(sb, 0x1c, 10411);
+    put_i32(sb, 0x20, 2);
+    h.send(4, mid::MgclSessionBeginRequest, sb);
+    const std::string mkey = get_str(h.take_one(4, mid::MgclSessionBeginResponse).body, 0x90, 17);
+    std::vector<std::uint8_t> auth(0x4c, 0);
+    put_str(auth, 0, 21, "1");
+    put_i32(auth, 0x18, 1);
+    put_i32(auth, 0x1c, 1);
+    put_str(auth, 0x20, 16, "10.1.1.146");
+    put_i32(auth, 0x30, 2002);
+    h.send(4, mid::MgclAuthenticationRequest, auth);
+    require(h.take_one(4, mid::MgclAuthenticationResponse).body[0x15] == 0, "A's MGCL authentication");
+    h.server.on_disconnect(4);
+    h.connect_original(5);
+    std::vector<std::uint8_t> rep(0x20, 0);
+    put_str(rep, 0, 17, mkey);
+    h.send(5, mid::MgclServerReport, rep);
+    std::vector<std::uint8_t> cg(0x1d4, 0);
+    put_str(cg, 0, 21, "1");
+    const std::string game_name = "AgentA\t4\t0\t0\t" + std::to_string(id_a);  // TORONTO1 (mission 0), open filter
+    put_str(cg, 0x15, 64, game_name);
+    put_i32(cg, 0x55, static_cast<std::int32_t>(id_a));
+    put_i32(cg, 0x178, 10411);
+    put_i32(cg, 0x17c, 4);
+    put_i32(cg, 0x180, 1);
+    put_i32(cg, 0x1b8, 2);
+    put_str(cg, 0x1bc, 16, "10.1.1.146");
+    put_i32(cg, 0x1cc, 6771);
+    put_i32(cg, 0x1d0, 1);
+    h.send(5, mid::MgclCreateGameOnMeRequest, cg);
+    const Frame cr = h.take_one(5, mid::MgclCreateGameOnMeResponse);
+    const std::uint32_t world = static_cast<std::uint32_t>(get_i32(cr.body, 0x18));
+    require(cr.body[0x15] == 0 && h.server.games().count(world) && h.server.games().at(world).host_account == id_a,
+            "A's game exists, owned by A");
+    // B (still on its channel connection) lists it and joins: 243 -> MGCL JoinGame 9 to A -> A's 10 -> B's 36
+    h.send(13, mid::GameList, original_request(0x30, "1", kb));
+    const auto list = h.take(13, mid::GameListResponse);
+    require(list.size() == 1 && static_cast<std::uint32_t>(get_i32(list[0].body, 0x1c)) == world &&
+                get_str(list[0].body, 0x20, 64) == game_name,
+            "B's game list shows A's game");
+    std::vector<std::uint8_t> j = original_request(0xc4, "1", kb);
+    put_i32(j, 0x28, static_cast<std::int32_t>(world));
+    put_i32(j, 0x50, 2);
+    j[0x54] = 0xAA;
+    j[0x93] = 0xBB;
+    put_i32(j, 0x94, 1);
+    put_str(j, 0x98, 16, "98.121.232.151");
+    put_i32(j, 0xa8, 6417);
+    put_i32(j, 0xac, 2);
+    put_str(j, 0xb0, 16, "10.1.1.146");
+    put_i32(j, 0xc0, 6417);
+    h.send(13, mid::JoinGameRequest, j);
+    require(h.take(13, mid::JoinGameResponse).empty(), "B waits for A's answer");
+    // a third original (C) asks at the same time: each forwarded join carries its own MessageID token
+    const std::string kc = original_login(h, 21, "AgentC");
+    original_move(h, 21, 22, kc);
+    std::vector<std::uint8_t> jc = original_request(0xc4, "1", kc);
+    put_i32(jc, 0x28, static_cast<std::int32_t>(world));
+    put_i32(jc, 0x50, 2);
+    h.send(22, mid::JoinGameRequest, jc);
+    const auto asks = h.take(5, mid::MgclJoinGameRequest);
+    require(asks.size() == 2 && get_str(asks[0].body, 0x18 + 0x78, 17) == kb && get_str(asks[1].body, 0x18 + 0x78, 17) == kc &&
+                get_str(asks[0].body, 0, 21) != get_str(asks[1].body, 0, 21) &&
+                get_i32(asks[0].body, 0x18) == 2 && get_i32(asks[0].body, 0x1c) == 1 &&
+                get_i32(asks[0].body, 0x30) == 6417 && get_i32(asks[0].body, 0x34) == 2 &&
+                get_str(asks[0].body, 0x38, 16) == "10.1.1.146" && get_i32(asks[0].body, 0x48) == 6417 &&
+                asks[0].body[0x50] == 0xAA && asks[0].body[0x8f] == 0xBB,
+            "both joins reach A as MGCL JoinGame (entry 9), with Type 2 P2P ConnectInfo, LAN address, and RSA key");
+    // A answers C first (refused), then B (accepted): each answer reaches its own joiner
+    std::vector<std::uint8_t> no(0x68, 0);
+    put_str(no, 0, 21, get_str(asks[1].body, 0, 21));
+    no[0x15] = 1;
+    h.send(5, mid::MgclJoinGameResponse, no);
+    require(h.take(13, mid::JoinGameResponse).empty() &&
+                get_i32(h.take_one(22, mid::JoinGameResponse).body, 0x18) == status::RequestDenied,
+            "A's refusal goes to C only");
+    std::vector<std::uint8_t> yes(0x68, 0);
+    put_str(yes, 0, 21, get_str(asks[0].body, 0, 21));
+    yes[0x28] = 0xCC;
+    yes[0x67] = 0xDD;
+    h.send(5, mid::MgclJoinGameResponse, yes);
+    const Frame jr = h.take_one(13, mid::JoinGameResponse);
+    require(jr.body.size() == 0xbc && get_i32(jr.body, 0x18) == 0 && get_i32(jr.body, 0x1c) == 2 &&
+                get_i32(jr.body, 0x20 + 4 + 0x14) == 2002 && get_i32(jr.body, 0x3c) == 2 &&
+                get_str(jr.body, 0x40, 16) == "10.1.1.146" && get_i32(jr.body, 0x50) == 6771 &&
+                jr.body[0x58] == 0xCC && jr.body[0x97] == 0xDD,
+            "B's 36: success, peer to peer, A's external port, internal LAN address, and host RSA key");
+    const auto& g = h.server.games().at(world);
+    require(std::find(g.players.begin(), g.players.end(), id_b) != g.players.end(), "B is in A's game");
+    // If B fails to connect P2P and runs SFOLobby_ExitGame (UpdateUserState 2 then 1), B leaves A's game cleanly
+    std::vector<std::uint8_t> us2(0x18, 0);
+    put_str(us2, 0, 17, kb);
+    put_i32(us2, 0x14, 2);
+    h.send(13, mid::UpdateUserState, us2);
+    require(std::find(g.players.begin(), g.players.end(), id_b) == g.players.end() && g.players.size() == 1,
+            "UpdateUserState(2) removes B from A's game so no ghost player remains");
+    require(players(3).count("AgentA"), "A's lobby connection still answers the player list");
+}
+
+// PORT-ONLY (132on2g, ONLINE.md §6.15): the recent players (cap::Social, ext 0xF080 -> 0xF081) and the chat filter
+// (the server's default for every session; a port client's own choice, ext 0xF082).
+void test_recent_players_and_chat_filter() {
+    Harness h;
+    std::uint32_t gabe = 0, ps2 = 0;
+    h.connect(1, Platform::Pc);
+    h.connect_original(2);
+    h.connect(3, Platform::Switch);
+    h.create(1, h.begin(1), "Gabe", "pw");
+    h.create(2, h.begin(2), "Ps2Guy", "pw");
+    h.create(3, h.begin(3), "Nina", "pw");
+    require(h.sign_in(1, "Gabe", "pw", &gabe) == 0 && h.sign_in(2, "Ps2Guy", "pw", &ps2) == 0 &&
+                h.sign_in(3, "Nina", "pw") == 0,
+            "sign in");
+    auto chat_texts = [&](std::uint32_t c) {
+        std::vector<std::string> out;
+        for (const Frame& f : h.take(c, mid::ChatFwdMessage)) out.push_back(get_str(f.body, 0x40, 64));
+        return out;
+    };
+    // The filter: on by default for every session (the original's server-side filter); Nina turns hers off.
+    h.send(3, ext::ChatFilter, ExtWriter().u8(0).bytes());
+    h.send(1, mid::ChatMessage, request::chat("", "oh shit, a cockpit"));
+    require(chat_texts(2) == std::vector<std::string>{"oh ****, a cockpit"}, "the PS2 session gets the filtered text");
+    require(chat_texts(3) == std::vector<std::string>{"oh shit, a cockpit"}, "Nina chose no filter");
+    h.send(2, mid::TextFilter, request::text_filter("", "bastards", 0));
+    require(get_str(h.take_one(2, mid::TextFilterResponse).body, 0x15, 64) == "********", "TextFilter (152 -> 153) masks");
+    require(h.server.admin_command("filter off", "console").find("chat_filter=0") == 0, "filter off");
+    h.send(1, mid::ChatMessage, request::chat("", "shit"));
+    require(chat_texts(2) == std::vector<std::string>{"shit"}, "the server's default off");
+    require(h.server.admin_command("filter test what the fuck", "console") == "what the ****", "filter test");
+    h.server.admin_command("filter on", "console");
+    require(std::any_of(h.logs.begin(), h.logs.end(),
+                        [](const std::string& l) { return l.find("oh shit, a cockpit") != std::string::npos; }),
+            "the log keeps the raw text");
+
+    // The recent players: both sides of a game, newest first; the PS2 session never gets the list.
+    const std::uint32_t world = h.host(1);
+    require(get_i32(h.join(2, world).body, kStatusOffset) == 0, "the PS2 player joins");
+    h.inbox.clear();
+    h.send(1, ext::RecentPlayers, {});
+    const Frame list = h.take_one(1, ext::RecentPlayersList);
+    ExtReader r(list.body);
+    require(r.u16() == 1 && r.u32() == ps2 && r.str() == "Ps2Guy", "Gabe's recent player");
+    const auto platform = r.u8();
+    const auto online = r.u8();
+    r.u32();
+    require(r.ok() && online == 1 && static_cast<Platform>(platform) == Platform::Ps2,
+            "online; an original session is a PS2");
+    require(h.server.social().recent(ps2).size() == 1 && h.server.social().recent(ps2)[0].account == gabe,
+            "the PS2 player's recent list is kept (for the console)");
+    h.send(2, ext::RecentPlayers, {});
+    for (const Frame& f : h.inbox[2]) require(f.type < 0xF000, "a PS2 session got extension " + std::to_string(f.type));
+    h.connect(4, Platform::Pc, cap::All & ~cap::Social);
+    h.create(4, h.begin(4), "Old", "pw");
+    h.sign_in(4, "Old", "pw");
+    h.send(4, ext::RecentPlayers, {});
+    require(h.take(4, ext::RecentPlayersList).empty(), "no list without cap::Social");
+    require(h.server.admin_command("recent Gabe", "console").find("\n  Ps2Guy (world ") != std::string::npos,
+            "the console's recent");
+}
+
+// PORT-ONLY (132on2g, ONLINE_DEPLOY.md): the admin shutdown / restart: warnings, the due time, the closing.
+void test_lifecycle() {
+    Harness h;
+    h.connect(1, Platform::Pc);
+    h.connect_original(2);
+    h.create(1, h.begin(1), "Gabe", "pw");
+    h.create(2, h.begin(2), "Ps2Guy", "pw");
+    h.sign_in(1, "Gabe", "pw");
+    h.sign_in(2, "Ps2Guy", "pw");
+    h.inbox.clear();
+    require(h.server.admin_command("shutdown 60 maintenance", "console").rfind("shutdown in 60 s", 0) == 0, "shutdown 60");
+    auto n = h.notices(1);
+    require(n.size() == 1 && n[0].first == notice::Shutdown && n[0].second == "The server shuts down in 60 s: maintenance",
+            "the port player's notice");
+    auto ps2 = h.take(2, rt::SystemMessage);
+    require(ps2.size() == 1 && decode_system_message(ps2[0].body)->text ==
+                                   "<SFO_ServerMessage>The server shuts down in 60 s: maintenance",
+            "the PS2 player's server message (RT system message, 133on1)");
+    require(h.server.admin_command("status", "console").find("shutdown pending in 60 s: maintenance") != std::string::npos,
+            "status shows the pending shutdown");
+    h.now += 20;
+    h.server.tick();
+    require(h.notices(1).empty(), "no warning between the marks");
+    h.now += 11;
+    h.server.tick();
+    n = h.notices(1);
+    require(n.size() == 1 && n[0].second == "The server shuts down in 29 s: maintenance", "the 30 s mark");
+    require(h.server.lifecycle_due() == OmegaServer::Lifecycle::None, "not due yet");
+    require(h.server.admin_command("shutdown cancel", "console") == "cancelled" &&
+                h.server.lifecycle_pending() == OmegaServer::Lifecycle::None,
+            "cancel");
+    require(h.notices(1).back().second == "The server shutdown was cancelled.", "the cancel is announced");
+    h.server.admin_command("restart now", "console");
+    require(h.server.lifecycle_due() == OmegaServer::Lifecycle::Restart, "restart now: due");
+    const std::uint32_t world = h.host(1);
+    require(world != 0, "a game");
+    h.server.shutdown_sessions("The server is restarting now.");
+    require(h.closed.count(1) && h.closed.count(2) && h.server.games().empty() && h.server.players().empty(),
+            "every session closed, every game ended");
+    require(h.notices(1).back().second == "The server is restarting now.", "the goodbye");
+    require(h.server.lifecycle_pending() == OmegaServer::Lifecycle::None, "the stop is consumed");
+    require(h.server.admin_command("shutdown soon", "console").rfind("shutdown in 60 s", 0) == 0,
+            "a reason without a time: the default 60 s");
+}
+
+// PORT-ONLY (132on2g): the stores' durable writes and recovery, and the rotating log.
+void test_durable_files() {
+    const std::filesystem::path dir = std::filesystem::current_path() / "online_test_files";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto file = dir / "store.txt";
+    auto read = [](const std::filesystem::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        std::stringstream s;
+        s << in.rdbuf();
+        return s.str();
+    };
+    write_file_atomic(file, "good 1\n", 2, 0);
+    write_file_atomic(file, "good 2\n", 2, 0);
+    require(read(file) == "good 2\n" && read(backup_path(file, 1)) == "good 1\n" && !std::filesystem::exists(file.string() + ".tmp"),
+            "the write and its backup");
+    std::string loaded;
+    std::vector<std::string> log;
+    auto load = [&] {
+        const std::string text = read(file);
+        if (text.rfind("good", 0) != 0) throw std::runtime_error("malformed line 1");
+        loaded = text;
+    };
+    auto say = [&](const std::string& l) { log.push_back(l); };
+    // A torn save: the file is garbage, a .tmp is left behind.
+    { std::ofstream(file, std::ios::binary) << "\x01\x02garbage"; }
+    { std::ofstream(file.string() + ".tmp", std::ios::binary) << "half"; }
+    load_or_recover(file, 2, load, say, 1234);
+    require(loaded == "good 1\n" && read(file) == "good 1\n", "recovered from .bak.1");
+    require(std::filesystem::exists(file.string() + ".corrupt-1234") && !std::filesystem::exists(file.string() + ".tmp"),
+            "the bad file kept aside, the .tmp removed");
+    require(log.size() == 3 && log[2].find("recovered from") != std::string::npos, "each step logged");
+    // No good backup: the error stands and the file is left as it was.
+    { std::ofstream(file, std::ios::binary) << "bad"; }
+    std::filesystem::remove(backup_path(file, 1));
+    std::filesystem::remove(backup_path(file, 2));
+    bool threw = false;
+    try {
+        load_or_recover(file, 2, load, say, 1235);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    require(threw && read(file) == "bad" && !std::filesystem::exists(file.string() + ".corrupt-1235"), "no backup: refused");
+
+    // The log: rotated at the cap, `keep` files kept.
+    const auto log_path = dir / "server.log";
+    {
+        RotatingLog rl;
+        require(rl.open(log_path, 100, 2), "log open");
+        for (int i = 0; i < 12; ++i) rl.write_line(std::string(29, static_cast<char>('a' + i)));  // 30 bytes a line
+        require(rl.rotations() == 3 && rl.size() == 90, "rotated three times: " + std::to_string(rl.rotations()));
+    }
+    require(read(log_path) == std::string(29, 'j') + "\n" + std::string(29, 'k') + "\n" + std::string(29, 'l') + "\n" &&
+                read(RotatingLog::rotated_path(log_path, 1)).substr(0, 29) == std::string(29, 'g') &&
+                read(RotatingLog::rotated_path(log_path, 2)).substr(0, 29) == std::string(29, 'd') &&
+                !std::filesystem::exists(RotatingLog::rotated_path(log_path, 3)),
+            "the newest lines in the log, two older files");
+    {
+        RotatingLog rl;
+        rl.open(log_path, 0, 2);
+        for (int i = 0; i < 10; ++i) rl.write_line("unbounded");
+        require(rl.rotations() == 0, "log_max_bytes 0: never rotated");
+        // An operator (or a test script) reads the log while the server still writes it.
+        require(read(log_path).find("unbounded\n") != std::string::npos, "the open log is readable");
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// 132on2h (ONLINE.md §6.16): the anti-abuse limits: login attempts per address and per account name, the chat budget
+// (drop, tell, then disconnect a flooder), repeated flood disconnects blocking the address, the keys, `limits clear`,
+// the pruning, and an original (PS2-kind) session told only through the original wire.
+void test_anti_abuse() {
+    {
+        ServerConfig cfg;
+        const auto extra = parse_server_config(
+            "login_attempts_per_ip=7\nlogin_attempts_per_account=4\nchat_per_minute=12\nchat_burst=5\n"
+            "chat_per_minute_ip=50\nchat_flood_kick=2\nflood_block_after=4\nflood_window=5m\nflood_block=1h\n",
+            cfg);
+        require(extra.empty() && cfg.login_attempts_per_ip == 7 && cfg.login_attempts_per_account == 4 &&
+                    cfg.chat_per_minute == 12 && cfg.chat_burst == 5 && cfg.chat_per_minute_ip == 50 &&
+                    cfg.chat_flood_kick == 2 && cfg.flood_block_after == 4 && cfg.flood_window == 300 &&
+                    cfg.flood_block == 3600,
+                "the anti-abuse keys parse (durations too)");
+        const ServerConfig d;
+        require(d.login_attempts_per_ip == 30 && d.login_attempts_per_account == 10 && d.chat_per_minute == 30 &&
+                    d.chat_burst == 10 && d.chat_per_minute_ip == 120 && d.chat_flood_kick == 5 &&
+                    d.flood_block_after == 3 && d.flood_window == 600 && d.flood_block == 900,
+                "the anti-abuse defaults");
+    }
+    {  // login attempts per address (account creation counts too)
+        ServerConfig cfg;
+        cfg.login_attempts_per_ip = 4;
+        cfg.login_attempts_per_account = 0;
+        Harness h(cfg);
+        h.connect(1, Platform::Pc);
+        require(h.create(1, h.begin(1), "Gabe", "right") == status::Success, "created (attempt 1)");
+        for (int i = 0; i < 3; ++i) require(h.sign_in(1, "Gabe", "right") == status::Success, "attempts 2..4");
+        h.notices(1);
+        require(h.sign_in(1, "Gabe", "right") == status::PlayerNotPrivileged, "the fifth attempt in a minute is refused");
+        const auto n = h.notices(1);
+        require(!n.empty() && n.back().second.find("Too many login attempts") != std::string::npos, "the refusal's notice");
+        require(std::any_of(h.logs.begin(), h.logs.end(),
+                            [](const std::string& l) { return l.find("abuse: login 'Gabe' from 127.0.0.1 refused, over login_attempts_per_ip=4") == 0; }),
+                "the refusal is logged");
+        require(h.create(1, h.begin(1), "Other", "pw") == status::WMError && !h.accounts.find("Other"),
+                "account creation is refused too");
+        h.connect(2, Platform::Pc, cap::All, 0x0a000002);
+        require(h.create(2, h.begin(2), "Second", "pw") == status::Success && h.sign_in(2, "Second", "pw") == status::Success,
+                "another address creates and logs in");
+        h.server.on_disconnect(2);
+        h.now += 15;  // a quarter of a minute: one attempt back
+        require(h.sign_in(1, "Gabe", "right") == status::Success, "the budget refills");
+        require(h.sign_in(1, "Gabe", "right") == status::PlayerNotPrivileged, "but only by the rate");
+        require(h.server.admin_command("limits", "console").find("1 address block(s)") == std::string::npos &&
+                    h.server.admin_command("limits", "console").find("3 login attempt(s) refused") != std::string::npos,
+                "limits counts the refusals");
+        h.server.admin_command("limits clear", "console");
+        require(h.sign_in(1, "Gabe", "right") == status::Success, "limits clear empties the buckets");
+    }
+    {  // login attempts per account name, from many addresses
+        ServerConfig cfg;
+        cfg.login_attempts_per_ip = 0;
+        cfg.login_attempts_per_account = 3;
+        cfg.login_failures = 0;
+        Harness h(cfg);
+        h.connect(1, Platform::Pc);
+        require(h.create(1, h.begin(1), "Lian", "right") == status::Success, "created (not a login attempt)");
+        for (std::uint32_t c = 2; c <= 4; ++c) {
+            h.connect(c, Platform::Pc, cap::All, 0x0a000000 + c);
+            require(h.sign_in(c, "lian", c == 4 ? "right" : "guess") ==
+                        (c == 4 ? status::Success : status::InvalidPassword),
+                    "attempts 1..3 from three addresses");
+        }
+        h.connect(5, Platform::Pc, cap::All, 0x0a000005);
+        h.server.on_disconnect(4);
+        require(h.sign_in(5, "LIAN", "right") == status::PlayerNotPrivileged, "the fourth on that name is refused (any case)");
+        require(h.sign_in(5, "Nobody", "x") == status::AccountNotFound, "other names are not affected");
+        h.now += 61;
+        h.server.tick();  // the pruning forgets the refilled buckets
+        h.connect(6, Platform::Pc, cap::All, 0x0a000006);
+        require(h.sign_in(6, "Lian", "right") == status::Success, "a minute later");
+    }
+    {  // chat: dropped past the budget, the sender told; chat_flood_kick drops a minute disconnect it
+        ServerConfig cfg;
+        cfg.chat_per_minute = 6;
+        cfg.chat_burst = 3;
+        cfg.chat_per_minute_ip = 0;
+        cfg.chat_flood_kick = 2;
+        cfg.flood_block_after = 0;
+        Harness h(cfg);
+        h.connect(1, Platform::Pc);
+        h.create(1, h.begin(1), "Spam", "pw");
+        require(h.sign_in(1, "Spam", "pw") == status::Success, "sender");
+        h.connect_original(2);
+        h.create(2, h.begin(2), "Ps2Reader", "pw");
+        require(h.sign_in(2, "Ps2Reader", "pw") == status::Success, "an original reader");
+        h.inbox.clear();
+        for (int i = 0; i < 4; ++i) h.send(1, mid::ChatMessage, request::chat("", "msg " + std::to_string(i)));
+        require(h.take(2, mid::ChatFwdMessage).size() == 3, "the burst is delivered, the fourth dropped");
+        auto n = h.notices(1);
+        require(n.size() == 1 && n[0].first == notice::Info && n[0].second.find("too fast") != std::string::npos,
+                "the sender is told (an ext::Notice for a port session)");
+        h.now += 10;  // one message's worth
+        h.send(1, mid::ChatMessage, request::chat("", "later"));
+        require(h.take(2, mid::ChatFwdMessage).size() == 1 && !h.closed.count(1), "the budget refills");
+        h.send(1, mid::ChatMessage, request::chat("", "again"));
+        require(h.take(2, mid::ChatFwdMessage).empty() && h.closed.count(1), "the second drop in a minute disconnects");
+        n = h.notices(1);
+        require(!n.empty() && n.back().first == notice::Kicked, "with a Kicked notice");
+        require(std::any_of(h.logs.begin(), h.logs.end(),
+                            [](const std::string& l) { return l.find("abuse: Spam (127.0.0.1) disconnected for chat flooding") == 0; }),
+                "the kick is logged");
+    }
+    {  // an original sender is told through a private ChatFwd from omega_server and gets no extension frame
+        ServerConfig cfg;
+        cfg.chat_per_minute = 60;
+        cfg.chat_burst = 2;
+        cfg.chat_flood_kick = 0;
+        Harness h(cfg);
+        h.connect_original(1);
+        h.create(1, h.begin(1), "Ps2Spam", "pw");
+        require(h.sign_in(1, "Ps2Spam", "pw") == status::Success, "an original sender");
+        h.connect(2, Platform::Pc);
+        h.create(2, h.begin(2), "Reader", "pw");
+        require(h.sign_in(2, "Reader", "pw") == status::Success, "a reader");
+        h.inbox.clear();
+        for (int i = 0; i < 5; ++i) h.send(1, mid::ChatMessage, request::chat("", "x" + std::to_string(i)));
+        require(h.take(2, mid::ChatFwdMessage).size() == 2 && !h.closed.count(1), "two delivered; no kick when chat_flood_kick=0");
+        const auto own = h.take(1, rt::SystemMessage);
+        require(own.size() == 3 && sysmsg::event(0, decode_system_message(own[0].body)->text).type == 10,
+                "each drop is told as a server message (RT system message, NETMESS 10; 133on1)");
+        for (const auto& f : h.inbox[1]) require(f.type < 0xF000, "no extension frame reaches an original session");
+    }
+    {  // flood disconnects: flood_block_after of them within flood_window block the address for flood_block
+        ServerConfig cfg;
+        cfg.message_rate = 10;
+        cfg.message_burst = 10;
+        cfg.flood_block_after = 2;
+        cfg.flood_window = 1200;
+        cfg.flood_block = 900;
+        Harness h(cfg);
+        const std::uint32_t ip = 0x0a000007;
+        for (std::uint32_t c = 1; c <= 2; ++c) {
+            h.connect(c, Platform::Pc, cap::All, ip);
+            for (int i = 0; i < 15; ++i) h.send(c, mid::SessionBegin, request::session_begin("sb"));
+            require(h.closed.count(c), "a frame flood closes the connection");
+        }
+        require(std::any_of(h.logs.begin(), h.logs.end(),
+                            [](const std::string& l) { return l.find("abuse: 10.0.0.7 blocked for 900 s after 2 flood disconnects") == 0; }),
+                "the block is logged");
+        h.server.on_connect(3, ip, ClientKind::Port);
+        require(h.closed.count(3), "a blocked address is closed at once");
+        h.server.on_connect(4, 0x0a000008, ClientKind::Port);
+        require(!h.closed.count(4), "other addresses connect");
+        const std::string limits = h.server.admin_command("limits", "console");
+        require(limits.find("blocked: 10.0.0.7 for 900 s (2 flood disconnect(s))") != std::string::npos &&
+                    limits.find("1 address block(s), 1 connection(s) from blocked addresses") != std::string::npos,
+                "limits lists the block");
+        require(h.server.admin_command("status", "console").find("abuse: 1 blocked address(es)") != std::string::npos,
+                "status counts it");
+        h.now += 901;
+        h.server.on_connect(5, ip, ClientKind::Port);
+        require(!h.closed.count(5), "the block expires");
+        h.server.tick();
+        require(h.server.admin_command("limits", "console").find("10.0.0.7") != std::string::npos,
+                "the flood record stays while within flood_window ...");
+        h.now += 600;
+        h.server.tick();
+        require(h.server.admin_command("limits", "console").find("10.0.0.7") == std::string::npos, "... then is pruned");
+        h.connect(6, Platform::Pc, cap::All, 0x0a000009);
+        for (int i = 0; i < 15; ++i) h.send(6, mid::SessionBegin, request::session_begin("sb"));
+        h.connect(7, Platform::Pc, cap::All, 0x0a000009);
+        for (int i = 0; i < 15; ++i) h.send(7, mid::SessionBegin, request::session_begin("sb"));
+        h.server.admin_command("limits clear", "console");
+        h.server.on_connect(8, 0x0a000009, ClientKind::Port);
+        require(!h.closed.count(8), "limits clear lifts a block");
+    }
+}
+
+// 132on2h: the password work on a runner (omega_server_main's worker pool): the answer waits for it, a second
+// request meanwhile is refused, a connection gone meanwhile gets nothing, a name taken meanwhile is refused.
+void test_password_workers() {
+    Harness h;
+    std::vector<std::pair<OmegaServer::PasswordWork, OmegaServer::PasswordDone>> jobs;
+    h.server.set_hash_runner([&](OmegaServer::PasswordWork w, OmegaServer::PasswordDone d) { jobs.emplace_back(std::move(w), std::move(d)); });
+    auto run_job = [&](std::size_t i) {
+        auto job = std::move(jobs.at(i));
+        jobs.erase(jobs.begin() + static_cast<std::ptrdiff_t>(i));
+        job.second(job.first());
+    };
+    auto policies = [&](std::uint32_t c, const std::string& key) {
+        h.send(c, mid::GetPolicy, request::policy(key, false));
+        h.send(c, mid::GetPolicy, request::policy(key, true));
+        h.take(c, mid::GetPolicyResponse);
+    };
+    h.connect(1, Platform::Pc);
+    const std::string key = h.begin(1);
+    h.send(1, mid::AccountRegistration, request::registration(key, "Async", "pw-async"));
+    require(jobs.size() == 1 && h.take(1, mid::AccountRegistrationResponse).empty() && h.server.password_jobs_pending() == 1,
+            "the account creation's answer waits for its password work");
+    h.send(1, mid::AccountLogin, request::login(key, "Async", "pw-async"));
+    require(get_i32(h.take_one(1, mid::AccountLoginResponse).body, kStatusOffset) == status::PlayerNotPrivileged && jobs.size() == 1,
+            "a second password request of the connection meanwhile is refused at once");
+    run_job(0);
+    require(get_i32(h.take_one(1, mid::AccountRegistrationResponse).body, kStatusOffset) == status::Success &&
+                h.accounts.find("Async") && h.server.password_jobs_pending() == 0,
+            "created when the work is done");
+    policies(1, key);
+    h.send(1, mid::AccountLogin, request::login(key, "Async", "pw-async"));
+    require(jobs.size() == 1 && h.take(1, mid::AccountLoginResponse).empty(), "the login waits too");
+    h.server.on_disconnect(1);
+    run_job(0);
+    require(h.take(1, mid::AccountLoginResponse).empty() && h.server.password_jobs_pending() == 0 &&
+                h.server.admin_command("players", "console").find("Async") == std::string::npos,
+            "a connection gone meanwhile gets no answer and is not logged in");
+    h.connect(2, Platform::Pc);
+    const std::string key2 = h.begin(2);
+    policies(2, key2);
+    h.send(2, mid::AccountLogin, request::login(key2, "Async", "wrong"));
+    run_job(0);
+    require(get_i32(h.take_one(2, mid::AccountLoginResponse).body, kStatusOffset) == status::InvalidPassword, "a wrong password");
+    h.send(2, mid::AccountLogin, request::login(key2, "async", "pw-async"));
+    run_job(0);
+    require(get_i32(h.take_one(2, mid::AccountLoginResponse).body, kStatusOffset) == status::Success, "the right one");
+    h.connect(3, Platform::Pc, cap::All, 0x0a000003);
+    h.connect(4, Platform::Pc, cap::All, 0x0a000004);
+    h.send(3, mid::AccountRegistration, request::registration(h.begin(3), "Twin", "pw-twin"));
+    h.send(4, mid::AccountRegistration, request::registration(h.begin(4), "TWIN", "pw-twin"));
+    require(jobs.size() == 2, "two creations of one name at once");
+    run_job(0);
+    run_job(0);
+    require(get_i32(h.take_one(3, mid::AccountRegistrationResponse).body, kStatusOffset) == status::Success &&
+                get_i32(h.take_one(4, mid::AccountRegistrationResponse).body, kStatusOffset) == status::AccountAlreadyExists,
+            "the name taken while the second digest was computed is refused");
+    require(h.server.admin_command("status", "console").find("password work (PBKDF2): 6 job(s) since the start, 0 pending (worker threads)") !=
+                std::string::npos,
+            "status counts the password work");
+}
+
+void test_discord_and_mission_decode() {
+    require(online_mission_name(0) == "Carthage 1" && online_mission_name(1) == "Carthage 2" &&
+                online_mission_name(2) == "Carthage 3" && online_mission_name(3) == "Belarus 1" &&
+                online_mission_name(4) == "Belarus 2" && online_mission_name(5) == "Yemen 2" &&
+                online_mission_name(8) == "Ukraine" && online_mission_name(9) == "Italy" &&
+                online_mission_name(10) == "Kyrgyzstan" && online_mission_name(11) == "Yemen 1" &&
+                online_mission_name(17) == "Training Center" && online_mission_name(99) == "Unknown Mission",
+            "online_mission_name maps 0..17");
+    require(online_filter_name(0) == "None" && online_filter_name(1) == "Contacts Only" &&
+                online_filter_name(2) == "Cell Only" && online_filter_name(4) == "Fair Connection" &&
+                online_filter_name(5) == "None",
+            "online_filter_name maps 0..4");
+    require(format_game_display("Gabe\t4\t3\t2\t100") == "Gabe - Belarus 1 (Cell Only)",
+            "format_game_display decodes PS2 tab-delimited game name with regular dash");
+    require(OmegaServer::location_name(1) == "USA" && OmegaServer::location_name(2) == "EUROPE" &&
+                OmegaServer::location_name(3) == "ASIA" &&
+                OmegaServer::location_name(4) == "USA (CHEATS ALLOWED)" &&
+                OmegaServer::location_name(5) == "EUROPE (CHEATS ALLOWED)" &&
+                OmegaServer::location_name(6) == "ASIA (CHEATS ALLOWED)",
+            "location_name maps all 6 regions");
+
+    Harness h;
+    struct Event {
+        std::uint32_t world_id = 0;
+        OmegaServer::DiscordAction action{};
+        std::string url;
+        std::string payload;
+    };
+    std::vector<Event> events;
+    h.server.set_discord_notify([&](std::uint32_t world_id, OmegaServer::DiscordAction action,
+                                    const std::string& url, const std::string& payload) -> std::string {
+        events.push_back({world_id, action, url, payload});
+        return "queued";
+    });
+    require(h.server.admin_command("discord set https://example.com/bad", "console").find("discord:") != std::string::npos,
+            "rejects non-Discord webhook URL");
+    const std::string hook = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz0123456789";
+    require(h.server.admin_command("discord set " + hook, "console").find("saved") != std::string::npos,
+            "accepts valid Discord webhook URL");
+    require(h.server.admin_command("discord test", "web:Daniel").find("sent") != std::string::npos &&
+                events.size() == 1 && events[0].action == OmegaServer::DiscordAction::Test && events[0].world_id == 0 &&
+                events[0].payload.find("\"username\":\"Omega Server\"") != std::string::npos &&
+                events[0].payload.find("\xF0\x9F\x9F\xA2 Syphon Filter: The Omega Strain (NTSC-U/C) (Test)") != std::string::npos &&
+                events[0].payload.find("\"description\":\"Mission: Carthage 3\"") != std::string::npos &&
+                events[0].payload.find("Server Region") != std::string::npos &&
+                events[0].payload.find("Join Filter") != std::string::npos &&
+                events[0].payload.find("Max Agents") != std::string::npos &&
+                events[0].payload.find("PS2 / PCSX2 / PS3") != std::string::npos &&
+                events[0].payload.find("Cobra: **Daniel** - T4") != std::string::npos &&
+                events[0].payload.find("Agency Cell") == std::string::npos &&
+                events[0].payload.find("web:Daniel") == std::string::npos &&
+                events[0].payload.find("\xE2\x80\x94") == std::string::npos,
+            "discord test queues a test payload with Cobra codename, T4 rank, and no em-dash");
+    require(h.server.admin_command("discord test full pal 4 2", "web:Daniel").find("sent") != std::string::npos &&
+                events.size() == 2 &&
+                events[1].payload.find("Syphon Filter: The Omega Strain (PAL) (Test)") != std::string::npos &&
+                events[1].payload.find("Mission: Belarus 2") != std::string::npos &&
+                events[1].payload.find("\"name\":\"Agency Cell\",\"value\":\"IPCA\"") != std::string::npos &&
+                events[1].payload.find("Cobra: **Daniel** - T4\\nPython: **Lian** - O3\\nViper: **Gabe** - C6\\nDragon: **Teresa** - R3") != std::string::npos,
+            "discord test with Cell Only filter includes Agency Cell and all 4 slot codenames");
+    events.clear();
+
+    h.connect(1, Platform::Pc);
+    h.connect(2, Platform::Pc);
+    h.create(1, h.begin(1), "Gabe", "pw");
+    h.create(2, h.begin(2), "Lian", "pw");
+    require(h.sign_in(1, "Gabe", "pw") == 0 && h.sign_in(2, "Lian", "pw") == 0, "sign in for Discord lifecycle");
+    std::vector<std::uint8_t> pick(0x2c, 0);
+    put_i32(pick, 0x28, 5);
+    h.send(1, mid::PickLocation, pick);
+    require(get_i32(h.take_one(1, mid::PickLocationResponse).body, kStatusOffset) == status::Success, "pick region 5");
+    h.send(2, mid::PickLocation, pick);
+    require(get_i32(h.take_one(2, mid::PickLocationResponse).body, kStatusOffset) == status::Success, "pick region 5");
+
+    // Host a 2-player game (max_players=2) to verify Open -> Full (in Loadout) -> In Progress -> Ended:
+    const std::uint32_t wid = h.host(1, "Gabe\t2\t5\t0\t1");
+    require(events.size() == 1 && events[0].world_id == wid &&
+                events[0].action == OmegaServer::DiscordAction::Create &&
+                events[0].payload.find("Mission: Yemen 2") != std::string::npos &&
+                events[0].payload.find("EUROPE (CHEATS ALLOWED)") != std::string::npos &&
+                events[0].payload.find("Open to join") != std::string::npos &&
+                events[0].payload.find("\"name\":\"Max Agents\",\"value\":\"2\"") != std::string::npos,
+            "CreateGame emits DiscordAction::Create with Open to join and Max Agents 2");
+    require(get_i32(h.join(2, wid).body, kStatusOffset) == status::Success, "Lian joins 2-player game");
+    require(events.size() == 2 && events[1].world_id == wid &&
+                events[1].action == OmegaServer::DiscordAction::Update &&
+                events[1].payload.find("Full") != std::string::npos &&
+                events[1].payload.find("In Progress") == std::string::npos &&
+                events[1].payload.find("Players (2/2)") != std::string::npos &&
+                events[1].payload.find("Cobra: **Gabe** - R1\\nPython: **Lian** - R1") != std::string::npos,
+            "Filling the room in loadout emits Full (not In Progress) and groups Cobra + Python slots");
+    // Host starts the mission and reports WorldStatus = kWorldClosed:
+    WorldReportFields wr;
+    wr.world = static_cast<std::int32_t>(wid);
+    wr.player_count = 2;
+    wr.world_status = kWorldClosed;
+    h.send(1, mid::WorldReport, request::world_report("", wr));
+    require(events.size() == 3 && events[2].world_id == wid &&
+                events[2].action == OmegaServer::DiscordAction::Update &&
+                events[2].payload.find("In Progress") != std::string::npos,
+            "WorldReport transitions the full loadout room to In Progress");
+    h.send(1, ext::LeaveGame, {});
+    h.send(2, ext::LeaveGame, {});
+    require(events.size() >= 4 && events.back().world_id == wid &&
+                events.back().action == OmegaServer::DiscordAction::End &&
+                events.back().payload.find("Ended") != std::string::npos &&
+                events.back().payload.find("Session Time") != std::string::npos,
+            "Closing the game emits DiscordAction::End with Ended badge and Session Time");
+    events.clear();
+    h.server.on_disconnect(1);
+    h.server.on_disconnect(2);
+
+    // Original PS2 MGCL host: a full 2/2 room in EQSETUP sends WorldReport with kWorldClosed because
+    // SFOLibInit_AllowPlayer 0042b770 returns 0 when player_count >= max_players. Verify that the server probes
+    // D_005723F8..D_00572400 via RT CheatQuery (0x1d) and keeps the room in Full (not In Progress) until the host
+    // actually sets D_005723F8 or D_00572400.
+    h.server.on_connect(10, 0x0a00000au, ClientKind::Original);
+    h.server.on_connect(11, 0x0a00000bu, ClientKind::Original);
+    h.send(10, mid::SessionBegin, request::session_begin("10"));
+    const std::string k10 = get_str(h.take_one(10, mid::SessionBeginResponse).body, kSessionKeyOffset, kSessionKeyLength);
+    h.send(10, mid::GetPolicy, request::policy(k10, false));
+    h.take(10, mid::GetPolicyResponse);
+    h.send(10, mid::AccountLogin, request::login(k10, "Gabe", "pw"));
+    require(get_i32(h.take_one(10, mid::AccountLoginResponse).body, kStatusOffset) == status::Success, "PS2 host login");
+    h.send(11, mid::SessionBegin, request::session_begin("11"));
+    const std::string k11 = get_str(h.take_one(11, mid::SessionBeginResponse).body, kSessionKeyOffset, kSessionKeyLength);
+    h.send(11, mid::GetPolicy, request::policy(k11, false));
+    h.take(11, mid::GetPolicyResponse);
+    h.send(11, mid::AccountLogin, request::login(k11, "Lian", "pw"));
+    require(get_i32(h.take_one(11, mid::AccountLoginResponse).body, kStatusOffset) == status::Success, "PS2 joiner login");
+
+    h.server.on_connect(12, 0x0a00000au, ClientKind::Original);
+    std::vector<std::uint8_t> sb_mgcl(msize::MgclSessionBeginRequest, 0);
+    put_i32(sb_mgcl, 0x18, 2);
+    put_i32(sb_mgcl, 0x1c, 10414);  // PAL SCES-52033
+    h.send(12, mid::MgclSessionBeginRequest, sb_mgcl);
+    const std::string mgcl_key = get_str(h.take_one(12, mid::MgclSessionBeginResponse).body, 0x90, 17);
+    std::vector<std::uint8_t> cg_mgcl(msize::MgclCreateGameOnMeRequest, 0);
+    put_str(cg_mgcl, 0x15, 64, "Gabe\t2\t5\t0\t1");
+    put_i32(cg_mgcl, 0x178, 10414);
+    put_i32(cg_mgcl, 0x17c, 2);
+    put_str(cg_mgcl, 0x194, 17, mgcl_key);
+    h.send(12, mid::MgclCreateGameOnMeRequest, cg_mgcl);
+    const std::uint32_t wid_ps2 = static_cast<std::uint32_t>(get_i32(h.take_one(12, mid::MgclCreateGameOnMeResponse).body, 0x18));
+    h.send(11, mid::JoinGame, request::join_game(k11, wid_ps2));
+    const std::string jtok = get_str(h.take_one(12, mid::MgclJoinGameRequest).body, 0, kMessageIdLength);
+    std::vector<std::uint8_t> jresp(msize::MgclJoinGameResponse, 0);
+    put_str(jresp, 0, kMessageIdLength, jtok);
+    jresp[0x15] = 0;
+    h.send(12, mid::MgclJoinGameResponse, jresp);
+    h.take_one(11, mid::JoinGameResponse);
+    require(events.size() == 2 && events[1].payload.find("Full") != std::string::npos &&
+                events[1].payload.find("In Progress") == std::string::npos,
+            "2/2 PS2 MGCL room in loadout shows Full");
+    WorldReportFields wr_ps2;
+    wr_ps2.world = static_cast<std::int32_t>(wid_ps2);
+    wr_ps2.player_count = 2;
+    wr_ps2.world_status = kWorldClosed;
+    h.send(10, mid::WorldReport, request::world_report(k10, wr_ps2));
+    const auto probe = h.take_one(10, rt::CheatQuery);
+    require(probe.body.size() == 13 && static_cast<std::uint32_t>(get_i32(probe.body, 5)) == 0x0057D668u,
+            "server probes PAL D_005723F8..D_00572400 over RT CheatQuery (0x1d)");
+    std::vector<std::uint8_t> probe_reply(13 + 9, 0);
+    put_i32(probe_reply, 1, static_cast<std::int32_t>(wid_ps2));
+    put_i32(probe_reply, 5, static_cast<std::int32_t>(0x0057D668u));
+    put_i32(probe_reply, 9, 9);
+    h.send(10, rt::CheatQuery, probe_reply);
+    require(!h.server.games().at(wid_ps2).in_progress, "zero admission flags keep PS2 room in Full Loadout state");
+    probe_reply[13 + 8] = 1;  // D_00572400 = 1 (mission launched)
+    h.send(10, rt::CheatQuery, probe_reply);
+    require(h.server.games().at(wid_ps2).in_progress &&
+                events.back().payload.find("In Progress") != std::string::npos,
+            "non-zero admission flag transitions PS2 room to In Progress");
+
+    // In-match & Loadout HUD chat injection: send_match_chat immediately pokes the bottom-left scrolling colored
+    // overlay (0x01FF8000 code + 0x01FF8300..0x01FF8540 slots + PAL vtables 0x004E95CC/0x004E963C) via RT MemoryPoke
+    // (0x1e), and also queries PAL g_Hud (0x004F1CA4) via RT CheatQuery (0x1d) for cInfoBar fallback.
+    require(h.server.send_match_chat(wid_ps2, "Lian", "Cover me at the vault"), "send_match_chat succeeds");
+    const auto overlay_pokes = h.take(10, rt::MemoryPoke);
+    require(overlay_pokes.size() == 9 &&
+                static_cast<std::uint32_t>(get_i32(overlay_pokes[0].body, 0)) == 0x01FF8000u &&
+                static_cast<std::uint32_t>(get_i32(overlay_pokes[1].body, 0)) == 0x01FF8300u &&
+                get_str(overlay_pokes[1].body, 8 + 0x30, 0x90) == "Lian : \x12" "Cover me at the vault" &&
+                static_cast<std::uint32_t>(get_i32(overlay_pokes[6].body, 0)) == 0x004E95CCu,
+            "send_match_chat immediately pokes PS2 bottom-left scrolling colored chat overlay");
+    const auto hud_q = h.take_one(10, rt::CheatQuery);
+    require(hud_q.body.size() == 13 && static_cast<std::uint32_t>(get_i32(hud_q.body, 1)) == 0x48554400u &&
+                static_cast<std::uint32_t>(get_i32(hud_q.body, 5)) == 0x004F1CA4u,
+            "send_match_chat queries PAL g_Hud pointer");
+    std::vector<std::uint8_t> hud_reply(13 + 4, 0);
+    put_i32(hud_reply, 1, static_cast<std::int32_t>(0x48554400u));
+    put_i32(hud_reply, 5, static_cast<std::int32_t>(0x004F1CA4u));
+    put_i32(hud_reply, 9, 4);
+    put_i32(hud_reply, 13, 0x00800000);  // valid EE heap cHud*
+    h.send(10, rt::CheatQuery, hud_reply);
+    const auto hud_poke = h.take_one(10, rt::MemoryPoke);
+    require(hud_poke.body.size() == 8 + 0x9C &&
+                static_cast<std::uint32_t>(get_i32(hud_poke.body, 0)) == 0x00800100u &&
+                get_i32(hud_poke.body, 4) == 0x9C &&
+                get_str(hud_poke.body, 8, 0x80) == "Lian : Cover me at the vault" &&
+                hud_poke.body[8 + 0x90] == 10 && hud_poke.body[8 + 0x91] == 1,
+            "valid g_Hud pointer triggers RT MemoryPoke (0x1e) into cInfoBar slot 0");
+
+    // Hardware probe (0x48575031 D-Cache coherency + 0x48575032 ROMVER): distinguishes Real PS2, PCSX2, and PS3.
+    auto send_hw_probe_reply = [&](std::uint32_t conn_id, std::uint32_t cached_read_val, const char* romver14) {
+        std::vector<std::uint8_t> r1(13 + 4, 0);
+        put_i32(r1, 1, static_cast<std::int32_t>(0x48575031u));
+        put_i32(r1, 5, static_cast<std::int32_t>(0x01FF82E0u));
+        put_i32(r1, 9, 4);
+        put_i32(r1, 13, static_cast<std::int32_t>(cached_read_val));
+        h.send(conn_id, rt::CheatQuery, r1);
+        std::vector<std::uint8_t> r2(13 + 14, 0);
+        put_i32(r2, 1, static_cast<std::int32_t>(0x48575032u));
+        put_i32(r2, 5, static_cast<std::int32_t>(0x1FC7FF52u));
+        put_i32(r2, 9, 14);
+        std::memcpy(r2.data() + 13, romver14, 14);
+        h.send(conn_id, rt::CheatQuery, r2);
+    };
+    auto os_of_conn = [&](std::uint32_t cid) {
+        for (const auto& p : h.server.players())
+            if (p.conn == cid) return p.os;
+        return std::string{};
+    };
+    send_hw_probe_reply(10, 0x50435358u, "0160AC20020207");
+    require(os_of_conn(10) == "pcsx2", "coherent D-Cache + 0160 ROMVER detected as pcsx2");
+    send_hw_probe_reply(10, 0x00000000u, "0160AC20020207");
+    require(os_of_conn(10) == "ps2", "non-coherent D-Cache + 0160 ROMVER detected as real ps2");
+    send_hw_probe_reply(10, 0x00000000u, "0210AC20060901");
+    require(os_of_conn(10) == "ps3", "0210 ROMVER detected as ps3");
+
+    // Multi-game module isolation, per-game maintenance/drain, and per-game moderators:
+    require(h.server.game_id_for_app(10684) == "rcuya" && h.server.game_id_for_app(10683) == "rcuya" &&
+                h.server.game_id_for_app(10411) == "sfos",
+            "both Up Your Arsenal regions route to their own module, not The Omega Strain");
+    require(h.server.admin_command("gamemodule status socom2 online", "console").find("online") != std::string::npos,
+            "enable socom2 module");
+    require(h.server.admin_command("usergame Lian socom2", "console").find("socom2") != std::string::npos,
+            "assign Lian to socom2");
+    require(h.server.admin_command("modgame Gabe socom2", "console").find("socom2") != std::string::npos,
+            "grant Gabe per-game moderator on socom2");
+    require(h.accounts.find("Gabe")->can_moderate_game("socom2") && !h.accounts.find("Gabe")->can_moderate_game("killzone"),
+            "per-game moderator scoped to socom2 only");
+    require(h.server.admin_command("gamemodule drain sfos", "console").find("closed 1") != std::string::npos,
+            "draining sfos closes active sfos room");
+}
+
+void test_online_server() {
+    test_hashes();
+    test_discord_and_mission_decode();
+    test_codecs();
+    test_online_settings();
+    test_accounts();
+    test_login_and_moderation();
+    test_games_chat_platforms();
+    test_original_kind_gets_no_extensions();
+    test_ps2_kind_gets_only_original_messages();
+    test_game_password();
+    test_cheat_policy_mixed_games();
+    test_policy_and_announcements();
+    test_stats_and_results();
+    test_operations_limits();
+    test_anti_abuse();
+    test_password_workers();
+    test_tcp_loopback();
+    test_tcp_blocking_client_guard();
+    test_online_lobby_host();
+    test_relay_codec();
+    test_relay_core();
+    test_relay_server();
+    test_relay_socket();
+    test_upnp();
+    test_portmap();
+    test_portmap_notices();
+    test_admin_status();
+    test_buddies();
+    test_agency_cells();
+    test_system_messages();
+    test_protocol_fuzz();
+    test_original_wire();
+    test_original_security();
+    test_dns_responder();
+    test_original_connect_flow();
+    test_original_channels();
+    test_original_mgcl_host();
+    test_original_wire_port_host();
+    test_original_two_clients();
+    test_recent_players_and_chat_filter();
+    test_lifecycle();
+    test_durable_files();
+}

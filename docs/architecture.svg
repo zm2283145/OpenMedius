@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="624" viewBox="0 0 1080 624" role="img" aria-labelledby="title description">
+  <title id="title">OpenMedius deployment architecture</title>
+  <desc id="description">On one server, one game process serves the player portal, admin dashboard, and game clients. With split hosts, the public and admin hosts serve static site files and forward API requests to separate loopback ports on the game host over private tunnels. Game clients connect directly over TCP and UDP. Multiple Omega Strain servers may share player data in PostgreSQL, but live state belongs to each game instance.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto" viewBox="0 0 7 6">
+      <path d="M0 0 7 3 0 6Z" fill="#91a5bf"/>
+    </marker>
+  </defs>
+  <g font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+    <rect width="1080" height="624" rx="22" fill="#0d1728"/>
+    <text x="32" y="52" fill="#f3f7fc" font-size="29" font-weight="700">OpenMedius deployment architecture</text>
+    <text x="32" y="81" fill="#bdcbe0" font-size="17">Self-host on one machine or place public and admin HTTPS on separate hosts.</text>
+
+    <g fill="#132137" stroke="#304462">
+      <rect x="30" y="109" width="360" height="456" rx="17"/>
+      <rect x="410" y="109" width="640" height="456" rx="17"/>
+    </g>
+    <g fill="#f3f7fc" font-size="22" font-weight="700">
+      <text x="52" y="147">One server</text>
+      <text x="434" y="147">Separate frontend, admin, and game hosts</text>
+    </g>
+
+    <g fill="#1b2c46" stroke="#3b526e">
+      <rect x="51" y="172" width="99" height="66" rx="10"/>
+      <rect x="161" y="172" width="99" height="66" rx="10"/>
+      <rect x="271" y="172" width="99" height="66" rx="10"/>
+      <rect x="434" y="172" width="176" height="66" rx="10"/>
+      <rect x="642" y="172" width="176" height="66" rx="10"/>
+      <rect x="850" y="172" width="176" height="66" rx="10"/>
+    </g>
+    <g text-anchor="middle" fill="#f3f7fc" font-size="15" font-weight="650">
+      <text x="100" y="198">Public site</text>
+      <text x="210" y="198">Admin site</text>
+      <text x="320" y="198">Game clients</text>
+      <text x="522" y="198">Player browsers</text>
+      <text x="730" y="198">Operator browsers</text>
+      <text x="938" y="198">Game clients</text>
+    </g>
+    <g text-anchor="middle" fill="#bdcbe0" font-size="13">
+      <text x="100" y="220">HTTPS</text>
+      <text x="210" y="220">HTTPS</text>
+      <text x="320" y="220">TCP / UDP</text>
+      <text x="522" y="220">Public HTTPS</text>
+      <text x="730" y="220">Restricted HTTPS</text>
+      <text x="938" y="220">TCP / UDP</text>
+    </g>
+
+    <g fill="#0f1b2e" stroke="#57708f">
+      <rect x="51" y="276" width="319" height="266" rx="12"/>
+      <rect x="434" y="421" width="592" height="121" rx="12"/>
+    </g>
+    <g fill="#153447" stroke="#386575">
+      <rect x="68" y="372" width="284" height="37" rx="8"/>
+      <rect x="450" y="469" width="170" height="38" rx="8"/>
+      <rect x="434" y="270" width="176" height="68" rx="10"/>
+    </g>
+    <g fill="#2c2846" stroke="#645986">
+      <rect x="68" y="417" width="284" height="37" rx="8"/>
+      <rect x="645" y="469" width="170" height="38" rx="8"/>
+      <rect x="642" y="270" width="176" height="68" rx="10"/>
+    </g>
+    <g fill="#3a2f21" stroke="#7d6644">
+      <rect x="68" y="462" width="284" height="37" rx="8"/>
+      <rect x="840" y="469" width="170" height="38" rx="8"/>
+    </g>
+    <g fill="none" stroke="#91a5bf" stroke-width="2" marker-end="url(#arrow)">
+      <path d="M100 239 V273"/>
+      <path d="M210 239 V273"/>
+      <path d="M320 239 V273"/>
+      <path d="M522 239 V267"/>
+      <path d="M730 239 V267"/>
+      <path d="M938 239 V418"/>
+      <path d="M522 338 V418" stroke-dasharray="4 5"/>
+      <path d="M730 338 V418" stroke-dasharray="4 5"/>
+    </g>
+
+    <g fill="#f3f7fc" font-size="18" font-weight="680">
+      <text x="68" y="306">OpenMedius host</text>
+      <text x="450" y="452">OpenMedius game host</text>
+    </g>
+    <g fill="#bdcbe0" font-size="14">
+      <text x="68" y="330">HTTPS proxy on this host</text>
+      <text x="68" y="352">One game process serves both web apps</text>
+      <text x="68" y="522">Owns live state and player data writes</text>
+      <text x="1010" y="452" text-anchor="end">One game process</text>
+      <text x="450" y="527">Owns live state and player data writes</text>
+    </g>
+    <g text-anchor="middle" font-size="14" font-weight="650">
+      <g fill="#a5ecf1">
+        <text x="210" y="396">Player portal + API :10082</text>
+        <text x="535" y="493">Player API :10082</text>
+        <text x="522" y="297">Public frontend host</text>
+      </g>
+      <g fill="#dbceff">
+        <text x="210" y="441">Admin dashboard + API :10081</text>
+        <text x="730" y="493">Admin API :10081</text>
+        <text x="730" y="297">Admin host</text>
+      </g>
+      <g fill="#f5d399">
+        <text x="210" y="486">Medius game listeners</text>
+        <text x="925" y="493">Medius listeners</text>
+      </g>
+    </g>
+    <g text-anchor="middle" fill="#bdcbe0" font-size="13">
+      <text x="522" y="319">Static site + API proxy</text>
+      <text x="730" y="319">Static site + API proxy</text>
+    </g>
+    <g fill="#132137">
+      <rect x="442" y="364" width="160" height="26" rx="8"/>
+      <rect x="650" y="364" width="160" height="26" rx="8"/>
+      <rect x="866" y="364" width="144" height="26" rx="8"/>
+    </g>
+    <g text-anchor="middle" fill="#bdcbe0" font-size="13">
+      <text x="522" y="381">Private tunnel</text>
+      <text x="730" y="381">Private tunnel</text>
+      <text x="938" y="381">Direct connection</text>
+    </g>
+
+    <text x="32" y="600" fill="#bdcbe0" font-size="15">Omega Strain nodes can share player data in PostgreSQL. Live sessions and matches stay on each node.</text>
+  </g>
+</svg>

@@ -1,0 +1,217 @@
+diff --git a/dnas.go b/dnas.go
+index 945910b..031cf7c 100644
+--- a/dnas.go
++++ b/dnas.go
+@@ -219,7 +219,7 @@ func (s *Server) missingPacketReply(gwDir, name string, req []byte) []byte {
+ // A gateway without a success.raw falls back to error.raw verbatim — like the
+ // normal error path — so the client still gets a well-formed reply.
+ func (s *Server) successReply(gwDir string, req []byte) []byte {
+-	reply, err := os.ReadFile(filepath.Join(gwDir, "success.raw"))
++	reply, err := s.gatewayFile(gwDir, "success.raw")
+ 	if err != nil {
+ 		log.Printf("https: force-success: %v - falling back to error.raw", err)
+ 		return s.errorRaw(gwDir)
+@@ -232,13 +232,29 @@ func (s *Server) successReply(gwDir string, req []byte) []byte {
+ 
+ // errorRaw returns the gateway's error.raw payload (the "auth failed" reply).
+ func (s *Server) errorRaw(gwDir string) []byte {
+-	b, err := os.ReadFile(filepath.Join(gwDir, "error.raw"))
++	b, err := s.gatewayFile(gwDir, "error.raw")
+ 	if err != nil {
+ 		return nil
+ 	}
+ 	return b
+ }
+ 
++// gatewayFile reads name from gwDir. Gateways without their own copy (for
++// example a region with no captures, reached only through -force-success) use
++// the default region's gateway file instead.
++func (s *Server) gatewayFile(gwDir, name string) ([]byte, error) {
++	b, err := os.ReadFile(filepath.Join(gwDir, name))
++	if err == nil || s.defaultRegion == "" {
++		return b, err
++	}
++	fallback := filepath.Join(s.DocRoot, s.defaultRegion+"-gw", name)
++	if fb, ferr := os.ReadFile(fallback); ferr == nil {
++		log.Printf("https: %s has no %s - using %s", gwDir, name, fallback)
++		return fb, nil
++	}
++	return b, err
++}
++
+ // gwDirFor maps a request path like "/us-gw/v2.5_i-connect" to the on-disk
+ // gateway directory "<docroot>/us-gw", staying inside the document root.
+ func (s *Server) gwDirFor(urlPath string) (string, bool) {
+diff --git a/hints.go b/hints.go
+index eac1383..c051491 100644
+--- a/hints.go
++++ b/hints.go
+@@ -60,6 +60,44 @@ func regionFromName(name string) (string, bool) {
+ 	return region, true
+ }
+ 
++// certRegionOrder is the order in which certificates are offered to a client
++// that keeps rejecting them (no DNS hint available).
++var certRegionOrder = []string{"us", "jp", "eu"}
++
++// regionOf returns the region whose certificate is cert, or "".
++func (s *Server) regionOf(cert *tls.Certificate) string {
++	for region, c := range s.certs {
++		if c == cert {
++			return region
++		}
++	}
++	return ""
++}
++
++// nextRegion returns the loaded region that follows region in certRegionOrder,
++// wrapping around, or "" if there is no other loaded certificate.
++func (s *Server) nextRegion(region string) string {
++	if s.Hints == nil || region == "" {
++		return ""
++	}
++	start := -1
++	for i, r := range certRegionOrder {
++		if r == region {
++			start = i
++		}
++	}
++	if start < 0 {
++		return ""
++	}
++	for i := 1; i < len(certRegionOrder); i++ {
++		r := certRegionOrder[(start+i)%len(certRegionOrder)]
++		if _, ok := s.certs[r]; ok {
++			return r
++		}
++	}
++	return ""
++}
++
+ // certFor picks the certificate for a connection from ip: the region the
+ // console resolved last, if we have a certificate for it, else the default.
+ // The returned string says which, for the log.
+diff --git a/main.go b/main.go
+index 39e458e..45e6135 100644
+--- a/main.go
++++ b/main.go
+@@ -81,9 +81,9 @@ func main() {
+ 	}
+ 	// When we are also the console's DNS, the gate1.<region> lookup that
+ 	// precedes every DNAS connection tells us which certificate to present.
+-	if *dnsAddr != "" {
+-		srv.Hints = newRegionHints()
+-	}
++	// Without DNS, a client that rejects a certificate is offered the next
++	// region's certificate on its following connection.
++	srv.Hints = newRegionHints()
+ 	switch srv.ForceSuccess {
+ 	case successFallback:
+ 		log.Printf("force-success=fallback: titles without a captured packet are " +
+diff --git a/region_fallback_test.go b/region_fallback_test.go
+new file mode 100644
+index 0000000..9406a25
+--- /dev/null
++++ b/region_fallback_test.go
+@@ -0,0 +1,51 @@
++package main
++
++import (
++	"crypto/tls"
++	"errors"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestCertRejectionRotatesRegion(t *testing.T) {
++	us, jp := &tls.Certificate{}, &tls.Certificate{}
++	s := &Server{certs: map[string]*tls.Certificate{"us": us, "jp": jp}, defaultRegion: "us", Hints: newRegionHints()}
++	if got := s.regionOf(us); got != "us" {
++		t.Fatalf("regionOf(us) = %q", got)
++	}
++	if got := s.nextRegion("us"); got != "jp" {
++		t.Fatalf("nextRegion(us) = %q, want jp (eu not loaded)", got)
++	}
++	if got := s.nextRegion("jp"); got != "us" {
++		t.Fatalf("nextRegion(jp) = %q, want us", got)
++	}
++	if !isCertRejection(errors.New("expected ClientKeyExchange, got fatal alert 46 (certificate_unknown) (ClientHello: x)")) {
++		t.Fatal("alert 46 not treated as a certificate rejection")
++	}
++	if isCertRejection(errors.New("read ClientHello: EOF")) {
++		t.Fatal("EOF treated as a certificate rejection")
++	}
++	s.Hints.set("1.2.3.4", s.nextRegion("us"))
++	if cert, _ := s.certFor("1.2.3.4"); cert != jp {
++		t.Fatal("rejected client not offered the jp certificate")
++	}
++	if cert, _ := s.certFor("5.6.7.8"); cert != us {
++		t.Fatal("other clients should keep the default certificate")
++	}
++}
++
++func TestGatewayFileFallsBackToDefaultRegion(t *testing.T) {
++	root := t.TempDir()
++	if err := os.MkdirAll(filepath.Join(root, "us-gw"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "us-gw", "success.raw"), []byte{1, 2, 3}, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	s := &Server{DocRoot: root, defaultRegion: "us"}
++	got := s.successReply(filepath.Join(root, "jp-gw"), []byte{1, 0x18})
++	if len(got) != 3 || got[1] != 0x18 {
++		t.Fatalf("successReply for a missing gateway = %x", got)
++	}
++}
+\ No newline at end of file
+diff --git a/tls10.go b/tls10.go
+index 5b2dfc0..9c7cc4b 100644
+--- a/tls10.go
++++ b/tls10.go
+@@ -121,6 +121,7 @@ type tls10Conn struct {
+ 	helloInfo  string // one-line summary of the ClientHello, for logs
+ 	helloSpecs string // the offered cipher specs/suites as hex, for logs
+ 	certInfo   string // CN and validity of the certificate we presented
++	certRegion string // region of the certificate we presented
+ 
+ 	readActive, writeActive bool
+ 	readSeq, writeSeq       uint64
+@@ -245,8 +246,27 @@ func (s *Server) serveTLS10(raw net.Conn) {
+ 	_ = raw.SetDeadline(time.Now().Add(tlsHandshakeTimeout))
+ 	c := &tls10Conn{conn: raw, br: bufio.NewReader(raw)}
+ 	if err := s.handshakeAndServe(c); err != nil && err != io.EOF {
+-		log.Printf("tls: %s handshake/serve: %v", clientIP(raw.RemoteAddr().String()), err)
++		ip := clientIP(raw.RemoteAddr().String())
++		log.Printf("tls: %s handshake/serve: %v", ip, err)
++		if isCertRejection(err) {
++			if next := s.nextRegion(c.certRegion); next != "" {
++				s.Hints.set(ip, next)
++				log.Printf("tls: %s rejected the %s certificate; offering %s on its next connection", ip, c.certRegion, next)
++			}
++		}
++	}
++}
++
++// isCertRejection reports whether the client aborted the handshake because it
++// did not accept the certificate we presented.
++func isCertRejection(err error) bool {
++	msg := err.Error()
++	for _, name := range []string{"bad_certificate", "unsupported_certificate", "certificate_unknown", "unknown_ca"} {
++		if strings.Contains(msg, "("+name+")") {
++			return true
++		}
+ 	}
++	return false
+ }
+ 
+ func (s *Server) handshakeAndServe(c *tls10Conn) error {
+@@ -257,6 +277,7 @@ func (s *Server) handshakeAndServe(c *tls10Conn) error {
+ 		return errors.New("tls: server key is not RSA")
+ 	}
+ 	c.certInfo = "presented " + certSource
++	c.certRegion = s.regionOf(cert)
+ 	if cert.Leaf != nil {
+ 		c.certInfo = fmt.Sprintf("presented %s: CN=%s, %s, valid %s..%s", certSource, cert.Leaf.Subject.CommonName,
+ 			cert.Leaf.SignatureAlgorithm, cert.Leaf.NotBefore.Format("2006-01-02"), cert.Leaf.NotAfter.Format("2006-01-02"))

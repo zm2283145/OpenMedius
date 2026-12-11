@@ -1,0 +1,54 @@
+# Local private deployment data, SSH keys, credentials, and VM logs (NEVER commit)
+/local/
+**/local/
+*.pem
+*.key
+*.ppk
+*.p12
+*.pfx
+*.crt
+*id_rsa*
+*azureradius*
+*stena-dev*
+*ADMIN_LOGIN*
+*omega_rt_key.txt
+*omega_accounts*.txt*
+*omega_policy*.txt*
+*omega_stats*.txt*
+*omega_social*.txt*
+*omega_server.cfg*
+
+# Build directories and compiled artifacts
+/build/
+/build-*/
+/out/
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.a
+*.so
+*.dylib
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.log
+
+# Test scratch files
+/online_test_*/
+/online_test_*
+/web_admin_test_*
+
+# Python / Editor caches
+__pycache__/
+*.py[cod]
+.vs/
+.vscode/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
