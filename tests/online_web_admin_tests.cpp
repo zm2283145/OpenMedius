@@ -916,9 +916,9 @@ void test_uya_web_control() {
                 has(defaults.body, "\"UyaAnnouncementTitle\":\"Welcome to OpenMedius UYA\"") && !fs::exists(menu),
             "public UYA policy loads defaults without changing storage");
     const auto public_page = public_request("/");
-    require(has(public_page.body, "UYA and Omega Strain accounts are separate") &&
-                has(public_page.body, "id=\"uyaRegisterForm\"") && has(public_page.body, "/api/uya/menu"),
-            "the public page offers separate UYA registration and menu information");
+    require(has(public_page.body, "Each game has its own separate account") &&
+                has(public_page.body, "id=\"registerForm\"") && has(public_page.body, "/api/uya/menu"),
+            "the public page offers unified per-game registration and menu information");
     require(h.sign_in_web("", "tok-secret").status == 200, "sign in to UYA admin");
     require(h.http("POST", "/api/action", edit).status == 403 &&
                 h.http("POST", "/api/action", reset + "42").status == 403,

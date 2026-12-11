@@ -310,8 +310,24 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
                 .key("game_id").str(a->game_id.empty() ? "sfos" : a->game_id)
                 .key("mfa_enabled").boolean(!a->totp_secret.empty()).end_object();
         } else if (s->uya_id) {
+            std::string uya_status = "offline", uya_where, uya_plat = "PS2", uya_reg = "NTSC-U/C", uya_game;
+            if (const auto uya_snap = web_uya::load_snapshot(web_uya::directory())) {
+                for (const auto& up : uya_snap->players) {
+                    if (up.id == s->uya_id || lower(up.name) == lower(s->uya_name)) {
+                        uya_status = up.stale ? "offline" : (up.world_id ? "in_game" : "online");
+                        uya_where = up.where;
+                        uya_plat = up.platform;
+                        uya_reg = up.region;
+                        uya_game = up.game;
+                        break;
+                    }
+                }
+            }
             w.begin_object().key("id").num(s->uya_id).key("name").str(s->uya_name)
-                .key("game_id").str("rcuya").key("mfa_enabled").boolean(false).end_object();
+                .key("game_id").str("rcuya").key("mfa_enabled").boolean(false)
+                .key("status").str(uya_status).key("where").str(uya_where)
+                .key("platform").str(uya_plat).key("region").str(uya_reg)
+                .key("game").str(uya_game).end_object();
         } else w.null();
         std::size_t online_count = 0, in_game_count = 0, active_matches = 0;
         std::map<std::string, std::size_t> game_players, game_matches;
@@ -510,9 +526,10 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
     if (!get) return respond(error(405, "GET expected"));
     if (req.path != "/api/me" && req.path != "/api/activity" && req.path != "/api/player" && req.path != "/api/players" && req.path != "/api/cells")
         return respond(error(404, "not found"));
-    if (!s || !s->account_id) return respond(error(401, "sign in first"));
-    if (req.path == "/api/me") return respond(json(200, player_json(s->account_id)));
+    if (!s || !s->authenticated()) return respond(error(401, "sign in first"));
     if (req.path == "/api/activity") return respond(json(200, activity_json()));
+    if (!s->account_id) return respond(error(401, "sign in first"));
+    if (req.path == "/api/me") return respond(json(200, player_json(s->account_id)));
     bool valid = true;
     const auto q = parse_form(req.query, &valid);
     if (!valid) return respond(error(400, "bad query"));
@@ -612,6 +629,73 @@ std::string WebPlayers::activity_json() const {
                 .key("name_color").str(ch.name_color).key("text_color").str(ch.text_color).end_object();
         }
         w.end_array().end_object();
+    }
+    const auto uya_snap = web_uya::load_snapshot(web_uya::directory());
+    if (uya_snap) {
+        for (const auto& ug : uya_snap->games) {
+            const bool in_prog = ug.status == "in_progress" || ug.status == "progress";
+            const bool is_full = !in_prog && (ug.status == "full" || (ug.max_players > 0 && ug.player_count >= ug.max_players));
+            const bool is_open = !in_prog && !is_full;
+            const std::string title = ug.map.empty() ? ug.name : (ug.map + (ug.mode.empty() ? "" : (" · " + ug.mode)));
+            w.begin_object()
+                .key("world_id").num(ug.world_id)
+                .key("game_id").str("rcuya")
+                .key("app_id").num(ug.region.find("PAL") != std::string::npos ? 10683u : 10684u)
+                .key("name").str(ug.name)
+                .key("status").str(is_open ? "open" : (is_full ? "full" : "in_progress"))
+                .key("status_label").str(is_open ? "Open to join" : (is_full ? "Full (In Staging)" : "In Progress"))
+                .key("mission").str(title)
+                .key("map").str(ug.map)
+                .key("mode").str(ug.mode)
+                .key("filter").str(ug.rules.empty() ? "Standard Rules" : ug.rules)
+                .key("region").str(ug.region + (ug.city.empty() ? "" : (" · " + ug.city)))
+                .key("weapons").str(ug.weapons)
+                .key("host").str(ug.host)
+                .key("player_count").num(ug.player_count)
+                .key("max_players").num(ug.max_players ? ug.max_players : 8)
+                .key("password").boolean(ug.password)
+                .key("age_s").num(ug.age_s)
+                .key("players").begin_array();
+            for (const auto& sp : ug.players) {
+                w.begin_object().key("id").num(0).key("name").str(sp.name)
+                    .key("platform").str(sp.platform)
+                    .key("codename").null().key("cell").null()
+                    .key("rank").null().key("kills").null().key("deaths").null().end_object();
+            }
+            w.end_array().key("chat").begin_array().end_array().end_object();
+        }
+    }
+    w.end_array();
+    w.key("uya_channels").begin_array();
+    if (uya_snap) {
+        for (const auto& ch : uya_snap->channels) {
+            w.begin_object()
+                .key("id").num(ch.id)
+                .key("name").str(ch.name)
+                .key("display_name").str(ch.display_name)
+                .key("kind").str(ch.kind)
+                .key("player_count").num(ch.player_count)
+                .key("max_players").num(ch.max_players)
+                .key("game_count").num(ch.game_count)
+                .key("password").boolean(ch.password)
+                .end_object();
+        }
+    }
+    w.end_array();
+    w.key("uya_players").begin_array();
+    if (uya_snap) {
+        for (const auto& up : uya_snap->players) {
+            if (up.stale) continue;
+            w.begin_object()
+                .key("id").num(up.id)
+                .key("name").str(up.name)
+                .key("status").str(up.world_id ? "in_game" : "online")
+                .key("platform").str(up.platform)
+                .key("region").str(up.region)
+                .key("where").str(up.where)
+                .key("game").str(up.game)
+                .end_object();
+        }
     }
     w.end_array();
     w.key("results").begin_array();

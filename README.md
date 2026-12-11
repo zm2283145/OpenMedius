@@ -1,122 +1,73 @@
 # OpenMedius
 
-**OpenMedius** is a free, open-source C++20 implementation of the Sony **Medius / SCE-RT ( RealTime )** online multiplayer server stack for the PlayStation 2 (and cross-platform native ports).
+**OpenMedius** is a free, open-source C++20 online multiplayer server suite for PlayStation 2 Medius games and cross-platform native ports.
 
-It is built from the ground up as a fast, self-hostable, fully open-source alternative to closed-source revival servers such as **PSRewired**.
-
----
-
-## Origins & Reverse-Engineering From *Syphon Filter: The Omega Strain*
-
-Every protocol layer in **OpenMedius** was reverse-engineered and verified directly against the **100% matching decompilation of *Syphon Filter: The Omega Strain*** (`SCUS_972.64` NTSC-U/C, `SCES_520.33` PAL, and `SCKA_200.32` NTSC-J/Korea) and its embedded networking libraries:
-
-- **`libmedius` & `librt` (`0x002FA000..0x0030A000` & `0x00468000..0x00472000`)**:
-  - Exact packet framing (`RT_MSG_CLIENT_APP_SINGLE`, `RT_MSG_SERVER_APP`, `RT_MSG_CLIENT_CONNECT_TCP`, `RT_MSG_CLIENT_CRYPTKEY_PUBLIC`, `RT_MSG_SERVER_CRYPTKEY_PEER`, `RT_MSG_SERVER_CRYPTKEY_GAME`, `RT_MSG_SERVER_SYSTEM_MESSAGE`).
-  - Full 512-bit RSA key exchange + 40-bit RC4 + CRC/context integrity cipher (`online_rt_crypto.cpp`) matching the retail PS2 client byte-for-byte.
-  - Live EE memory introspection (`0x1d` `RT_MSG_SERVER_CHEAT_QUERY`, `0x00300528`) and live EE memory patching (`0x1e` `RT_MSG_SERVER_MEMORY_POKE`, `0x00300918`).
-- **`SFOLobby` (`0x00442000..0x00453000`)**:
-  - Complete Medius Authentication Server (`MAS`) and Medius Lobby Server (`MLS`) state machines: `MediusSessionBegin`, `PickLocation`, `AccountRegistration`, `AccountLogin`, `GetPolicy`, `GetAnnouncements`, `FindWorldByName`, `CreateChannel`, `JoinChannel`, `ChannelInfo`, `PlayerList`, `ChatMessage`, `TextFilter`, Contacts/Buddy lists (`214`/`258`/`261`), Agency Cells/Clans (`84`–`125`), and 252-byte binary `AccountUpdateStats` / `GetAccountStats` records.
-- **`SFOMGCL` (`0x00444000..0x00445000`)**:
-  - Medius Game Client Library (`MGCL`) host-side registration (`ServerSessionBegin`, `ServerAuthentication`, `ServerReport`, `CreateGameOnMe`, `JoinGameRequest` / `JoinGameResponse`, `EndGameOnMe`) and NAT/UDP endpoint resolution so a retail PS2, PCSX2, or PS3 console can host peer-to-peer missions cleanly.
-- **`DME` (`0x00453000..0x00468000`)**:
-  - In-level packet routing, UDP relay fallback (`10.254.x.x` virtual IPv4 addresses), UPnP/PCP/NAT-PMP port mapping, and cross-play bridging between original PS2 consoles and native PC/console ports.
+It is built as a fast, self-hostable, fully open-source alternative to closed-source revival servers.
 
 ---
 
-## What OpenMedius Currently Supports
+## Supported Games & Features
 
-### 1. *Syphon Filter: The Omega Strain* (Retail PS2, Emulators, PS3 & Native Ports)
-- **All 3 Retail PS2 Disc Regions**:
-  - **NTSC-U/C** (`SCUS-97264`, `ApplicationID = 10411`)
-  - **PAL** (`SCES-52033`, `ApplicationID = 10414`)
-  - **NTSC-J / Korea** (`SCKA-20032`, `ApplicationID = 10794`)
-- **Cross-Platform Native Port Support**:
-  - Connects both original SCE-RT PS2 clients (TCP `:10075` + UDP `:10077`) and native Port clients (TCP `:10080` + UDP Relay `:10076`) in the same lobbies, channels, Agency Cells, and co-op missions.
-- **Automatic Hardware Detection (Real PS2 vs. PCSX2/PS5SX2 vs. PS3)**:
-  - Uses `0x1d`/`0x1e` to probe R5900 D-Cache coherency (`0x01FF82E0` cached vs. `0x21FF82E0` uncached mirror) and the 14-byte Boot ROM `ROMVER` string (`0x1FC7FF52`) on login to automatically distinguish **Real PS2 Hardware**, **PCSX2 / PS5SX2 / XBSX2 / AetherSX2**, and **PS3 Backwards Compatibility** (`0210`).
-- **Live In-Game & Loadout Scrolling Colored HUD Chat (`0x1e`)**:
-  - Pokes a tiny 81-instruction MIPS overlay routine into unused top-of-RAM (`0x01FF8000`) and hooks `GuiCanvas::Render` so players on unmodified retail PS2 discs see a 4-line scrolling colored chat box (`Server : ` in red, `Admin : ` in red, `<Username> : ` in blue) on both the **Equipment Loadout screen** and **In-Game**.
-- **Loadout Full vs. Match In-Progress Detection (`0x1d`)**:
-  - Probes the host's mission admission flags (`D_005723F8..D_00572400`) when a 4/4 lobby reports `kWorldClosed`, accurately distinguishing a **Full lobby still in Loadout (`🟡 🚫 Full`)** from a **Launched mission (`🟡 🎮 In Progress`)**.
+### 1. *Syphon Filter: The Omega Strain*
+- **All Retail Regions Supported**: Works with unmodified **NTSC-U/C**, **PAL**, and **NTSC-J / Korea** PlayStation 2 discs.
+- **Cross-Play Ready**: Connects original PS2 consoles, emulators, backwards-compatible PS3s, and native PC/console ports in the same lobbies, Agency Cells, and co-op missions.
+- **Automatic Platform Detection**: Automatically identifies whether a player is connecting from real **PS2 hardware**, **PCSX2**, **PS3**, or a **native port**.
+- **In-Game & Loadout HUD Chat**: Sends live server notices, admin broadcasts, and player chat messages directly onto the PS2 screen during both equipment loadout and active missions.
+- **Full Social & Stats Support**: Complete support for accounts, rankings, mission statistics, leaderboards, friend/contact lists, and Agency Cells.
 
-### 2. *Ratchet & Clank: Up Your Arsenal* (Retail NTSC-U/C & PAL via Shared Medius Gateway)
-- **Both Retail PS2 Disc Regions on One Shared Public Listener**:
-  - **NTSC-U/C** (`SCUS-97353`, `ApplicationID = 10684`)
-  - **PAL** (`SCES-52456`, `ApplicationID = 10683`)
-  - Shares TCP `:10075` with *Syphon Filter: The Omega Strain* by classifying the encrypted SCE-RT connect packet by `ApplicationID`, keeping Omega Strain on the native implementation while forwarding UYA sessions over an HMAC-authenticated loopback handoff to an isolated Horizon backend (`:10078` MLS + `:10073` DME).
-- **Automatic PS2 vs. PCSX2 vs. PS3 Hardware Detection (`0x1d`/`0x1e`)**:
-  - Reuses the 5-step R5900 D-Cache coherency (`0x01FF82E0` cached vs. `0x21FF82E0` uncached mirror) and Boot ROM `ROMVER` (`0x1FC7FF52`) probe on UYA MLS login to identify **PS2**, **PCSX2**, and **PS3** clients in the Admin Dashboard and on Discord Match Cards.
-- **Retail UYA Bug Fixes & Decoded Match / City Telemetry**:
-  - Eliminates retail UYA's `"A network error has occurred"` (`0x3C`) pop-ups after login, on the announcement screen, and on the 15-second lobby timer when a player is not in a clan (`MediusPlayerInfoRequest` with `AccountID = -1`).
-  - Restores full **City Selection** (`40..44`: `Aquatos`, `Metropolis`, `Marcadia`, `Tyhrranosis`, `Veldin`) with `ChannelType.Lobby` and `MediusSetLobbyWorldFilter` matching.
-  - Decodes UYA's 29-setting `GenericField3` / `PlayerSkillLevel` bitfields (`Bakisi Isles` through `Marcadia Palace`, `Siege` / `Capture the Flag` / `Deathmatch` / `Team Deathmatch`, enabled weapons, vehicles, friendly fire, nodes, base defenses, time/frag/cap limits, and custom lobby rooms) and tracks **Open to join (Staging)**, **Full (Staging)**, **In Progress (Active Match)**, and **Ended** match states.
-
-### 3. Built-In Web Admin Dashboard & Multi-Webhook Discord Card Studio (`:10081`)
-
-The Control Room starts with a card per game module (**Syphon Filter: The Omega Strain**, **Ratchet & Clank: Up Your Arsenal**, and additional native modules). Both **Omega Strain** and **Up Your Arsenal** provide full module workspaces: **Connected players** (with hardware probe platform badges, IP address, current city/lobby/match location, in-game messaging, kick, and stale-session reset), **Matches & rooms** (open matches and active city/custom lobby channels), **Configuration**, **Policies & announcements** (per-game EULA, privacy policy, and login announcements), and **Discord**. Each game module maintains its **own independent list of multiple Discord webhook URLs** and its **own Card Layout Studio configuration**—modules never share webhooks, and adding multiple webhooks broadcasts and live-updates every hosted match across multiple Discord servers simultaneously. The Users tab lists current native modules in the Game scope and Role dropdowns so single-game moderators can manage their assigned game without global staff access. Live broadcasts and shared-process shutdown and restart are under **Server operations**.
-- Embedded loopback HTTP dashboard. For remote access, use an SSH tunnel or a restricted HTTPS reverse proxy:
-  - **Per-Module Interactive Discord Live Match Card Studio (SFOS & UYA)**:
-    - Add, test, and remove **multiple Discord webhook URLs per game module** to post live-updating match cards to multiple Discord servers at once.
-    - Horizontal multi-column option panels and field checkboxes above a **full-width Live Discord Card Preview**.
-    - Game-tailored options and fields: SFOS exposes its 26 mission/agent/rank/cell/stat fields and slot codenames (`Cobra`, `Python`, `Viper`, `Dragon`), while UYA exposes its 23 map/mode/city/weapon/vehicle/node/rule fields, `Inline Clan [Tag]`, and `PS2` / `PCSX2` / `PS3` platform icons without SFOS-only options.
-    - Differentiates **Open to join** (in Loadout/Staging), **Full** (in Loadout/Staging before launch), **In Progress** (active mission/match), and **Ended**.
-    - Drag and swap fields in a 3-column grid, or uncheck **Grid Lock** to free-place any element (`Title`, `Mission`/`Map`, `Fields`, `Logo`, `Cover Art`) anywhere on the card, plus drag-to-resize handles on Cover Art and Logo.
-  - **Live Moderation & Operations**:
-    - Kick, temporary/indefinite Ban, Password Reset, TOTP Authenticator App MFA, Live In-Game/Lobby Broadcasts, Per-Match HUD Chat, UYA player messaging/kicks/room closing, and DNAS service status/restart controls.
-
-### 4. Built-In Web Player Portal (`:10082`)
-
-The player hub separates native game portals from UYA. With the private Horizon account service enabled, register and sign into UYA on the web using the same account as either console region. UYA and native accounts remain in separate stores.
-- Self-service player portal where agents can:
-  - Register an account, manage Authenticator MFA, or reset their password.
-  - View live active matches, online roster, global leaderboards, and recent mission results.
-  - Send live messages directly into their current match's PS2 HUD chat from a phone or browser.
+### 2. *Ratchet & Clank: Up Your Arsenal*
+- **NTSC-U/C & PAL Support**: Hosts both North American and European releases on the same public server address alongside *The Omega Strain*.
+- **Full Lobby, City & Match Support**: Supports city selection (**Aquatos**, **Metropolis**, **Marcadia**, **Tyhrranosis**, **Veldin**), custom and clan rooms, and all multiplayer modes (**Siege**, **Capture the Flag**, **Deathmatch**, **Team Deathmatch**) across all 10 maps.
+- **Automatic Platform Detection**: Uses the same hardware detection as *The Omega Strain* to show whether players are on **PS2**, **PCSX2**, or **PS3**.
+- **Accurate Match Status**: Tracks lobbies from **Open to join (Staging)** to **Full (Staging)**, **In Progress**, and **Ended**.
 
 ---
 
-## Architecture
+## Web Portals & Discord Integration
 
-OpenMedius ships as one executable with separate listeners. You can put the public player site and the admin site on separate HTTPS hosts without running separate copies of the game backend.
+### Player Portal (`:10082`)
+- **Game Selection Hub**: Browse supported games, check live player and room counts, and open each game's dedicated portal.
+- **Separate Accounts Per Game**: Each game maintains its own independent account and profile. Sign in or create an account using a single clean tabbed interface.
+- **Live Game Dashboard**: Once signed in, view your account status, active matches and rules, lobby rooms/cities, online players, and game announcements.
+
+### Admin Control Room (`:10081`)
+- **Per-Game Workspaces**: Manage each game independently with tabs for **Connected players**, **Matches & rooms**, **Configuration**, **Policies & announcements**, and **Discord**.
+- **Live Moderation**: View each player's platform (`PS2`, `PCSX2`, `PS3`, or native port), IP address, and current lobby or match; send in-game messages, kick or ban players, close rooms, and edit game EULAs and login announcements without restarting the server.
+- **Scoped Moderators**: Assign moderators to a single game so they can manage that game's players and rooms without global server access.
+- **Multi-Webhook Discord Match Cards & Layout Studio**:
+  - **Independent Per-Game Webhooks**: Each game module has its own separate Discord configuration and never shares webhooks with other games.
+  - **Multiple Discord Servers**: Add as many Discord webhook URLs as you want per game—every hosted match automatically posts and live-updates across all configured Discord servers simultaneously.
+  - **Visual Card Layout Studio**: Customize your Discord match cards in the browser with a full-width live preview, checkboxes for every supported game field, drag-and-drop field ordering, resizable cover art and logos, and custom platform icons—no server rebuild required.
+
+---
+
+## Architecture Overview
+
+OpenMedius runs as a single lightweight server binary (`omega_server`) with separate listeners for game traffic, the public player portal, and the operator admin dashboard.
 
 ![OpenMedius architecture: one host can serve all traffic, or separate hosts can serve the public and admin sites and forward API requests over private tunnels while game clients connect directly.](docs/architecture.svg)
 
-| Component | What it does |
+| Component | Purpose |
 |---|---|
-| **Game backend** | Accepts game client TCP connections, handles Medius sign-in, lobbies, and matches, and provides optional UDP NAT and relay services. This process owns live game state. Player data defaults to local files; [PostgreSQL](docs/POSTGRESQL.md) supports exclusive storage or shared persistent data for Omega Strain nodes. Policy stays local. |
-| **Game modules** | The registry in [`src/games/`](src/games/) maps client Application IDs to game modules. A node can host multiple modules and take one offline for maintenance without stopping the others. Modules can gate player access by game, and each module maintains its own independent list of Discord webhook URLs and its own Discord Card Layout Studio configuration (supporting live match cards for both *Syphon Filter: The Omega Strain* and *Ratchet & Clank: Up Your Arsenal*). |
-| **Player frontend** | The embedded portal and its API run on loopback HTTP port `10082` by default. The games hub links to game-specific views. The public HTTPS endpoint can live on the game host or on a separate frontend host. |
-| **Admin dashboard** | The embedded dashboard and its API use a different loopback listener, port `10081` by default. Keep its remote HTTPS endpoint separate from the public site and restricted to operators. Actions and Discord settings apply to the backend instance the dashboard is connected to. |
+| **Game Server** | Handles player sign-in, lobbies, cities/channels, match hosting, stats, and optional UDP NAT/relay services. Player data can be stored in local files or [PostgreSQL](docs/POSTGRESQL.md). |
+| **Game Modules** | Each game module (`sfos`, `rcuya`, etc.) has its own status (`Online`, `Maintenance`, `Disabled`), separate player accounts, policies/announcements, and its own multi-webhook Discord Card Studio. |
+| **Player Portal (`:10082`)** | Self-service web portal for creating per-game accounts, viewing active matches and lobbies, and checking online players. |
+| **Admin Dashboard (`:10081`)** | Operator control room for live player moderation, room management, policy editing, and the Discord Card Layout Studio. |
 
 ---
 
-## Project Vision & Roadmap (Multi-Game Medius Server)
+## Future Roadmap
 
-While **OpenMedius** began with *Syphon Filter: The Omega Strain*, the underlying Sony Medius 1.x / 2.x / 3.x and SCE-RT protocol stack was shared across dozens of PlayStation 2 and PlayStation Portable titles. Our long-term goal is to expand **OpenMedius** into a universal, open-source multi-game Medius server supporting:
+Our goal is to support every PlayStation 2 and PSP Medius title natively inside `omega_server` (so each game can also support native PC/console ports and cross-play), including:
 
 - *SOCOM: U.S. Navy SEALs* (`I`, `II`, `III`, *Combined Assault*)
-- *Ratchet & Clank: Up Your Arsenal* & *Ratchet: Deadlocked*
+- *Ratchet: Deadlocked*
 - *Jak X: Combat Racing*
 - *Killzone*
 - *Hardware: Online Arena*
 - *Twisted Metal: Black ONLINE* & *Twisted Metal: Head-On*
 - *ATV Offroad Fury 2 / 3 / 4*
-- *Formula One* / *WRC* / * Syphon Filter: Dark Mirror & Logan's Shadow*
-
-*Up Your Arsenal* is registered as NTSC-U (`10684`) and PAL (`10683`). By default, the original-client listener refuses both IDs rather than running the Omega Strain protocol. Marking the module online does not enable retail support. An opt-in gateway sends both UYA IDs to an isolated Horizon backend while keeping Omega Strain on its native path. See the [UYA deployment guide](tools/deploy/uya/README.md) for staging configuration and retail verification before cutover.
-
-For transport testing only, run `omega_server uya-transport-probe --bind TEST_IP --original-port 10075 --original-rt-key FILE`. Keep `TEST_IP` on a separate, access-restricted endpoint. The probe tries the legacy UYA transport bootstrap for those two IDs, logs only the class and ID of the first Medius request, and stops before sign-in. It does not open the normal game, admin, or player listeners, and it does not use player data. Optional DNS settings can serve test aliases through `--config FILE`; do not point production DNS at the probe.
-
-Use the same arguments with `shared-transport-probe` to exercise both transport dialects on one test TCP socket. The probe stops before sign-in and is separate from the opt-in gateway.
-
-### How to Add Support for Another Medius Title
-1. **Register the Title's `ApplicationID`s**:
-   - Add a module under [`src/games/`](src/games/) with the title's regional Application IDs, then add it to [`game_modules_registry.hpp`](src/games/game_modules_registry.hpp).
-2. **Define the Game's `GameName` / `WorldReport` Metadata Decoder**:
-   - Medius titles pack mission/map, mode, and filter indices into the `GameName` string or `GameStats` blob. Add a title profile decoder alongside `parse_game_name_fields()` in `online_protocol.cpp`.
-3. **Define the Game's `AccountUpdateStats` / Ladder Schema**:
-   - Each title defines its own byte layout inside the Medius `AccountUpdateStats` (`17`) and `GetAccountStatsResponse` (`50`) payload. Add a per-`ApplicationID` stats codec in `online_stats.cpp`.
-4. **(Optional) Add `0x1d`/`0x1e` Memory Hooks**:
-   - Because `RT_MSG_SERVER_CHEAT_QUERY` (`0x1d`) and `RT_MSG_SERVER_MEMORY_POKE` (`0x1e`) are built into Sony's `librt` client library across Medius titles, you can use the same hardware detection and in-game HUD overlay techniques in other PS2 Medius games.
+- *Syphon Filter: Dark Mirror* & *Logan's Shadow*
 
 ---
 

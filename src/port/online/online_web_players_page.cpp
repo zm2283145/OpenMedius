@@ -41,41 +41,28 @@ main.shell{padding-top:26px;padding-bottom:48px}
 <header class="mast"><div class="shell"><div class="brand"><div class="mark" aria-hidden="true"><span>OM</span></div><div><p class="eyebrow">PlayStation online network</p><h1>OpenMedius Player Portal</h1></div></div><div class="session"><button id="backToHubBtn" class="secondary hidden" type="button">All games</button><span id="sessionLabel" class="muted" aria-live="polite">Checking session…</span><button id="logout" class="secondary hidden" type="button">Sign out</button></div></div></header>
 <main class="shell"><div class="intro"><div><p id="portalEyebrow" class="eyebrow">Multiplayer hub</p><h2 id="portalHeroTitle" class="portal-focus" tabindex="-1">Choose your game</h2><p id="portalHeroDesc">Find your game, see live activity, and open its player portal.</p></div></div>
 <section id="gamesHubPanel" class="panel section-gap" aria-label="Games"><div class="result-head"><h2>Games</h2><span id="gamesHubCount" class="badge"></span></div><div id="gamesHubGrid" class="game-grid"></div></section>
-<section id="liveServerPanel" class="panel section-gap" aria-label="Native server status"><div class="result-head"><h2>Native network activity</h2><span id="livePulse" class="badge">Checking</span></div><div id="liveServerMetrics" class="metric-grid"><div class="metric"><strong id="statOnlinePlayers">—</strong><span>Players online</span></div><div class="metric"><strong id="statActiveMatches">—</strong><span>Active rooms</span></div><div class="metric"><strong id="statInGamePlayers">—</strong><span>In game</span></div><div class="metric"><strong id="statCompletedMatches">—</strong><span>Completed matches</span></div></div></section>
-<section id="uyaPanel" class="panel hidden" aria-label="UYA accounts and notices">
-<h2>UYA accounts</h2>
-<p>Use the same UYA account here and in either the NTSC-U/C or PAL game. UYA and Omega Strain accounts are separate.</p>
-<p id="uyaAccountState" class="muted" role="status"></p>
-<div id="uyaForms" class="cols hidden">
-<form id="uyaLoginForm"><h3>Sign in</h3><label>UYA username<input name="name" autocomplete="section-uya username" required maxlength="31"></label><label>Password<input name="password" type="password" autocomplete="section-uya current-password" required maxlength="31"></label><div class="actions"><button type="submit">Sign in to UYA</button></div><p id="uyaLoginMessage" class="message" role="status"></p></form>
-<form id="uyaRegisterForm"><h3>Create an account</h3><label>UYA username<input name="name" autocomplete="section-uya username" required maxlength="31"></label><label>Password<input name="password" type="password" autocomplete="section-uya new-password" required maxlength="31"></label><p class="hint">Use a unique password. Both fields allow 1-31 printable ASCII characters without leading or trailing spaces.</p><label class="check"><input name="accept" type="checkbox" required> I accept the UYA EULA below.</label><div class="actions"><button type="submit">Create UYA account</button></div><p id="uyaRegisterMessage" class="message" role="status"></p></form>
-</div>
-<p id="uyaMenuState" class="muted" role="status"></p>
-<div id="uyaMenuCopy" class="stack hidden">
-<div><h3 id="publicUyaEulaTitle">EULA</h3><div id="publicUyaEulaBody" class="policy-copy"></div></div>
-<div><h3 id="publicUyaNoticeTitle">Announcement</h3><div id="publicUyaNoticeBody" class="policy-copy"></div></div>
-</div></section>
+<section id="liveServerPanel" class="panel section-gap" aria-label="Network status"><div class="result-head"><h2>Network activity</h2><span id="livePulse" class="badge">Checking</span></div><div id="liveServerMetrics" class="metric-grid"><div class="metric"><strong id="statOnlinePlayers">—</strong><span>Players online</span></div><div class="metric"><strong id="statActiveMatches">—</strong><span>Active rooms</span></div><div class="metric"><strong id="statInGamePlayers">—</strong><span>In game</span></div><div class="metric"><strong id="statCompletedMatches">—</strong><span>Completed matches</span></div></div></section>
 <div id="gameSubPortal" class="hidden">
-<section class="panel section-gap"><div class="result-head"><h2>Game information</h2><span id="subGameStatusBadge" class="badge">Unknown</span></div><p id="subGameRegions" class="small muted"></p><div class="actions"><span id="subGamePoolInfo" class="small muted"></span></div></section>
+<section class="panel section-gap"><div class="result-head"><h2>Game information</h2><span id="subGameStatusBadge" class="badge">Unknown</span></div><p id="subGameRegions" class="small muted"></p><p id="subGameAccountNote" class="small muted">Each game has its own separate account and profile information.</p><div class="actions"><span id="subGamePoolInfo" class="small muted"></span></div></section>
 <p id="globalMessage" class="message" role="status" aria-live="polite"></p>
 <section id="auth" class="panel" aria-label="Account access"><div class="tabs" role="tablist" aria-label="Account access"><button id="loginTab" type="button" role="tab" aria-selected="true" aria-controls="loginPanel">Sign in</button><button id="registerTab" type="button" role="tab" aria-selected="false" aria-controls="registerPanel">Create account</button><button id="resetTab" type="button" role="tab" aria-selected="false" aria-controls="resetPanel">Reset password (MFA)</button></div>
-<div id="loginPanel" role="tabpanel" aria-labelledby="loginTab"><form id="loginForm"><label>Agent name<input name="name" autocomplete="username" required minlength="1" maxlength="31" pattern="[^\x00-\x1F\x7F-\xFF]+" title="1–31 printable ASCII characters; no leading or trailing space"></label><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="31"></label><label>Authenticator 6-digit MFA code (if enabled)<input id="loginTotp" name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="Optional unless MFA is enabled"></label><div class="actions"><button type="submit">Sign in</button></div><p id="loginMessage" class="message" role="status" aria-live="polite"></p></form></div>
-<div id="registerPanel" class="hidden" role="tabpanel" aria-labelledby="registerTab"><form id="registerForm"><label>Agent name<input name="name" autocomplete="username" required minlength="1" maxlength="31" pattern="[^\x00-\x1F\x7F-\xFF]+" title="1–31 printable ASCII characters; no leading or trailing space"></label><label>Password<input name="password" type="password" autocomplete="new-password" required maxlength="31"></label><p class="hint">Use a unique password. Account names and passwords are limited to 31 characters for console compatibility.</p><div id="policyPanel"><p class="hint">Review the current policy before registering.</p><h3>Usage policy</h3><div id="usage" class="policy-copy"></div><h3>Privacy policy</h3><div id="privacy" class="policy-copy"></div><h3>Announcement</h3><div id="announcement" class="policy-copy"></div></div><label class="check"><input name="accept" type="checkbox" required> I accept the usage and privacy policies.</label><div class="actions"><button type="submit">Create account</button></div><p id="registerMessage" class="message" role="status" aria-live="polite"></p></form></div>
-<div id="resetPanel" class="hidden" role="tabpanel" aria-labelledby="resetTab"><form id="resetForm"><p class="hint">If you enabled Authenticator App MFA on your account, enter your Agent name, a current 6-digit code from your Authenticator app, and your new password.</p><label>Agent name<input name="name" autocomplete="username" required minlength="1" maxlength="31"></label><label>6-digit Authenticator MFA code<input name="totp" inputmode="numeric" autocomplete="one-time-code" required maxlength="8" placeholder="123456"></label><label>New password (1–31 characters, no spaces)<input name="password" type="password" autocomplete="new-password" required maxlength="31"></label><div class="actions"><button type="submit">Reset password</button></div><p id="resetMessage" class="message" role="status" aria-live="polite"></p></form></div></section>
-<div id="dashboard" class="stack hidden"><section class="panel" aria-labelledby="meTitle"><h2 id="meTitle">My agent</h2><div id="me"></div><div id="myStats" class="metric-grid"></div><p class="hint">Stats are reported by clients after completed missions. Some missions and older accounts may have no report.</p>
-<hr class="divider"><div id="mfaPanel"><h3>Authenticator App MFA &amp; Password Recovery</h3><p id="mfaStatus" class="small muted"></p><div id="mfaSetupBox" class="hidden"><div class="actions"><button id="mfaStartBtn" class="secondary" type="button">Set up Authenticator App</button></div><div id="mfaEnrollStep" class="hidden"><p class="small muted">Scan this QR code in Microsoft Authenticator, Google Authenticator, Authy, 1Password, or Bitwarden (or enter the setup key manually):</p><p><svg viewBox="0 0 49 49" width="196" height="196" shape-rendering="crispEdges" role="img" aria-label="Authenticator QR code"><rect width="49" height="49" fill="#ffffff"/><path id="mfaQrPath" fill="#000000" d=""/></svg></p><p><strong id="mfaSecretText"></strong></p><p id="mfaUriText" class="small muted"></p><form id="mfaEnableForm" class="toolbar"><label>6-digit verification code<input id="mfaEnableCode" inputmode="numeric" maxlength="8" placeholder="123456" required></label><button type="submit">Enable MFA</button></form></div></div><form id="mfaDisableForm" class="toolbar hidden"><label>Current 6-digit MFA code<input id="mfaDisableCode" inputmode="numeric" maxlength="8" placeholder="123456" required></label><button class="secondary" type="submit">Disable MFA</button></form><p id="mfaMessage" class="message" role="status" aria-live="polite"></p></div></section>
-<div class="cols"><section class="panel" aria-labelledby="liveGamesTitle"><div class="result-head"><h2 id="liveGamesTitle">Active Missions</h2><span id="liveGamesBadge" class="badge">0 active</span></div><div id="liveGamesList" class="results" aria-live="polite"></div></section>
-<section class="panel" aria-labelledby="recentMissionsTitle"><div class="result-head"><h2 id="recentMissionsTitle">Recent Mission Reports</h2><span class="small muted">Latest completed</span></div><div id="recentMissionsList" class="results" aria-live="polite"></div></section></div>
-<div class="cols"><section class="panel" aria-labelledby="playersTitle"><h2 id="playersTitle">Find players</h2><form id="playersForm" class="toolbar" role="search"><label>Agent name<input id="playersQuery" name="q" type="search" maxlength="31" placeholder="Search agents"></label><button type="submit">Search</button></form><div id="playersResults" class="results" aria-live="polite"></div><div class="paging"><button id="playersPrev" class="secondary" type="button">Previous</button><span id="playersPage" class="small muted"></span><button id="playersNext" class="secondary" type="button">Next</button></div></section>
-<section class="panel" aria-labelledby="cellsTitle"><h2 id="cellsTitle">Find Cells</h2><form id="cellsForm" class="toolbar" role="search"><label>Cell name<input id="cellsQuery" name="q" type="search" maxlength="64" placeholder="Search Cells"></label><button type="submit">Search</button></form><div id="cellsResults" class="results" aria-live="polite"></div><div class="paging"><button id="cellsPrev" class="secondary" type="button">Previous</button><span id="cellsPage" class="small muted"></span><button id="cellsNext" class="secondary" type="button">Next</button></div></section></div>
-<section id="detailPanel" class="panel hidden" aria-labelledby="detailTitle"><div class="result-head"><h2 id="detailTitle">Agent details</h2><button id="detailClose" class="secondary" type="button">Close</button></div><div id="detail"></div></section></div></div></main>
-<footer><div class="shell">OpenMedius · Open-Source Multi-Game Medius &amp; SCE-RT Server Suite · Powered by the Syphon Filter: The Omega Strain decompilation.</div></footer>
+<div id="loginPanel" role="tabpanel" aria-labelledby="loginTab"><form id="loginForm"><label><span id="loginNameLabel">Username</span><input name="name" autocomplete="username" required minlength="1" maxlength="31" pattern="[^\x00-\x1F\x7F-\xFF]+" title="1–31 printable ASCII characters; no leading or trailing space"></label><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="31"></label><label id="loginTotpWrap">Authenticator 6-digit MFA code (if enabled)<input id="loginTotp" name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="Optional unless MFA is enabled"></label><div class="actions"><button type="submit">Sign in</button></div><p id="loginMessage" class="message" role="status" aria-live="polite"></p></form></div>
+<div id="registerPanel" class="hidden" role="tabpanel" aria-labelledby="registerTab"><form id="registerForm"><label><span id="registerNameLabel">Username</span><input name="name" autocomplete="username" required minlength="1" maxlength="31" pattern="[^\x00-\x1F\x7F-\xFF]+" title="1–31 printable ASCII characters; no leading or trailing space"></label><label>Password<input name="password" type="password" autocomplete="new-password" required maxlength="31"></label><p class="hint">Use a unique password. Account names and passwords are limited to 1–31 printable ASCII characters for console compatibility. Each game has its own separate account.</p><div id="policyPanel"><p class="hint">Review the current policy and announcements for this game before registering.</p><h3 id="usageTitle">Usage policy / EULA</h3><div id="usage" class="policy-copy"></div><div id="privacyWrap"><h3>Privacy policy</h3><div id="privacy" class="policy-copy"></div></div><h3 id="announcementTitle">Announcement</h3><div id="announcement" class="policy-copy"></div></div><label class="check"><input name="accept" type="checkbox" required> <span id="acceptPolicyLabel">I accept the policies for this game.</span></label><div class="actions"><button type="submit">Create account</button></div><p id="registerMessage" class="message" role="status" aria-live="polite"></p></form></div>
+<div id="resetPanel" class="hidden" role="tabpanel" aria-labelledby="resetTab"><form id="resetForm"><p class="hint">If you enabled Authenticator App MFA on your account, enter your username, a current 6-digit code from your Authenticator app, and your new password.</p><label>Username<input name="name" autocomplete="username" required minlength="1" maxlength="31"></label><label>6-digit Authenticator MFA code<input name="totp" inputmode="numeric" autocomplete="one-time-code" required maxlength="8" placeholder="123456"></label><label>New password (1–31 characters, no spaces)<input name="password" type="password" autocomplete="new-password" required maxlength="31"></label><div class="actions"><button type="submit">Reset password</button></div><p id="resetMessage" class="message" role="status" aria-live="polite"></p></form></div></section>
+<div id="dashboard" class="stack hidden"><section class="panel" aria-labelledby="meTitle"><h2 id="meTitle">My account</h2><div id="me"></div><div id="myStats" class="metric-grid"></div><p id="myStatsHint" class="hint">Stats are reported by clients after completed missions. Some missions and older accounts may have no report.</p>
+<div id="mfaPanel"><hr class="divider"><h3>Authenticator App MFA &amp; Password Recovery</h3><p id="mfaStatus" class="small muted"></p><div id="mfaSetupBox" class="hidden"><div class="actions"><button id="mfaStartBtn" class="secondary" type="button">Set up Authenticator App</button></div><div id="mfaEnrollStep" class="hidden"><p class="small muted">Scan this QR code in Microsoft Authenticator, Google Authenticator, Authy, 1Password, or Bitwarden (or enter the setup key manually):</p><p><svg viewBox="0 0 49 49" width="196" height="196" shape-rendering="crispEdges" role="img" aria-label="Authenticator QR code"><rect width="49" height="49" fill="#ffffff"/><path id="mfaQrPath" fill="#000000" d=""/></svg></p><p><strong id="mfaSecretText"></strong></p><p id="mfaUriText" class="small muted"></p><form id="mfaEnableForm" class="toolbar"><label>6-digit verification code<input id="mfaEnableCode" inputmode="numeric" maxlength="8" placeholder="123456" required></label><button type="submit">Enable MFA</button></form></div></div><form id="mfaDisableForm" class="toolbar hidden"><label>Current 6-digit MFA code<input id="mfaDisableCode" inputmode="numeric" maxlength="8" placeholder="123456" required></label><button class="secondary" type="submit">Disable MFA</button></form><p id="mfaMessage" class="message" role="status" aria-live="polite"></p></div></section>
+<div class="cols"><section class="panel" aria-labelledby="liveGamesTitle"><div class="result-head"><h2 id="liveGamesTitle">Active Matches</h2><span id="liveGamesBadge" class="badge">0 active</span></div><div id="liveGamesList" class="results" aria-live="polite"></div></section>
+<section class="panel" aria-labelledby="recentMissionsTitle"><div class="result-head"><h2 id="recentMissionsTitle">Recent Mission Reports</h2><span id="recentMissionsSub" class="small muted">Latest completed</span></div><div id="recentMissionsList" class="results" aria-live="polite"></div></section></div>
+<div class="cols"><section class="panel" aria-labelledby="playersTitle"><h2 id="playersTitle">Find players</h2><form id="playersForm" class="toolbar" role="search"><label><span id="playersSearchLabel">Username</span><input id="playersQuery" name="q" type="search" maxlength="31" placeholder="Search players"></label><button type="submit">Search</button></form><div id="playersResults" class="results" aria-live="polite"></div><div id="playersPaging" class="paging"><button id="playersPrev" class="secondary" type="button">Previous</button><span id="playersPage" class="small muted"></span><button id="playersNext" class="secondary" type="button">Next</button></div></section>
+<section class="panel" aria-labelledby="cellsTitle"><h2 id="cellsTitle">Find Cells</h2><form id="cellsForm" class="toolbar" role="search"><label>Cell name<input id="cellsQuery" name="q" type="search" maxlength="64" placeholder="Search Cells"></label><button type="submit">Search</button></form><div id="cellsResults" class="results" aria-live="polite"></div><div id="cellsPaging" class="paging"><button id="cellsPrev" class="secondary" type="button">Previous</button><span id="cellsPage" class="small muted"></span><button id="cellsNext" class="secondary" type="button">Next</button></div></section></div>
+<section id="detailPanel" class="panel hidden" aria-labelledby="detailTitle"><div class="result-head"><h2 id="detailTitle">Player details</h2><button id="detailClose" class="secondary" type="button">Close</button></div><div id="detail"></div></section></div></div></main>
+<footer><div class="shell">OpenMedius · Open-Source Multi-Game Medius &amp; SCE-RT Server Suite · Each game maintains its own separate account.</div></footer>
 <script nonce="{{NONCE}}">
 )PORTAL";
 
 constexpr std::string_view script = R"PORTAL('use strict';
 const $=id=>document.getElementById(id);
-const state={csrf:'',policy:null,mfaEnabled:false,pendingSecret:'',currentGame:'sfos',inHub:true,modules:[],players:{offset:0,q:'',total:0},cells:{offset:0,q:'',total:0},limit:25};
+const state={csrf:'',policy:null,uyaMenu:null,uyaPolicy:'',uyaPlayers:[],mfaEnabled:false,pendingSecret:'',currentGame:'sfos',inHub:true,modules:[],players:{offset:0,q:'',total:0},cells:{offset:0,q:'',total:0},limit:25};
 const moduleStatus=status=>status==='online'?'Online':status==='maintenance'?'Maintenance':status==='disabled'?'Offline':'Status unknown';
 function fmtSecret(s){return String(s||'').replace(/(.{4})/g,'$1 ').trim();}
 function message(id,text,error=false){const el=$(id);el.textContent=text||'';el.className='message'+(text?(error?' error':' success'):'');}
@@ -89,7 +76,7 @@ function renderGamesHub(mods){
  const grid=$('gamesHubGrid');if(!grid)return;
  const list=[...state.modules];
  if(!list.length)list.push({id:'sfos',name:'Syphon Filter: The Omega Strain',platform_family:'PS2 / Cross-play'});
- if(!list.some(m=>m.id==='rcuya'))list.push({id:'rcuya'});
+ if(!list.some(m=>m.id==='rcuya'))list.push({id:'rcuya',name:'Ratchet & Clank: Up Your Arsenal',platform_family:'PS2',status:'online'});
  const signature=JSON.stringify(list);
  if(grid.dataset.signature===signature)return;
  grid.dataset.signature=signature;
@@ -98,12 +85,12 @@ function renderGamesHub(mods){
  $('gamesHubCount').textContent=list.length+' Game Module'+(list.length===1?'':'s');
  for(const m of list){
   const uya=m.id==='rcuya',card=node('article','game-card'),open=node('button','game-open');
+  const effStatus=m.status||(uya?'online':'unknown');
   open.type='button';open.dataset.game=m.id;
-  open.append(node('span','badge '+(m.status==='online'&&!uya?'online':m.status==='maintenance'&&!uya?'in_game':''),
-   uya?'Horizon / PS2':moduleStatus(m.status)),
+  open.append(node('span','badge '+(effStatus==='online'?'online':effStatus==='maintenance'?'in_game':''),moduleStatus(effStatus)),
    node('span','game-title',uya?'Ratchet & Clank: Up Your Arsenal':m.name||m.id),
-   node('span','small muted',uya?'NTSC-U/C and PAL · Separate accounts':m.regions_label||m.platform_family||'PlayStation'));
-  if(!uya&&Number.isFinite(m.online_players)&&Number.isFinite(m.active_matches)){
+   node('span','small muted',m.regions_label||m.platform_family||'PlayStation'));
+  if(Number.isFinite(m.online_players)&&Number.isFinite(m.active_matches)){
    open.append(node('span','small muted',`${m.online_players} online · ${m.active_matches} active rooms`));
   }
   open.append(node('span','game-link','Open player portal →'));
@@ -112,39 +99,58 @@ function renderGamesHub(mods){
   if(focused===m.id)open.focus();
  }
 }
+function syncPortalAuthState(){
+ const uya=state.currentGame==='rcuya';
+ const signedIntoThisGame=Boolean(state.account&&(state.account.game_id||'sfos')===state.currentGame);
+ $('loginTotpWrap').classList.toggle('hidden',uya);
+ $('resetTab').classList.toggle('hidden',uya);
+ $('mfaPanel').classList.toggle('hidden',uya);
+ $('cellsForm').classList.toggle('hidden',uya);
+ $('cellsPaging').classList.toggle('hidden',uya);
+ $('playersPaging').classList.toggle('hidden',uya);
+ $('loginNameLabel').textContent=uya?'Username':'Agent name';
+ $('registerNameLabel').textContent=uya?'Username':'Agent name';
+ $('meTitle').textContent=uya?'My player':'My agent';
+ $('myStatsHint').textContent=uya
+  ?'Your account works across both NTSC-U/C and PAL regions for this game. Each game on OpenMedius maintains its own separate account.'
+  :'Stats are reported by clients after completed missions. Each game on OpenMedius maintains its own separate account.';
+ $('liveGamesTitle').textContent=uya?'Active Matches':'Active Missions';
+ $('recentMissionsTitle').textContent=uya?'Cities & Lobby Rooms':'Recent Mission Reports';
+ $('recentMissionsSub').textContent=uya?'Live lobby channels':'Latest completed';
+ $('playersTitle').textContent=uya?'Online players':'Find players';
+ $('playersSearchLabel').textContent=uya?'Username':'Agent name';
+ $('cellsTitle').textContent=uya?'Announcements & EULA':'Find Cells';
+ $('auth').classList.toggle('hidden',signedIntoThisGame);
+ $('dashboard').classList.toggle('hidden',!signedIntoThisGame);
+}
 function openGamePortal(gid,focus=false){
  state.currentGame=gid||'sfos';
  state.inHub=false;
- const mod=state.modules.find(m=>m.id===state.currentGame)||{id:state.currentGame,name:'Syphon Filter: The Omega Strain'};
+ const uya=state.currentGame==='rcuya';
+ const mod=state.modules.find(m=>m.id===state.currentGame)||{id:state.currentGame,name:uya?'Ratchet & Clank: Up Your Arsenal':'Syphon Filter: The Omega Strain'};
  $('gamesHubPanel').classList.add('hidden');
  $('backToHubBtn').classList.remove('hidden');
- const uya=state.currentGame==='rcuya';
- $('gameSubPortal').classList.toggle('hidden',uya);
- $('uyaPanel').classList.toggle('hidden',!uya);
+ $('gameSubPortal').classList.remove('hidden');
  $('liveServerPanel').classList.add('hidden');
- if(focus)$('portalHeroTitle').focus();
- if(uya){
-  $('portalEyebrow').textContent='PS2 // Horizon';
-  $('portalHeroTitle').textContent='Up Your Arsenal';
-  $('portalHeroDesc').textContent='Create or sign in to your console account and read the latest notices.';
-  loadUyaMenu();
-  return;
- }
- $('subGameRegions').textContent=mod.regions_label||'';
- const stClass=mod.status==='online'?'online':(mod.status==='maintenance'?'in_game':'');
+ $('subGameRegions').textContent=mod.regions_label||(uya?'NTSC-U/C (10684) · PAL (10683)':'');
+ const effStatus=mod.status||(uya?'online':'unknown');
+ const stClass=effStatus==='online'?'online':(effStatus==='maintenance'?'in_game':'');
  $('subGameStatusBadge').className='badge '+stClass;
- $('subGameStatusBadge').textContent=moduleStatus(mod.status);
+ $('subGameStatusBadge').textContent=moduleStatus(effStatus);
  $('subGamePoolInfo').textContent=mod.pool_mode==='remote'&&mod.pool_endpoint?'Listed pool endpoint: '+mod.pool_endpoint:'';
  $('portalEyebrow').textContent=(mod.platform_family||'PS2')+' // Game Portal';
- $('portalHeroTitle').textContent=mod.name||mod.id;
- $('portalHeroDesc').textContent='Manage your account, view live rooms, and find players.';
- if(focus&&state.account&&state.account.game_id!=='rcuya')loadActivity();
+ $('portalHeroTitle').textContent=uya?'Ratchet & Clank: Up Your Arsenal':(mod.name||mod.id);
+ $('portalHeroDesc').textContent='Sign in or create an account for this game, view live matches, and check online players.';
+ syncPortalAuthState();
+ tab('login');
+ if(uya)loadUyaMenu();
+ if((state.account&&(state.account.game_id||'sfos')===state.currentGame))loadDashboard();
+ if(focus)$('portalHeroTitle').focus();
 }
 function showAllGamesHub(){
  state.inHub=true;
  $('gamesHubPanel').classList.remove('hidden');
  $('gameSubPortal').classList.add('hidden');
- $('uyaPanel').classList.add('hidden');
  $('liveServerPanel').classList.remove('hidden');
  $('backToHubBtn').classList.add('hidden');
  $('portalEyebrow').textContent='Multiplayer hub';
@@ -160,53 +166,91 @@ async function api(path,options={}){const headers={'Accept':'application/json','
  if(response.status===401){showSignedOut();if(path!=='/api/session')await refreshAnonymousSession();throw new Error('Your session ended. Sign in again.');}
  if(!response.ok)throw new Error(typeof data.error==='string'?data.error:'Request failed ('+response.status+').');return data;}
 async function loadUyaMenu(){
- state.uyaPolicy='';
- renderUyaAccount();
- $('uyaMenuState').textContent='Loading UYA menu…';
- $('uyaMenuCopy').classList.add('hidden');
  try{
   const menu=await api('/api/uya/menu');
-  $('publicUyaEulaTitle').textContent=menu.UyaEulaTitle||'EULA';
-  $('publicUyaEulaBody').textContent=menu.UyaEulaBody;
-  $('publicUyaNoticeTitle').textContent=menu.UyaAnnouncementTitle||'Announcement';
-  $('publicUyaNoticeBody').textContent=menu.UyaAnnouncementBody;
+  state.uyaMenu=menu;
   state.uyaPolicy=menu.auth_available?menu.uya_policy:'';
-  $('uyaRegisterForm').elements.accept.checked=false;
-  $('uyaMenuCopy').classList.remove('hidden');
-  $('uyaMenuState').textContent='';
- }catch(e){$('uyaMenuState').textContent=/^not found$/i.test(e.message)?'UYA menu is not published on this endpoint yet.':e.message;}
- renderUyaAccount();
+  if(state.currentGame==='rcuya'){
+   $('usageTitle').textContent=menu.UyaEulaTitle||'EULA';
+   $('usage').textContent=menu.UyaEulaBody||'No EULA configured.';
+   $('privacyWrap').classList.add('hidden');
+   $('announcementTitle').textContent=menu.UyaAnnouncementTitle||'Announcement';
+   $('announcement').textContent=menu.UyaAnnouncementBody||'No announcement.';
+   $('acceptPolicyLabel').textContent='I accept the EULA for this game.';
+   renderUyaNoticesCard();
+  }
+ }catch(e){
+  if(state.currentGame==='rcuya')message('registerMessage',/^not found$/i.test(e.message)?'Game policy is not published on this endpoint yet.':e.message,true);
+ }
+}
+function renderUyaNoticesCard(){
+ if(state.currentGame!=='rcuya')return;
+ const out=$('cellsResults');clear(out);
+ if(!state.uyaMenu){out.append(node('div','empty','No announcements loaded.'));return;}
+ const notice=node('div','result');
+ notice.append(node('h3','',state.uyaMenu.UyaAnnouncementTitle||'Announcement'),node('p','small muted',state.uyaMenu.UyaAnnouncementBody||'No active announcement.'));
+ const eula=node('div','result');
+ eula.append(node('h3','',state.uyaMenu.UyaEulaTitle||'Terms of Use'),node('p','small muted',state.uyaMenu.UyaEulaBody||''));
+ out.append(notice,eula);
+}
+function renderUyaOnlinePlayers(){
+ if(state.currentGame!=='rcuya')return;
+ const out=$('playersResults');clear(out);
+ const q=(state.players.q||'').toLowerCase();
+ const rows=(state.uyaPlayers||[]).filter(p=>!q||String(p.name||'').toLowerCase().includes(q));
+ if(!rows.length){out.append(node('div','empty','No players currently online in this game.'));return;}
+ for(const p of rows){
+  const card=node('div','result'),top=node('div','result-head');
+  top.append(node('strong','',p.name||'Player'),statusBadge(p.status||'online'));
+  const details=[p.platform,p.region,p.where,p.game?`Match: ${p.game}`:''].filter(Boolean).join(' · ');
+  card.append(top,node('p','small muted',details||'In lobby'));
+  out.append(card);
+ }
 }
 function busy(form,on){for(const el of form.elements)el.disabled=on;}
-function renderUyaAccount(){
- const account=state.account?.game_id==='rcuya'?state.account:null;
- $('uyaForms').classList.toggle('hidden',Boolean(account)||!state.uyaPolicy);
- $('uyaAccountState').textContent=account?'Signed in to UYA as '+account.name:
-  state.uyaPolicy?'':'Web account access is currently unavailable. You can still sign in from the game.';
-}
 function renderMfa(){
  $('mfaStatus').textContent=state.mfaEnabled?'Authenticator App MFA is active on your account. You can use it when signing in on the web and to reset your password if forgotten.':'Enable an Authenticator App (Google Authenticator, Microsoft Authenticator, Authy, 1Password) to protect your web login and allow self-service password resets.';
  $('mfaSetupBox').classList.toggle('hidden',state.mfaEnabled);
  $('mfaDisableForm').classList.toggle('hidden',!state.mfaEnabled);
 }
-function showSignedOut(){state.account=null;state.csrf=state.csrf||'';$('auth').classList.remove('hidden');$('dashboard').classList.add('hidden');$('logout').classList.add('hidden');$('sessionLabel').textContent='Not signed in';renderUyaAccount();}
-function showSignedIn(account){const uya=account?.game_id==='rcuya';state.account=account;state.mfaEnabled=Boolean(account?.mfa_enabled);renderMfa();$('auth').classList.toggle('hidden',!uya);$('dashboard').classList.toggle('hidden',uya);$('logout').classList.remove('hidden');$('sessionLabel').textContent=(uya?'UYA: ':'Signed in as ')+(account?.name||'agent');renderUyaAccount();}
+function showSignedOut(){state.account=null;state.csrf=state.csrf||'';$('logout').classList.add('hidden');$('sessionLabel').textContent='Not signed in';syncPortalAuthState();}
+function showSignedIn(account){state.account=account;state.mfaEnabled=Boolean(account?.mfa_enabled);renderMfa();$('logout').classList.remove('hidden');$('sessionLabel').textContent='Signed in as '+(account?.name||'player');syncPortalAuthState();}
 function tab(which){
  for(const [k,t,p] of [['login','loginTab','loginPanel'],['register','registerTab','registerPanel'],['reset','resetTab','resetPanel']]){
   $(t).setAttribute('aria-selected',String(which===k));
   $(p).classList.toggle('hidden',which!==k);
  }
  message('loginMessage','');message('registerMessage','');message('resetMessage','');
- if(which==='register')loadPolicy();
+ if(which==='register'){if(state.currentGame==='rcuya')loadUyaMenu();else loadPolicy();}
 }
-async function loadPolicy(){if(state.policy)return;try{const p=await api('/api/policy');state.policy=p;$('usage').textContent=p.usage||'No usage policy provided.';$('privacy').textContent=p.privacy||'No privacy policy provided.';$('announcement').textContent=p.announcement||'No announcement.';}catch(e){message('registerMessage',e.message,true);}}
+async function loadPolicy(){
+ $('usageTitle').textContent='Usage policy';
+ $('privacyWrap').classList.remove('hidden');
+ $('announcementTitle').textContent='Announcement';
+ $('acceptPolicyLabel').textContent='I accept the usage and privacy policies.';
+ if(state.policy){$('usage').textContent=state.policy.usage||'No usage policy provided.';$('privacy').textContent=state.policy.privacy||'No privacy policy provided.';$('announcement').textContent=state.policy.announcement||'No announcement.';return;}
+ try{const p=await api('/api/policy');state.policy=p;$('usage').textContent=p.usage||'No usage policy provided.';$('privacy').textContent=p.privacy||'No privacy policy provided.';$('announcement').textContent=p.announcement||'No announcement.';}catch(e){message('registerMessage',e.message,true);}
+}
 function metric(parent,name,value){const box=node('div','metric');box.append(node('strong','',value??'-'),node('span','',name));parent.append(box);}
 function stats(parent,s){if(!s){parent.append(node('p','muted','No stats reported yet.'));return;}const grid=node('div','metric-grid');for(const [k,v] of [['Rank',s.rank],['Games',s.games],['Kills',s.kills],['Deaths',s.deaths],['Shots',s.shots],['Hits',s.hits],['Accuracy',s.accuracy],['Aim accuracy',s.aim_accuracy],['Ratings',s.ratings]])metric(grid,k,v);parent.append(grid);if(s.updated)parent.append(node('p','small muted','Last reported: '+s.updated));}
 function playerLine(p){const card=node('div','result');const top=node('div','result-head');const button=node('button','',' '+(p.name||'Unnamed agent'));button.type='button';button.addEventListener('click',()=>openPlayer(p.id));top.append(button,statusBadge(p.status));card.append(top);card.append(node('p','small muted',p.cell?'Cell: '+p.cell.name:'No Cell'));return card;}
 function cellLine(c){const card=node('div','result');card.append(node('h3','',c.name||'Unnamed Cell'));card.append(node('p','small muted','Leader: '+(c.leader?.name||'Unknown')));if(c.message)card.append(node('p','',c.message));const members=Array.isArray(c.members)?c.members:[];card.append(node('p','small muted',members.length+' member'+(members.length===1?'':'s')));if(members.length){const list=node('ul','members');for(const m of members){const li=node('li');li.append(node('span','',m.name||'Unnamed agent'),' ',statusBadge(m.status));list.append(li);}card.append(list);}return card;}
-async function loadMe(){const p=await api('/api/me');const me=$('me');clear(me);me.append(node('strong','',p.name||'Unnamed agent'),' ',statusBadge(p.status));me.append(node('p','small muted',p.cell?'Cell: '+p.cell.name:'No Cell'));const box=$('myStats');clear(box);if(p.stats)for(const [k,v] of [['Rank',p.stats.rank],['Games',p.stats.games],['Kills',p.stats.kills],['Deaths',p.stats.deaths],['Accuracy',p.stats.accuracy]])metric(box,k,v);else box.append(node('p','muted','No stats reported yet.'));}
-async function openPlayer(id){const panel=$('detailPanel');panel.classList.remove('hidden');const target=$('detail');clear(target);target.append(node('p','muted','Loading agent…'));panel.scrollIntoView({block:'start'});try{const p=await api('/api/player?id='+encodeURIComponent(id));clear(target);const head=node('div','result-head');head.append(node('h3','',p.name||'Unnamed agent'),statusBadge(p.status));target.append(head,node('p','muted',p.cell?'Cell: '+p.cell.name:'No Cell'));stats(target,p.stats);}catch(e){clear(target);target.append(node('p','message error',e.message));}}
-async function loadList(kind){const s=state[kind],out=$(kind+'Results'),page=$(kind+'Page');clear(out);out.append(node('p','muted','Loading…'));const query=new URLSearchParams({offset:String(s.offset),limit:String(state.limit),q:s.q});try{const data=await api('/api/'+kind+'?'+query);s.total=Number(data.total)||0;s.offset=Number(data.offset)||0;const rows=Array.isArray(data[kind])?data[kind]:[];clear(out);if(!rows.length)out.append(node('div','empty',kind==='players'?'No players found.':'No Cells found.'));else for(const row of rows)out.append(kind==='players'?playerLine(row):cellLine(row));page.textContent=s.total?`${s.offset+1}–${Math.min(s.offset+rows.length,s.total)} of ${s.total}`:'0 results';$(kind+'Prev').disabled=s.offset===0;$(kind+'Next').disabled=s.offset+rows.length>=s.total;}catch(e){clear(out);out.append(node('p','message error',e.message));page.textContent='';$(kind+'Prev').disabled=true;$(kind+'Next').disabled=true;}}
+async function loadMe(){
+ const me=$('me'),box=$('myStats');clear(me);clear(box);
+ if(state.currentGame==='rcuya'){
+  const a=state.account||{};
+  me.append(node('strong','',a.name||'Player'),' ',statusBadge(a.status||'offline'));
+  me.append(node('p','small muted',a.where||'Use these credentials when signing in from your console.'));
+  for(const [k,v] of [['Account ID','#'+(a.id||'-')],['Status',labelStatus(a.status||'offline')],['Platform',a.platform||'PS2 / PCSX2 / PS3'],['Location',a.where||'Offline'],['Active Match',a.game||'None']])metric(box,k,v);
+  return;
+ }
+ const p=await api('/api/me');clear(me);me.append(node('strong','',p.name||'Unnamed agent'),' ',statusBadge(p.status));me.append(node('p','small muted',p.cell?'Cell: '+p.cell.name:'No Cell'));clear(box);if(p.stats)for(const [k,v] of [['Rank',p.stats.rank],['Games',p.stats.games],['Kills',p.stats.kills],['Deaths',p.stats.deaths],['Accuracy',p.stats.accuracy]])metric(box,k,v);else box.append(node('p','muted','No stats reported yet.'));
+}
+async function openPlayer(id){if(!id||state.currentGame==='rcuya')return;const panel=$('detailPanel');panel.classList.remove('hidden');const target=$('detail');clear(target);target.append(node('p','muted','Loading agent…'));panel.scrollIntoView({block:'start'});try{const p=await api('/api/player?id='+encodeURIComponent(id));clear(target);const head=node('div','result-head');head.append(node('h3','',p.name||'Unnamed agent'),statusBadge(p.status));target.append(head,node('p','muted',p.cell?'Cell: '+p.cell.name:'No Cell'));stats(target,p.stats);}catch(e){clear(target);target.append(node('p','message error',e.message));}}
+async function loadList(kind){
+ if(state.currentGame==='rcuya'){if(kind==='players')renderUyaOnlinePlayers();else renderUyaNoticesCard();return;}
+ const s=state[kind],out=$(kind+'Results'),page=$(kind+'Page');clear(out);out.append(node('p','muted','Loading…'));const query=new URLSearchParams({offset:String(s.offset),limit:String(state.limit),q:s.q});try{const data=await api('/api/'+kind+'?'+query);s.total=Number(data.total)||0;s.offset=Number(data.offset)||0;const rows=Array.isArray(data[kind])?data[kind]:[];clear(out);if(!rows.length)out.append(node('div','empty',kind==='players'?'No players found.':'No Cells found.'));else for(const row of rows)out.append(kind==='players'?playerLine(row):cellLine(row));page.textContent=s.total?`${s.offset+1}–${Math.min(s.offset+rows.length,s.total)} of ${s.total}`:'0 results';$(kind+'Prev').disabled=s.offset===0;$(kind+'Next').disabled=s.offset+rows.length>=s.total;}catch(e){clear(out);out.append(node('p','message error',e.message));page.textContent='';$(kind+'Prev').disabled=true;$(kind+'Next').disabled=true;}
+}
 )PORTAL";
 
 constexpr std::string_view activity_script = R"PORTAL(async function loadActivity(){
@@ -230,14 +274,14 @@ constexpr std::string_view activity_script = R"PORTAL(async function loadActivit
     for(const p of players){
      const li=node('li');
      if(p.codename)li.append(node('strong','small',p.codename+': '));
-     const btn=node('button','',p.name||'Agent');btn.type='button';btn.addEventListener('click',()=>openPlayer(p.id));
-     const meta=[];if(p.rank!==null&&p.rank!==undefined)meta.push('Rank '+p.rank);if(p.cell)meta.push('Cell: '+p.cell);if(p.kills!==null&&p.kills!==undefined)meta.push(`${p.kills}K / ${p.deaths||0}D`);
+     const btn=node('button','',p.name||'Player');btn.type='button';if(p.id)btn.addEventListener('click',()=>openPlayer(p.id));
+     const meta=[];if(p.platform)meta.push(p.platform);if(p.rank!==null&&p.rank!==undefined)meta.push('Rank '+p.rank);if(p.cell)meta.push('Cell: '+p.cell);if(p.kills!==null&&p.kills!==undefined)meta.push(`${p.kills}K / ${p.deaths||0}D`);
      li.append(btn,meta.length?node('span','small muted',' - '+meta.join(' · ')):'');
      ul.append(li);
     }
     card.append(ul);
    }
-   const inThisLobby=Boolean(state.account&&players.some(p=>Number(p.id)===Number(state.account.id)));
+   const inThisLobby=Boolean(state.account&&module==='sfos'&&players.some(p=>Number(p.id)===Number(state.account.id)));
    if(inThisLobby){
     const chatRows=Array.isArray(g.chat)?g.chat:[];
     if(chatRows.length){
@@ -267,25 +311,39 @@ constexpr std::string_view activity_script = R"PORTAL(async function loadActivit
    }
    gamesOut.append(card);
   }
-  const results=module==='sfos'&&Array.isArray(data.results)?data.results:[];
   clear(resOut);
-  if(!results.length)resOut.append(node('div','empty',module==='sfos'?'No completed missions recorded yet.':'Mission reports are not available for this game.'));
-  else for(const r of results){
-   const card=node('div','result'),head=node('div','result-head');
-   const endedStr=r.ended?new Date(r.ended*1000).toLocaleString():'Recently';
-   head.append(node('h3','',r.mission||'Mission'),node('span','badge',`Ended · ${fmtDur(r.seconds)}`));
-   card.append(head,node('p','small muted',`Host: ${r.host||'Unknown'}${r.filter?' · '+r.filter:''} · ${endedStr}`));
-   const players=Array.isArray(r.players)?r.players:[];
-   if(players.length){
-    const ul=node('ul','members');
-    for(const p of players){
-     const li=node('li');
-     li.append(node('strong','',p.name||'Agent'),node('span','small muted',' - '+(p.summary||'completed')));
-     ul.append(li);
-    }
-    card.append(ul);
+  if(module==='rcuya'){
+   state.uyaPlayers=Array.isArray(data.uya_players)?data.uya_players:[];
+   renderUyaOnlinePlayers();
+   renderUyaNoticesCard();
+   const channels=Array.isArray(data.uya_channels)?data.uya_channels:[];
+   if(!channels.length)resOut.append(node('div','empty','No active cities or custom lobby rooms right now.'));
+   else for(const ch of channels){
+    const card=node('div','result'),head=node('div','result-head');
+    head.append(node('h3','',`${ch.display_name||ch.name||'Lobby'}${ch.password?' 🔒':''}`),node('span','badge online',`${ch.player_count||0}/${ch.max_players||64} players`));
+    card.append(head,node('p','small muted',`Type: ${ch.kind||'city'} · Open matches: ${ch.game_count||0}`));
+    resOut.append(card);
    }
-   resOut.append(card);
+  }else{
+   const results=module==='sfos'&&Array.isArray(data.results)?data.results:[];
+   if(!results.length)resOut.append(node('div','empty',module==='sfos'?'No completed missions recorded yet.':'Mission reports are not available for this game.'));
+   else for(const r of results){
+    const card=node('div','result'),head=node('div','result-head');
+    const endedStr=r.ended?new Date(r.ended*1000).toLocaleString():'Recently';
+    head.append(node('h3','',r.mission||'Mission'),node('span','badge',`Ended · ${fmtDur(r.seconds)}`));
+    card.append(head,node('p','small muted',`Host: ${r.host||'Unknown'}${r.filter?' · '+r.filter:''} · ${endedStr}`));
+    const players=Array.isArray(r.players)?r.players:[];
+    if(players.length){
+     const ul=node('ul','members');
+     for(const p of players){
+      const li=node('li');
+      li.append(node('strong','',p.name||'Agent'),node('span','small muted',' - '+(p.summary||'completed')));
+      ul.append(li);
+     }
+     card.append(ul);
+    }
+    resOut.append(card);
+   }
   }
  }catch(e){
   if(module!==state.currentGame)return;
@@ -293,36 +351,13 @@ constexpr std::string_view activity_script = R"PORTAL(async function loadActivit
  }
 }
 async function loadDashboard(){const jobs=[loadMe(),loadActivity(),loadList('players'),loadList('cells')];const results=await Promise.allSettled(jobs);if(results[0].status==='rejected')message('globalMessage',results[0].reason.message,true);}
-async function session(){try{const data=await api('/api/session');state.csrf=data.csrf||'';renderServerCounts(data.server,data.modules);if(data.authenticated){showSignedIn(data.account);if(state.inHub)openGamePortal(data.account?.game_id||'sfos');if(data.account?.game_id!=='rcuya')await loadDashboard();}else showSignedOut();}catch(e){showSignedOut();renderServerCounts();message('globalMessage',e.message,true);}}
-setInterval(async()=>{try{const r=await fetch('/api/session',{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json','X-Omega-Player':'1'}});if(!r.ok){renderServerCounts();return;}const d=await r.json();renderServerCounts(d.server,d.modules);if(d.authenticated&&d.account?.game_id!=='rcuya'&&!state.inHub&&state.currentGame!=='rcuya')loadActivity();}catch{renderServerCounts();}},10000);
+async function session(){try{const data=await api('/api/session');state.csrf=data.csrf||'';renderServerCounts(data.server,data.modules);if(data.authenticated){showSignedIn(data.account);if(state.inHub)openGamePortal(data.account?.game_id||'sfos');else await loadDashboard();}else showSignedOut();}catch(e){showSignedOut();renderServerCounts();message('globalMessage',e.message,true);}}
+setInterval(async()=>{try{const r=await fetch('/api/session',{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json','X-Omega-Player':'1'}});if(!r.ok){renderServerCounts();return;}const d=await r.json();renderServerCounts(d.server,d.modules);if(d.authenticated){state.account=d.account;if(!state.inHub&&(d.account?.game_id||'sfos')===state.currentGame){loadMe();loadActivity();}}}catch{renderServerCounts();}},10000);
 function formData(form){return new FormData(form);}
 $('backToHubBtn').addEventListener('click',showAllGamesHub);
 $('loginTab').addEventListener('click',()=>tab('login'));$('registerTab').addEventListener('click',()=>tab('register'));$('resetTab').addEventListener('click',()=>tab('reset'));
 $('loginForm').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget,d=formData(f),name=String(d.get('name')||''),password=String(d.get('password')||''),totp=String(d.get('totp')||'').trim();if(!validAccount(name,password)){message('loginMessage','Use a printable ASCII name and a password of 1–31 characters.',true);return;}busy(f,true);message('loginMessage','');try{await api('/api/login',{method:'POST',body:{name,password,totp,game_id:state.currentGame}});f.reset();await session();}catch(x){message('loginMessage',x.message,true);}finally{busy(f,false);}});
-$('registerForm').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget,d=formData(f),name=String(d.get('name')||''),password=String(d.get('password')||'');if(!validAccount(name,password)){message('registerMessage','Use a printable ASCII name and a password of 1–31 characters.',true);return;}if(!state.policy){message('registerMessage','Wait for the current policy to load.',true);return;}busy(f,true);message('registerMessage','');try{await api('/api/register',{method:'POST',body:{name,password,policy_version:state.policy.version,accept:'yes',game_id:state.currentGame}});f.reset();tab('login');message('loginMessage','Account created. Sign in to continue.');}catch(x){message('registerMessage',x.message,true);}finally{busy(f,false);}});
-for(const mode of ['Login','Register']){
- $('uya'+mode+'Form').addEventListener('submit',async e=>{
-  e.preventDefault();
-  const f=e.currentTarget,d=formData(f),msg='uya'+mode+'Message',register=mode==='Register';
-  const body={game_id:'rcuya',name:d.get('name'),password:d.get('password')};
-  if(!validAccount(body.name,body.password)||body.password!==body.password.trim()||!/^[\x20-\x7e]+$/.test(body.password)){
-   message(msg,'Use 1-31 printable ASCII characters without leading or trailing spaces.',true);return;
-  }
-  if(register){body.accept=d.has('accept')?'yes':'no';body.uya_policy=state.uyaPolicy;}
-  busy(f,true);message(msg,'');
-  try{
-   await api(register?'/api/register':'/api/login',{method:'POST',body});
-   f.reset();
-   if(register){
-    $('uyaLoginForm').elements.name.value=body.name;
-    message(msg,'Account created. Sign in here or use these credentials in the game.');
-   }else await session();
-  }catch(x){
-   message(msg,x.message,true);
-   if(register&&x.message.includes('current UYA EULA'))await loadUyaMenu();
-  }finally{busy(f,false);}
- });
-}
+$('registerForm').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget,d=formData(f),name=String(d.get('name')||''),password=String(d.get('password')||'');if(!validAccount(name,password)){message('registerMessage','Use a printable ASCII name and a password of 1–31 characters.',true);return;}const uya=state.currentGame==='rcuya';if(uya&&!state.uyaPolicy){await loadUyaMenu();if(!state.uyaPolicy){message('registerMessage','Account registration for this game is currently unavailable.',true);return;}}if(!uya&&!state.policy){message('registerMessage','Wait for the current policy to load.',true);return;}busy(f,true);message('registerMessage','');try{const body=uya?{name,password,uya_policy:state.uyaPolicy,accept:'yes',game_id:'rcuya'}:{name,password,policy_version:state.policy.version,accept:'yes',game_id:state.currentGame};await api('/api/register',{method:'POST',body});f.reset();tab('login');$('loginForm').elements.name.value=name;message('loginMessage','Account created. Sign in to continue.');}catch(x){message('registerMessage',x.message,true);if(uya&&x.message.includes('current UYA EULA'))await loadUyaMenu();}finally{busy(f,false);}});
 $('resetForm').addEventListener('submit',async e=>{e.preventDefault();const f=e.currentTarget,d=formData(f),name=String(d.get('name')||'').trim(),totp=String(d.get('totp')||'').trim(),password=String(d.get('password')||'');if(!validAccount(name,password)||!totp){message('resetMessage','Enter your agent name, 6-digit MFA code, and a new password of 1–31 characters.',true);return;}busy(f,true);message('resetMessage','');try{await api('/api/reset-password-mfa',{method:'POST',body:{name,password,totp}});f.reset();tab('login');message('loginMessage','Password reset complete. Sign in with your new password.');}catch(x){message('resetMessage',x.message,true);}finally{busy(f,false);}});
 $('mfaStartBtn').addEventListener('click',async()=>{message('mfaMessage','');try{const r=await api('/api/mfa',{method:'POST',body:{operation:'setup'}});state.pendingSecret=r.secret||'';$('mfaQrPath').setAttribute('d',r.qr_path||'');$('mfaSecretText').textContent=fmtSecret(state.pendingSecret);$('mfaUriText').textContent=r.uri||'';$('mfaEnrollStep').classList.remove('hidden');$('mfaEnableCode').focus();}catch(x){message('mfaMessage',x.message,true);}});
 $('mfaEnableForm').addEventListener('submit',async e=>{e.preventDefault();message('mfaMessage','');try{await api('/api/mfa',{method:'POST',body:{operation:'enable',secret:state.pendingSecret,code:$('mfaEnableCode').value.trim()}});state.mfaEnabled=true;state.pendingSecret='';$('mfaEnableCode').value='';$('mfaEnrollStep').classList.add('hidden');renderMfa();message('mfaMessage','Authenticator App MFA enabled.');}catch(x){message('mfaMessage',x.message,true);}});
