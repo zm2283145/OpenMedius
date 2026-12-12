@@ -92,8 +92,8 @@ form.row input[type=text]{flex:1 1 220px}
 .dc-app-tag{background:#5865f2;color:#fff;font-size:10px;font-weight:700;padding:1px 4px;border-radius:3px;margin-left:5px;vertical-align:middle}
 .dc-msg-time{color:#949ba4;font-size:11px;margin-left:6px}
 .dc-embed{background:#2b2d31;border-left:4px solid #2ecc71;border-radius:4px;padding:14px 16px;max-width:660px;width:100%;margin-left:46px;position:relative}
-.dc-embed-body{display:grid;grid-template-columns:1fr auto;gap:14px;align-items:start}
-.dc-embed-main{min-width:0;display:grid;gap:8px}
+.dc-embed-body{display:grid;grid-template-columns:1fr auto;gap:14px;align-items:stretch}
+.dc-embed-main{min-width:0;display:flex;flex-direction:column;gap:8px}
 .dc-psec{border:1px dashed transparent;border-radius:4px;padding:3px 4px;transition:border-color .12s;cursor:grab;position:relative}
 .dc-psec:hover{border-color:rgba(255,255,255,.18)}
 .dc-psec-tag{position:absolute;right:4px;top:2px;font-size:10px;color:#949ba4;opacity:0;pointer-events:none}
@@ -1689,7 +1689,8 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
     else if (f.id === "match_deltas") add(name, "**Daniel**: +12 kills, +45 shots\n**Lian**: +8 kills, +31 shots");
   });
 
-  const topTitle = $("dcPrevTopTitle"), main = $("dcPrevMain");
+  const topTitle = $("dcPrevTopTitle"), main = $("dcPrevMain"), footKeep = $("dcPrevFoot");
+  if (footKeep && footKeep.parentNode === main) embed.append(footKeep);
   topTitle.replaceChildren();
   main.replaceChildren();
   const order = (dcState.section_order || "title,subtitle,fields").split(",");
@@ -1803,7 +1804,7 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
 constexpr const char* kScriptDiscord4 = R"HTML(
   const thumbWrap = $("dcPrevThumbWrap"), bannerWrap = $("dcPrevBannerWrap");
   thumbWrap.replaceChildren(); bannerWrap.replaceChildren();
-  thumbWrap.style.cssText = "display:flex;flex-direction:column;gap:8px;align-items:flex-end;align-self:start";
+  thumbWrap.style.cssText = "display:flex;flex-direction:column;gap:8px;align-items:center;align-self:start";
   let tmode = dcState.thumbnail_mode || "right_bottom";
   if (tmode === "split_logo" || tmode === "bottom_right") tmode = "right_bottom";
   const covW = Number(dcState.cover_w) || 136, covH = Number(dcState.cover_h) || 192;
@@ -1883,7 +1884,10 @@ constexpr const char* kScriptDiscord4 = R"HTML(
     timeRow.style.cssText = "color:#949ba4;font-size:11px";
     foot.append(timeRow);
   }
+  foot.style.marginTop = "auto";
+  foot.style.paddingTop = "8px";
   foot.classList.remove("hidden");
+  main.append(foot);
 
   // Apply saved free-hand positions (even when Grid Lock is turned back ON!):
   embed.style.minHeight = "";

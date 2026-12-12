@@ -237,7 +237,15 @@ std::string run_discord_http(const std::string& method, const std::string& base_
     };
     std::string effective_payload = payload;
     bool rendered_card_ok = false;
-    if (card.render_card_image && std::filesystem::exists("/opt/omega_server/render_discord_card.py")) {
+    const bool use_card_renderer =
+        (card.render_card_image || card.thumbnail_mode == "right_bottom" || card.thumbnail_mode == "right_both") &&
+        std::filesystem::exists("/opt/omega_server/render_discord_card.py");
+    std::string dns_content;
+    if (const auto dpos = payload.find("**DNS:** `"); dpos != std::string::npos) {
+        const auto end_tick = payload.find('`', dpos + 10);
+        if (end_tick != std::string::npos) dns_content = payload.substr(dpos, end_tick - dpos + 1);
+    }
+    if (use_card_renderer) {
         char in_tmpl[] = "/tmp/omega_dc_in_XXXXXX";
         char out_tmpl[] = "/tmp/omega_dc_out_XXXXXX";
         const int in_fd = mkstemp(in_tmpl);
@@ -265,7 +273,7 @@ std::string run_discord_http(const std::string& method, const std::string& base_
                     std::filesystem::file_size(out_tmpl, ec) > 100 && !ec) {
                     attaches.push_back({out_tmpl, std::string("files[0]=@") + out_tmpl + ";filename=card.png;type=image/png"});
                     if (method == "PATCH") {
-                        effective_payload = "{\"content\":\"\",\"embeds\":[],\"attachments\":[{\"id\":0,\"filename\":\"card.png\"}]}";
+                        effective_payload = "{\"content\":\"" + dns_content + "\",\"embeds\":[],\"attachments\":[{\"id\":0,\"filename\":\"card.png\"}]}";
                     } else {
                         const std::string bot_name = card.bot_username.empty() ? "Omega Server" : card.bot_username;
                         std::string esc_name;
@@ -273,7 +281,7 @@ std::string run_discord_http(const std::string& method, const std::string& base_
                             if (c == '"' || c == '\\') esc_name.push_back('\\');
                             esc_name.push_back(c);
                         }
-                        effective_payload = "{\"username\":\"" + esc_name + "\"}";
+                        effective_payload = "{\"username\":\"" + esc_name + "\",\"content\":\"" + dns_content + "\"}";
                     }
                     rendered_card_ok = true;
                 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-import sys, os, io, re, json, base64, hashlib, urllib.request, urllib.parse
+import sys, os, io, re, json, base64, hashlib, datetime, urllib.request, urllib.parse
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
 
 SCALE = 2
-CARD_W = 650
+CARD_W = 660
 
 DEFAULT_FIELD_ORDER = [
     ("status", "Status"),
@@ -425,17 +425,18 @@ def render_card(in_path, out_path):
     has_right_cov = tmode in ("right_bottom", "right_both", "right")
     right_col_w = max(cov_w if has_right_cov else 0, log_w if has_right_logo else 0)
     main_w = full_w - (right_col_w + 16 if right_col_w > 0 else 0)
+    title_max_w = full_w - ((right_col_w + 14) if (has_right_logo or tmode == "right") else 0)
 
-    # First pass: compute layout positions in 1x (650px) coordinates
+    # First pass: compute layout positions in 1x (660px) coordinates
     draw_ops = []  # (kind, item_id, x, y, w, h, data)
     cur_y = pad_t
 
     order = [s.strip() for s in (cfg.get("section_order") or "title,subtitle,fields").split(",") if s.strip()]
     for sec in order:
         if sec == "title" and title_str:
-            th = draw_rich_text(dummy, ddraw, 0, 0, main_w * SCALE, title_str, f_title, f_title, (242, 243, 245), 20 * SCALE, cfg, dry_run=True) // SCALE
+            th = draw_rich_text(dummy, ddraw, 0, 0, title_max_w * SCALE, title_str, f_title, f_title, (242, 243, 245), 20 * SCALE, cfg, dry_run=True) // SCALE
             if "sec_title" not in free_map:
-                draw_ops.append(("title", "sec_title", pad_l, cur_y, main_w, th, title_str))
+                draw_ops.append(("title", "sec_title", pad_l, cur_y, title_max_w, th, title_str))
                 cur_y += th + 6
         elif sec == "subtitle" and desc_str:
             dh = draw_rich_text(dummy, ddraw, 0, 0, main_w * SCALE, desc_str, f_desc, f_fval_b, (219, 222, 225), 18 * SCALE, cfg, dry_run=True) // SCALE
@@ -479,18 +480,25 @@ def render_card(in_path, out_path):
             if col_idx > 0:
                 cur_y += row_h + 8
 
-    # Right column: Game Logo at top-right beside Title, and Cover Art directly below Logo in the Green Space
+    left_bottom_y = cur_y
+    right_bottom_y = pad_t
+    # Right column: Game Logo centered over the right column at top-right beside Title, and Cover Art directly below Logo
+    right_col_x = CARD_W - pad_r - right_col_w
     right_y = pad_t
     if has_right_logo and "art_logo" not in free_map:
-        draw_ops.append(("logo", "art_logo", CARD_W - pad_r - log_w, right_y, log_w, log_h, None))
+        lx = right_col_x + max(0, (right_col_w - log_w) // 2)
+        draw_ops.append(("logo", "art_logo", lx, right_y, log_w, log_h, None))
         right_y += log_h + 8
+        right_bottom_y = right_y
     if has_right_cov and "art_cover" not in free_map:
-        cov_x = CARD_W - pad_r - cov_w
+        cov_x = right_col_x + max(0, (right_col_w - cov_w) // 2)
         draw_ops.append(("cover", "art_cover", cov_x, right_y, cov_w, cov_h, None))
-        cur_y = max(cur_y, right_y + cov_h + 4)
+        right_bottom_y = right_y + cov_h
+        cur_y = max(cur_y, right_bottom_y + 4)
     elif tmode in ("logo_top_cover_bottom", "bottom") and "art_cover" not in free_map:
         draw_ops.append(("cover", "art_cover", pad_l, cur_y + 4, cov_w, cov_h, None))
         cur_y += cov_h + 10
+        left_bottom_y = cur_y
 
     # Add all free-placed items from free_map
     by_id_field = {"fld_" + bf["id"]: bf for bf in fields}
@@ -518,8 +526,8 @@ def render_card(in_path, out_path):
 
     max_bottom = cur_y
     for _, _, _, oy, _, oh, _ in draw_ops:
-        if oy + oh + 8 > max_bottom:
-            max_bottom = oy + oh + 8
+        if oy + oh + 6 > max_bottom:
+            max_bottom = oy + oh + 6
 
     dns_line = ""
     for ef in raw_fields:
@@ -529,14 +537,27 @@ def render_card(in_path, out_path):
     if not dns_line and foot_text.startswith("DNS:"):
         dns_line = foot_text
         foot_text = ""
-    has_ts = bool(emb.get("timestamp"))
-    foot_y = max_bottom + 2
-    if dns_line:
-        max_bottom = foot_y + 18
-        if has_ts or foot_text:
-            max_bottom += 16
-    elif has_ts or foot_text:
-        max_bottom = foot_y + 18
+    ts_raw = (emb.get("timestamp") or "").strip()
+    has_ts = bool(ts_raw)
+    ts_display = ""
+    if has_ts:
+        try:
+            dt = datetime.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            hour12 = dt.hour % 12 or 12
+            ampm = "AM" if dt.hour < 12 else "PM"
+            ts_display = f"Today at {hour12}:{dt.minute:02d} {ampm} UTC"
+        except Exception:
+            ts_display = "Today"
+    foot_h = (20 if dns_line else 0) + (16 if (has_ts or foot_text) else 0)
+    if foot_h > 0:
+        if has_right_cov and not free_map and right_bottom_y >= left_bottom_y + foot_h + 4:
+            foot_y = right_bottom_y - foot_h
+            max_bottom = max(max_bottom, right_bottom_y + 2)
+        else:
+            foot_y = left_bottom_y + 4 if not free_map else max_bottom + 2
+            max_bottom = max(max_bottom, foot_y + foot_h + 2)
+    else:
+        foot_y = max_bottom
 
     card_h = max(140, max_bottom + pad_b)
 
@@ -585,11 +606,30 @@ def render_card(in_path, out_path):
 
     cur_fy = foot_y
     if dns_line:
-        draw.text((pad_l * SCALE, cur_fy * SCALE), dns_line, font=f_fname, fill=(219, 222, 225, 255))
-        cur_fy += 17
+        if ":" in dns_line:
+            lbl_part, ip_part = dns_line.split(":", 1)
+            lbl_str = lbl_part.strip() + ": "
+            ip_str = ip_part.strip()
+        else:
+            lbl_str = "DNS: "
+            ip_str = dns_line
+        sx = pad_l * SCALE
+        sy = cur_fy * SCALE
+        draw.text((sx, sy + 1 * SCALE), lbl_str, font=f_fname, fill=(242, 243, 245, 255))
+        lb_box = draw.textbbox((0, 0), lbl_str, font=f_fname)
+        lx_off = sx + (lb_box[2] - lb_box[0])
+        ip_box = draw.textbbox((0, 0), ip_str, font=f_fname)
+        ip_w = ip_box[2] - ip_box[0]
+        pill_x1 = lx_off
+        pill_y1 = sy - 1 * SCALE
+        pill_x2 = lx_off + ip_w + 12 * SCALE
+        pill_y2 = sy + 16 * SCALE
+        draw.rounded_rectangle((pill_x1, pill_y1, pill_x2, pill_y2), radius=4 * SCALE, fill=(30, 31, 34, 255), outline=(63, 65, 71, 255), width=1)
+        draw.text((lx_off + 6 * SCALE, sy + 1 * SCALE), ip_str, font=f_fname, fill=(242, 243, 245, 255))
+        cur_fy += 20
     if has_ts or foot_text:
-        ft_label = foot_text if foot_text else "Live Match Status"
-        draw.text((pad_l * SCALE, cur_fy * SCALE), ft_label, font=f_foot, fill=(168, 175, 184, 255))
+        ft_label = foot_text if foot_text else ts_display
+        draw.text((pad_l * SCALE, cur_fy * SCALE), ft_label, font=f_foot, fill=(148, 155, 164, 255))
 
     # Boost contrast & crispness so rendered card text matches live Discord text vibrancy
     canvas = ImageEnhance.Contrast(canvas).enhance(1.08)
