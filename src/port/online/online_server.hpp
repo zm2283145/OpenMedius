@@ -133,13 +133,13 @@ struct ServerConfig {
         bool show_title_region = true;
         bool show_title_status_prefix = true;
         bool show_mission_subtitle = true;
-        bool show_top_logo = false;
+        bool show_top_logo = true;
         std::string mission_subtitle_prefix = "Mission: ";
         std::string thumbnail_mode = "right_bottom";  // "right_bottom" | "right_both" | "right" | "logo_only" | "logo_top_cover_bottom" | "bottom" | "none"
         bool show_timestamp = true;
         bool show_runtime_on_end = true;
         bool grid_lock = true;
-        bool render_card_image = true;
+        bool render_card_image = false;
         int cover_w = 136;
         int cover_h = 192;
         int logo_w = 104;

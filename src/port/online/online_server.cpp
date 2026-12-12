@@ -5695,6 +5695,8 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
     if ((card.thumbnail_mode == "bottom" || card.thumbnail_mode == "logo_top_cover_bottom") && !bottom_cover_url.empty()) {
         json << ",\"image\":{\"url\":" << discord_json_str(bottom_cover_url) << "}";
     }
+    const std::string dns_ip = !config_.public_ip.empty() ? config_.public_ip : std::string("127.0.0.1");
+    out_fields.push_back({"dns_ip", "\xE2\x80\x8B", "**DNS:** `" + dns_ip + "`", false});
     json << ",\"fields\":[";
     for (std::size_t i = 0; i < out_fields.size(); ++i) {
         if (i > 0) json << ",";
@@ -5703,8 +5705,6 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
              << ",\"inline\":" << (out_fields[i].is_inline ? "true" : "false") << "}";
     }
     json << "]";
-    const std::string dns_ip = !config_.public_ip.empty() ? config_.public_ip : std::string("127.0.0.1");
-    json << ",\"footer\":{\"text\":" << discord_json_str("DNS: " + dns_ip) << "}";
     if (card.show_timestamp && now > 0)
         json << ",\"timestamp\":" << discord_json_str(format_iso8601_utc(now));
     json << "}]}";
@@ -5986,6 +5986,8 @@ std::string OmegaServer::build_uya_discord_game_payload(const UyaMatchState& g, 
          card.thumbnail_mode == "bottom" || card.thumbnail_mode == "logo_top_cover_bottom") && !thumb_url.empty()) {
         json << ",\"image\":{\"url\":" << discord_json_str(thumb_url) << "}";
     }
+    const std::string dns_ip = !config_.public_ip.empty() ? config_.public_ip : std::string("127.0.0.1");
+    out_fields.push_back({"dns_ip", "\xE2\x80\x8B", "**DNS:** `" + dns_ip + "`", false});
     json << ",\"fields\":[";
     for (std::size_t i = 0; i < out_fields.size(); ++i) {
         if (i > 0) json << ",";
@@ -5994,8 +5996,6 @@ std::string OmegaServer::build_uya_discord_game_payload(const UyaMatchState& g, 
              << ",\"inline\":" << (out_fields[i].is_inline ? "true" : "false") << "}";
     }
     json << "]";
-    const std::string dns_ip = !config_.public_ip.empty() ? config_.public_ip : std::string("127.0.0.1");
-    json << ",\"footer\":{\"text\":" << discord_json_str("DNS: " + dns_ip) << "}";
     if (card.show_timestamp && now > 0)
         json << ",\"timestamp\":" << discord_json_str(format_iso8601_utc(now));
     json << "}]}";

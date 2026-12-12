@@ -3,7 +3,7 @@ import sys, os, io, re, json, base64, hashlib, urllib.request, urllib.parse
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
 
 SCALE = 2
-CARD_W = 580
+CARD_W = 650
 
 DEFAULT_FIELD_ORDER = [
     ("status", "Status"),
@@ -342,6 +342,8 @@ def assign_field_ids(embed_fields, cfg):
     out = []
     for ef in embed_fields:
         ename = ef.get("name", "")
+        if ename == "\u200b" and "DNS:" in ef.get("value", ""):
+            continue
         matched_id = None
         for sf in spec_fields:
             fid = sf["id"]
@@ -419,35 +421,28 @@ def render_card(in_path, out_path):
     pad_t = 12
     pad_b = 12
     full_w = CARD_W - pad_l - pad_r
-    has_right_logo = bool(cfg.get("show_top_logo", False)) and (tmode in ("right_both", "logo_top_cover_bottom", "logo_only"))
+    has_right_logo = bool(cfg.get("show_top_logo", True)) and (tmode in ("right_bottom", "right_both", "logo_top_cover_bottom", "logo_only"))
     has_right_cov = tmode in ("right_bottom", "right_both", "right")
     right_col_w = max(cov_w if has_right_cov else 0, log_w if has_right_logo else 0)
     main_w = full_w - (right_col_w + 16 if right_col_w > 0 else 0)
 
-    # First pass: compute layout positions in 1x (580px) coordinates
+    # First pass: compute layout positions in 1x (650px) coordinates
     draw_ops = []  # (kind, item_id, x, y, w, h, data)
     cur_y = pad_t
-    body_top_y = None
 
     order = [s.strip() for s in (cfg.get("section_order") or "title,subtitle,fields").split(",") if s.strip()]
     for sec in order:
         if sec == "title" and title_str:
-            # Title spans the full card width (Blue Space) so the game title + region fits on one line
-            tw = full_w if body_top_y is None else main_w
-            th = draw_rich_text(dummy, ddraw, 0, 0, tw * SCALE, title_str, f_title, f_title, (242, 243, 245), 20 * SCALE, cfg, dry_run=True) // SCALE
+            th = draw_rich_text(dummy, ddraw, 0, 0, main_w * SCALE, title_str, f_title, f_title, (242, 243, 245), 20 * SCALE, cfg, dry_run=True) // SCALE
             if "sec_title" not in free_map:
-                draw_ops.append(("title", "sec_title", pad_l, cur_y, tw, th, title_str))
+                draw_ops.append(("title", "sec_title", pad_l, cur_y, main_w, th, title_str))
                 cur_y += th + 6
         elif sec == "subtitle" and desc_str:
-            if body_top_y is None:
-                body_top_y = cur_y
             dh = draw_rich_text(dummy, ddraw, 0, 0, main_w * SCALE, desc_str, f_desc, f_fval_b, (219, 222, 225), 18 * SCALE, cfg, dry_run=True) // SCALE
             if "sec_subtitle" not in free_map:
                 draw_ops.append(("subtitle", "sec_subtitle", pad_l, cur_y, main_w, dh, desc_str))
                 cur_y += dh + 8
         elif sec == "fields":
-            if body_top_y is None:
-                body_top_y = cur_y
             inline_fields = []
             for bf in fields:
                 fid_key = "fld_" + bf["id"]
@@ -455,7 +450,7 @@ def render_card(in_path, out_path):
                     continue
                 inline_fields.append(bf)
 
-            # Lay out inline_fields in 3-column grid and full-width fields (Players/Cell) in main_w to the left of Green Space
+            # Lay out inline_fields in 3-column grid and full-width fields (Players/Cell) in main_w to the left of Right Column
             col_gap = 12
             col_w = (main_w - col_gap * 2) // 3
             col_idx = 0
@@ -484,11 +479,8 @@ def render_card(in_path, out_path):
             if col_idx > 0:
                 cur_y += row_h + 8
 
-    if body_top_y is None:
-        body_top_y = cur_y
-
-    # Right column (Green Space, directly below Title row): Cover Art (and optional Logo if right_both)
-    right_y = body_top_y
+    # Right column: Game Logo at top-right beside Title, and Cover Art directly below Logo in the Green Space
+    right_y = pad_t
     if has_right_logo and "art_logo" not in free_map:
         draw_ops.append(("logo", "art_logo", CARD_W - pad_r - log_w, right_y, log_w, log_h, None))
         right_y += log_h + 8
@@ -529,11 +521,21 @@ def render_card(in_path, out_path):
         if oy + oh + 8 > max_bottom:
             max_bottom = oy + oh + 8
 
+    dns_line = ""
+    for ef in raw_fields:
+        if ef.get("name") == "\u200b" and "DNS:" in ef.get("value", ""):
+            dns_line = ef.get("value", "").replace("*", "").replace("`", "").strip()
     foot_text = ((emb.get("footer") or {}).get("text") or "").strip()
+    if not dns_line and foot_text.startswith("DNS:"):
+        dns_line = foot_text
+        foot_text = ""
     has_ts = bool(emb.get("timestamp"))
-    has_foot = bool(foot_text or has_ts)
-    if has_foot:
-        foot_y = max_bottom + 2
+    foot_y = max_bottom + 2
+    if dns_line:
+        max_bottom = foot_y + 18
+        if has_ts or foot_text:
+            max_bottom += 16
+    elif has_ts or foot_text:
         max_bottom = foot_y + 18
 
     card_h = max(140, max_bottom + pad_b)
@@ -581,11 +583,13 @@ def render_card(in_path, out_path):
                 rounded = round_corners(resized, 6 * SCALE)
                 canvas.paste(rounded, (sx, sy), rounded)
 
-    if has_foot:
+    cur_fy = foot_y
+    if dns_line:
+        draw.text((pad_l * SCALE, cur_fy * SCALE), dns_line, font=f_fname, fill=(219, 222, 225, 255))
+        cur_fy += 17
+    if has_ts or foot_text:
         ft_label = foot_text if foot_text else "Live Match Status"
-        if foot_text and has_ts:
-            ft_label = f"{foot_text} \u2022 Live Match Status"
-        draw.text((pad_l * SCALE, foot_y * SCALE), ft_label, font=f_foot, fill=(168, 175, 184, 255))
+        draw.text((pad_l * SCALE, cur_fy * SCALE), ft_label, font=f_foot, fill=(168, 175, 184, 255))
 
     # Boost contrast & crispness so rendered card text matches live Discord text vibrancy
     canvas = ImageEnhance.Contrast(canvas).enhance(1.08)

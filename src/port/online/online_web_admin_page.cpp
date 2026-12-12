@@ -91,14 +91,14 @@ form.row input[type=text]{flex:1 1 220px}
 .dc-bot-name{font-weight:600;color:#f2f3f5;font-size:15px}
 .dc-app-tag{background:#5865f2;color:#fff;font-size:10px;font-weight:700;padding:1px 4px;border-radius:3px;margin-left:5px;vertical-align:middle}
 .dc-msg-time{color:#949ba4;font-size:11px;margin-left:6px}
-.dc-embed{background:#2b2d31;border-left:4px solid #2ecc71;border-radius:4px;padding:14px 16px;max-width:600px;width:100%;margin-left:46px;position:relative}
-.dc-embed-body{display:grid;grid-template-columns:1fr auto;gap:12px;align-items:start}
+.dc-embed{background:#2b2d31;border-left:4px solid #2ecc71;border-radius:4px;padding:14px 16px;max-width:660px;width:100%;margin-left:46px;position:relative}
+.dc-embed-body{display:grid;grid-template-columns:1fr auto;gap:14px;align-items:start}
 .dc-embed-main{min-width:0;display:grid;gap:8px}
 .dc-psec{border:1px dashed transparent;border-radius:4px;padding:3px 4px;transition:border-color .12s;cursor:grab;position:relative}
 .dc-psec:hover{border-color:rgba(255,255,255,.18)}
 .dc-psec-tag{position:absolute;right:4px;top:2px;font-size:10px;color:#949ba4;opacity:0;pointer-events:none}
 .dc-psec:hover .dc-psec-tag{opacity:1}
-.dc-embed-title{color:#f2f3f5;font-weight:700;font-size:15px;line-height:1.3;word-break:break-word}
+.dc-embed-title{color:#f2f3f5;font-weight:700;font-size:15px;line-height:1.3;white-space:nowrap}
 .dc-embed-desc{color:#dbdee1;font-size:13px;line-height:1.35;white-space:pre-wrap;word-break:break-word}
 .dc-embed-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 12px}
 .dc-pfield{min-width:0;border:1px dashed transparent;border-radius:4px;padding:4px 5px;cursor:grab;position:relative;background:rgba(255,255,255,.015)}
@@ -1726,8 +1726,7 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
     if (sec === "title") {
       secEl.append(el("div", fullTitle, "dc-embed-title"));
       dcBindFreeItem(secEl, "sec_title", embed);
-      if (sIdx === 0) topTitle.append(secEl);
-      else main.append(secEl);
+      main.append(secEl);
     } else if (sec === "subtitle") {
       if (missionLine) {
         const d = el("div", null, "dc-embed-desc");
@@ -1842,10 +1841,10 @@ constexpr const char* kScriptDiscord4 = R"HTML(
     return thLogo;
   };
   if (tmode === "right_bottom" || tmode === "right_both" || tmode === "right") {
-    if (tmode === "right_both" && dcState.show_top_logo !== false) thumbWrap.append(makeLogoBox());
+    if ((tmode === "right_bottom" || tmode === "right_both") && dcState.show_top_logo !== false) thumbWrap.append(makeLogoBox());
     const thCov = el("div", null, "dc-thumb");
     thCov.style.cssText = "width:" + covW + "px;height:" + covH + "px;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,.35)";
-    thCov.title = "Game Cover Art (Right Side below Title). Drag bottom-right corner handle to resize, or uncheck Grid Lock to place anywhere.";
+    thCov.title = "Game Cover Art (below Game Logo on Right Side). Drag bottom-right corner handle to resize, or uncheck Grid Lock to place anywhere.";
     thCov.append(dcMakeCoverSvg(reg));
     dcAttachResizeGrip(thCov, "art_cover");
     bindArtDrag(thCov, "art_cover");
@@ -1862,8 +1861,28 @@ constexpr const char* kScriptDiscord4 = R"HTML(
     bannerWrap.append(bn);
   }
   const foot = $("dcPrevFoot");
-  const dnsText = "DNS: " + (window.dcServerDnsIp || "40.117.248.140");
-  foot.textContent = dcState.show_timestamp ? (dnsText + " \u2022 Today at 7:01 PM") : dnsText;
+  foot.replaceChildren();
+  const dnsIp = window.dcServerDnsIp || "40.117.248.140";
+  const dnsRow = el("div");
+  dnsRow.style.cssText = "color:#dbdee1;font-size:12px;margin-bottom:4px;user-select:text";
+  const dnsLbl = el("span", "DNS: ");
+  dnsLbl.style.fontWeight = "700";
+  const ipCode = el("code", dnsIp);
+  ipCode.style.cssText = "background:#1e1f22;color:#f2f3f5;padding:1px 6px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;user-select:all;cursor:pointer;border:1px solid #3f4147";
+  ipCode.title = "Click or highlight to copy server IP";
+  ipCode.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(dnsIp).then(() => toast("Copied DNS IP: " + dnsIp));
+    }
+  });
+  dnsRow.append(dnsLbl, ipCode);
+  foot.append(dnsRow);
+  if (dcState.show_timestamp) {
+    const timeRow = el("div", "Today at 7:01 PM");
+    timeRow.style.cssText = "color:#949ba4;font-size:11px";
+    foot.append(timeRow);
+  }
   foot.classList.remove("hidden");
 
   // Apply saved free-hand positions (even when Grid Lock is turned back ON!):
