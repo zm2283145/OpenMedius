@@ -50,6 +50,10 @@ void DnsResponder::add(const std::string& name, std::uint32_t ip) {
 std::optional<std::uint32_t> DnsResponder::lookup(const std::string& name) const {
     const std::string n = lower(name);
     if (auto it = exact_.find(n); it != exact_.end()) return it->second;
+    for (const auto& [exact_name, ip] : exact_)
+        if (exact_name.find('.') != std::string::npos && n.size() > exact_name.size() &&
+            n.compare(0, exact_name.size(), exact_name) == 0 && n[exact_name.size()] == '.')
+            return ip;
     for (const auto& [suffix, ip] : wildcard_)
         if (n.size() > suffix.size() && n.compare(n.size() - suffix.size(), suffix.size(), suffix) == 0 &&
             n[n.size() - suffix.size() - 1] == '.')
@@ -75,8 +79,8 @@ DnsResponder::Result DnsResponder::handle(std::span<const std::uint8_t> q, bool 
         r.kind = Kind::Forward;
         return r;
     }
-    // The reply: the id, QR, the opcode and RD copied, AA for our names, RA when we forward; the question copied.
-    std::uint16_t rflags = static_cast<std::uint16_t>(0x8000 | (flags & 0x7900) | (can_forward ? 0x0080 : 0));
+    // The reply: the id, QR, the opcode and RD copied, AA for our names, RA when we forward or answer; the question copied.
+    std::uint16_t rflags = static_cast<std::uint16_t>(0x8000 | (flags & 0x7900) | ((can_forward || ip) ? 0x0080 : 0));
     const bool answer = ip.has_value() && r.qtype == 1;
     if (ip) rflags |= 0x0400;
     else rflags |= 5;  // REFUSED
