@@ -3157,27 +3157,34 @@ void test_original_connect_flow() {
     require(get_i32(h.take_one(1, mid::SetLocalizationParamsResponse).body, 0x18) == 0, "SetLocalizationParams (163 -> 164)");
     h.send(1, mid::GetLocations, mk(0x26, "1", key));  // SFOLobby_ServerMuisGetRegionList 0x00442d80
     const auto regions = h.take(1, mid::GetLocationsResponse);
-    static constexpr const char* kExpectedRegions[6] = {
+    static constexpr const char* kExpectedRegions[7] = {
         "USA",
         "EUROPE",
         "ASIA",
         "USA (CHEATS ALLOWED)",
         "EUROPE (CHEATS ALLOWED)",
         "ASIA (CHEATS ALLOWED)",
+        "EXPERIMENTAL",
     };
-    require(regions.size() == 6, "the region list (141): 6 rows (USA, EUROPE, ASIA + CHEATS ALLOWED variants)");
-    for (std::size_t i = 0; i < 6; ++i) {
+    require(regions.size() == 7, "the region list (141): 7 rows (USA, EUROPE, ASIA + CHEATS ALLOWED variants + EXPERIMENTAL)");
+    for (std::size_t i = 0; i < 7; ++i) {
         require(regions[i].body.size() == 0x64 &&
                     get_i32(regions[i].body, 0x18) == static_cast<std::int32_t>(i + 1) &&
                     get_str(regions[i].body, 0x1c, 64) == kExpectedRegions[i] &&
                     get_i32(regions[i].body, 0x5c) == 0 &&
-                    regions[i].body[0x60] == (i + 1 == 6 ? 1 : 0),
+                    regions[i].body[0x60] == (i + 1 == 7 ? 1 : 0),
                 "GetLocations row " + std::to_string(i + 1) + ": LocationID +18, name +1c, status +5c 0, EndOfList +60 (0x00446ea0)");
         require(std::string_view(OmegaServer::location_name(static_cast<std::int32_t>(i + 1))) == kExpectedRegions[i],
                 "OmegaServer::location_name matches region " + std::to_string(i + 1));
     }
+    h.server.manage_sfos_region(7, "disable", "test");
+    h.send(1, mid::GetLocations, mk(0x26, "1", key));
+    const auto regions_disabled = h.take(1, mid::GetLocationsResponse);
+    require(regions_disabled.size() == 6 && regions_disabled.back().body[0x60] == 1,
+            "disabling EXPERIMENTAL hides region 7 from GetLocations and marks row 6 EndOfList");
+    h.server.manage_sfos_region(7, "enable", "test");
     require(std::string_view(OmegaServer::location_name(99)) == "USA", "unknown location_id defaults to USA");
-    for (std::int32_t loc_id : {99, 2, 3, 4, 5, 6, 1}) {
+    for (std::int32_t loc_id : {99, 2, 3, 4, 5, 6, 7, 1}) {
         std::vector<std::uint8_t> pick = mk(0x2c, "1", key);  // SFOLobby_RegionSelect 0x00442840
         put_i32(pick, 0x28, loc_id);
         h.send(1, mid::PickLocation, pick);
@@ -4332,8 +4339,9 @@ void test_discord_and_mission_decode() {
                 OmegaServer::location_name(3) == "ASIA" &&
                 OmegaServer::location_name(4) == "USA (CHEATS ALLOWED)" &&
                 OmegaServer::location_name(5) == "EUROPE (CHEATS ALLOWED)" &&
-                OmegaServer::location_name(6) == "ASIA (CHEATS ALLOWED)",
-            "location_name maps all 6 regions");
+                OmegaServer::location_name(6) == "ASIA (CHEATS ALLOWED)" &&
+                OmegaServer::location_name(7) == "EXPERIMENTAL",
+            "location_name maps all 7 regions");
 
     Harness h;
     struct Event {

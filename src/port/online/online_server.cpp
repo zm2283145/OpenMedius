@@ -913,7 +913,7 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
     std::istringstream in{std::string(text)};
     std::string line;
     std::string* target = nullptr;
-    std::string usage, privacy, uya_usage, discord_webhook, discord_card, uya_discord_card, game_modules_spec;
+    std::string usage, privacy, uya_usage, discord_webhook, discord_card, uya_discord_card, game_modules_spec, sfos_regions_spec;
     std::map<std::string, std::string> extra_module_cards;
     bool has_uya_usage_section = false;
     bool has_uya_announcement_section = false;
@@ -921,6 +921,7 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
     bool has_discord_card_section = false;
     bool has_uya_discord_card_section = false;
     bool has_game_modules_section = false;
+    bool has_sfos_regions_section = false;
     std::vector<std::string> announcements;
     std::vector<std::string> uya_announcements;
     std::uint32_t version = cfg.policy_version;
@@ -955,6 +956,8 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
             target = &extra_module_cards[gid], any_section = true;
         } else if (t == "[game_modules]") {
             target = &game_modules_spec, has_game_modules_section = true, any_section = true;
+        } else if (t == "[sfos_regions]") {
+            target = &sfos_regions_spec, has_sfos_regions_section = true, any_section = true;
         } else if (target) {
             append(*target, line);
         } else if (t.empty() || t[0] == '#') {
@@ -1015,6 +1018,23 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
         std::vector<ServerConfig::GameModuleConfig> parsed;
         if (parse_game_modules_config(spec, parsed)) cfg.game_modules = std::move(parsed);
     }
+    if (has_sfos_regions_section) {
+        cfg.disabled_sfos_regions.clear();
+        std::string spec = trim(strip(sfos_regions_spec));
+        if (spec.rfind("disabled=", 0) == 0) spec = spec.substr(9);
+        std::size_t p = 0;
+        while (p < spec.size()) {
+            const std::size_t end = spec.find_first_of(",;\n\r \t", p);
+            const std::string tok = spec.substr(p, end == std::string::npos ? std::string::npos : end - p);
+            if (!tok.empty()) {
+                const int rid = std::atoi(tok.c_str());
+                if (rid >= kLocationUsa && rid <= kLocationExperimental)
+                    cfg.disabled_sfos_regions.insert(rid);
+            }
+            if (end == std::string::npos) break;
+            p = end + 1;
+        }
+    }
     cfg.policy_version = version;
 }
 
@@ -1038,6 +1058,16 @@ std::string format_policy_file(const ServerConfig& cfg) {
     }
     if (cfg.game_modules != ServerConfig::default_game_modules())
         out << "[game_modules]\n" << format_game_modules_config(cfg.game_modules) << "\n";
+    if (!cfg.disabled_sfos_regions.empty()) {
+        out << "[sfos_regions]\ndisabled=";
+        bool first = true;
+        for (std::int32_t rid : cfg.disabled_sfos_regions) {
+            if (!first) out << ',';
+            first = false;
+            out << rid;
+        }
+        out << "\n";
+    }
     return out.str();
 }
 
@@ -1673,6 +1703,7 @@ const char* OmegaServer::location_name(std::int32_t location_id) {
     case kLocationUsaCheats: return "USA (CHEATS ALLOWED)";
     case kLocationEuropeCheats: return "EUROPE (CHEATS ALLOWED)";
     case kLocationAsiaCheats: return "ASIA (CHEATS ALLOWED)";
+    case kLocationExperimental: return "EXPERIMENTAL";
     case 40: return "Aquatos";
     case 41: return "Metropolis";
     case 42: return "Marcadia";
@@ -1680,6 +1711,11 @@ const char* OmegaServer::location_name(std::int32_t location_id) {
     case 44: return "Veldin";
     default: return "USA";
     }
+}
+
+bool OmegaServer::sfos_region_enabled(std::int32_t location_id) const {
+    return location_id >= kLocationUsa && location_id <= kLocationExperimental &&
+           config_.disabled_sfos_regions.count(location_id) == 0;
 }
 
 namespace {
@@ -1690,7 +1726,7 @@ std::int32_t parse_region_from_channel_name(std::string_view name) {
         const std::string_view rest = name.substr(kLobbyPrefix.size());
         const std::size_t end = rest.find_first_of("_:");
         const std::string_view tok = (end == std::string_view::npos) ? rest : rest.substr(0, end);
-        if (tok.size() == 1 && tok[0] >= '1' && tok[0] <= '6') return tok[0] - '0';
+        if (tok.size() == 1 && tok[0] >= '1' && tok[0] <= '7') return tok[0] - '0';
         return 0;
     }
     const std::size_t last_u = name.rfind('_');
@@ -1698,13 +1734,77 @@ std::int32_t parse_region_from_channel_name(std::string_view name) {
         const std::size_t prev_u = name.rfind('_', last_u - 1);
         if (prev_u != std::string_view::npos && last_u == prev_u + 2) {
             const char ch = name[prev_u + 1];
-            if (ch >= '1' && ch <= '6') return ch - '0';
+            if (ch >= '1' && ch <= '7') return ch - '0';
         }
     }
     return 0;
 }
 
 }  // namespace
+
+std::string OmegaServer::manage_sfos_region(std::int32_t location_id, std::string_view op, std::string_view who) {
+    if (location_id < kLocationUsa || location_id > kLocationExperimental)
+        return "region: invalid SFOS region ID (expected 1..7)";
+    const std::string rname = location_name(location_id);
+    if (op == "enable" || op == "online") {
+        config_.disabled_sfos_regions.erase(location_id);
+        save_policy();
+        log("admin (" + std::string(who) + "): sfos region " + std::to_string(location_id) + " (" + rname + ") enabled");
+        return "SFOS region '" + rname + "' enabled and visible to players";
+    }
+    if (op != "disable" && op != "shutdown" && op != "restart")
+        return "region: expected enable | disable | shutdown | restart";
+
+    const bool disable_region = (op == "disable" || op == "shutdown");
+    if (disable_region) config_.disabled_sfos_regions.insert(location_id);
+    else config_.disabled_sfos_regions.erase(location_id);
+    save_policy();
+
+    std::vector<std::uint32_t> target_worlds;
+    for (const auto& [wid, g] : games_) {
+        if (game_id_for_app(g.app_id) == "sfos" && g.location_id == location_id)
+            target_worlds.push_back(wid);
+    }
+    const char* close_why = disable_region ? "region shut down by admin" : "region restarted by admin";
+    for (std::uint32_t wid : target_worlds) close_world(wid, close_why);
+
+    std::size_t removed_channels = 0;
+    for (auto it = channels_.begin(); it != channels_.end();) {
+        if (game_id_for_app(it->second.app_id) == "sfos" &&
+            parse_region_from_channel_name(it->second.name) == location_id) {
+            it = channels_.erase(it);
+            ++removed_channels;
+        } else {
+            ++it;
+        }
+    }
+
+    std::vector<std::uint32_t> target_conns;
+    for (auto& [cid, c] : conns_) {
+        if (c.closing) continue;
+        const std::string gid = c.game_id.empty() ? game_id_for_app(c.app_id) : c.game_id;
+        if (gid == "sfos" && location_of(c) == location_id && c.account_id != 0)
+            target_conns.push_back(cid);
+    }
+    const std::string notice_msg = disable_region
+        ? ("Region " + rname + " has been shut down by an administrator.")
+        : ("Region " + rname + " is restarting; please reconnect.");
+    for (std::uint32_t cid : target_conns) {
+        auto it = conns_.find(cid);
+        if (it == conns_.end() || it->second.closing) continue;
+        if (it->second.account_id != 0) account_location_.erase(it->second.account_id);
+        kick_conn(it->second, notice_msg);
+    }
+    broadcast_roster();
+    log("admin (" + std::string(who) + "): sfos region " + std::to_string(location_id) + " (" + rname + ") " +
+        std::string(op) + " (" + std::to_string(target_worlds.size()) + " game(s) closed, " +
+        std::to_string(target_conns.size()) + " player(s) disconnected, " +
+        std::to_string(removed_channels) + " channel(s) reset)");
+    std::ostringstream out;
+    out << "SFOS region '" << rname << "' " << (disable_region ? "disabled/shut down" : "restarted")
+        << " (" << target_worlds.size() << " game(s) closed, " << target_conns.size() << " player(s) disconnected)";
+    return out.str();
+}
 
 std::int32_t OmegaServer::location_of(const Conn& c) const {
     if (c.location_id != 0) return c.location_id;
@@ -1750,13 +1850,19 @@ void OmegaServer::on_get_locations(Conn& c, std::span<const std::uint8_t> req) {
         {kLocationUsaCheats, "USA (CHEATS ALLOWED)"},
         {kLocationEuropeCheats, "EUROPE (CHEATS ALLOWED)"},
         {kLocationAsiaCheats, "ASIA (CHEATS ALLOWED)"},
+        {kLocationExperimental, "EXPERIMENTAL"},
     };
-    for (std::size_t i = 0; i < std::size(kLocations); ++i) {
+    std::vector<std::pair<std::int32_t, const char*>> enabled_locs;
+    for (const auto& loc : kLocations) {
+        if (sfos_region_enabled(loc.first)) enabled_locs.push_back(loc);
+    }
+    if (enabled_locs.empty()) enabled_locs.push_back(kLocations[0]);
+    for (std::size_t i = 0; i < enabled_locs.size(); ++i) {
         auto r = response(req, msize::GetLocationsResponse);
-        put_i32(r, 0x18, kLocations[i].first);
-        put_str(r, 0x1c, 64, kLocations[i].second);
+        put_i32(r, 0x18, enabled_locs[i].first);
+        put_str(r, 0x1c, 64, enabled_locs[i].second);
         put_i32(r, 0x5c, status::Success);
-        r[0x60] = (i + 1 == std::size(kLocations)) ? 1 : 0;  // EndOfList
+        r[0x60] = (i + 1 == enabled_locs.size()) ? 1 : 0;  // EndOfList
         send(c.id, mid::GetLocationsResponse, r);
     }
 }
@@ -1765,9 +1871,15 @@ void OmegaServer::on_get_locations(Conn& c, std::span<const std::uint8_t> req) {
 // the response (0x1c) is only waited for (SFOLobby_Callback_PickLocation 0x00446e50 keeps it), status +0x18.
 void OmegaServer::on_pick_location(Conn& c, std::span<const std::uint8_t> req) {
     const std::int32_t id = get_i32(req, 0x28);
+    std::int32_t fallback_loc = kLocationUsa;
+    for (std::int32_t cand = kLocationUsa; cand <= kLocationExperimental; ++cand) {
+        if (sfos_region_enabled(cand)) { fallback_loc = cand; break; }
+    }
     const std::int32_t loc = (c.game_id == "rcuya" && id >= 40 && id < 100) ? id
-                           : (id >= kLocationUsa && id <= kLocationAsiaCheats) ? id
-                                                                               : kLocationUsa;
+                           : (id >= kLocationUsa && id <= kLocationExperimental &&
+                              (sfos_region_enabled(id) || c.admin || c.moderator))
+                               ? id
+                               : fallback_loc;
     c.location_id = loc;
     if (c.account_id != 0) account_location_[c.account_id] = loc;
     auto r = response(req, msize::PickLocationResponse);
@@ -5432,7 +5544,7 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
     const std::uint64_t now = clock_ ? clock_() : 0;
     const std::uint64_t elapsed_sec = ended ? duration_seconds : (now > g.created && g.created > 0 ? now - g.created : 0);
     const auto host_sf = find_stats(g.host_account);
-    const bool cheats_on = (g.location_id >= kLocationUsaCheats && g.location_id <= kLocationAsiaCheats) || config_.allow_cheats;
+    const bool cheats_on = (g.location_id >= kLocationUsaCheats && g.location_id <= kLocationExperimental) || config_.allow_cheats;
     std::string match_deltas_text;
     for (const auto& [pid, p] : g.results) {
         if (!valid_stats(p.entry) || !valid_stats(p.final)) continue;
@@ -6325,6 +6437,20 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         } else {
             return "gamemodule: list | status <id> <online|maintenance|disabled> | drain <id> | pool <id> <local|remote> [endpoint] | separate_users <id> <0|1> | webhook <id> [url|clear] | add <id> <app_ids_csv> <name>";
         }
+    } else if (cmd == "region" && w.size() >= 2) {
+        if (w[1] == "list") {
+            out << "sfos regions: " << kLocationExperimental;
+            for (std::int32_t rid = kLocationUsa; rid <= kLocationExperimental; ++rid) {
+                out << "\n  " << rid << ": " << location_name(rid)
+                    << " [" << (sfos_region_enabled(rid) ? "online" : "disabled") << "]";
+            }
+            return out.str();
+        }
+        if (w.size() == 3) {
+            const int rid = std::atoi(w[1].c_str());
+            return manage_sfos_region(rid, w[2], who);
+        }
+        return "region: list | <1..7> <enable|disable|shutdown|restart>";
     } else if (cmd == "mfa" && w.size() >= 3) {
         if (w[2] == "off") {
             if (!accounts_.set_totp(w[1], "")) return "mfa: no account '" + w[1] + "'";

@@ -3,7 +3,7 @@ import sys, os, io, re, json, base64, hashlib, urllib.request, urllib.parse
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
 
 SCALE = 2
-CARD_W = 520
+CARD_W = 580
 
 DEFAULT_FIELD_ORDER = [
     ("status", "Status"),
@@ -415,43 +415,47 @@ def render_card(in_path, out_path):
     ddraw = ImageDraw.Draw(dummy)
 
     pad_l = 18  # 4px border + 14px padding
-    pad_r = 14
+    pad_r = 16
     pad_t = 12
     pad_b = 12
-    has_right_logo = bool(cfg.get("show_top_logo", True)) and (tmode in ("right_bottom", "right_both", "logo_top_cover_bottom", "logo_only"))
-    has_right_cov_top = (tmode == "right")
-    right_col_w = log_w if has_right_logo else (cov_w if has_right_cov_top else 0)
-    main_w = CARD_W - pad_l - pad_r - (right_col_w + 12 if right_col_w > 0 else 0)
+    full_w = CARD_W - pad_l - pad_r
+    has_right_logo = bool(cfg.get("show_top_logo", False)) and (tmode in ("right_both", "logo_top_cover_bottom", "logo_only"))
+    has_right_cov = tmode in ("right_bottom", "right_both", "right")
+    right_col_w = max(cov_w if has_right_cov else 0, log_w if has_right_logo else 0)
+    main_w = full_w - (right_col_w + 16 if right_col_w > 0 else 0)
 
-    # First pass: compute layout positions in 1x (520px) coordinates
+    # First pass: compute layout positions in 1x (580px) coordinates
     draw_ops = []  # (kind, item_id, x, y, w, h, data)
     cur_y = pad_t
+    body_top_y = None
 
     order = [s.strip() for s in (cfg.get("section_order") or "title,subtitle,fields").split(",") if s.strip()]
     for sec in order:
         if sec == "title" and title_str:
-            th = draw_rich_text(dummy, ddraw, 0, 0, main_w * SCALE, title_str, f_title, f_title, (242, 243, 245), 20 * SCALE, cfg, dry_run=True) // SCALE
+            # Title spans the full card width (Blue Space) so the game title + region fits on one line
+            tw = full_w if body_top_y is None else main_w
+            th = draw_rich_text(dummy, ddraw, 0, 0, tw * SCALE, title_str, f_title, f_title, (242, 243, 245), 20 * SCALE, cfg, dry_run=True) // SCALE
             if "sec_title" not in free_map:
-                draw_ops.append(("title", "sec_title", pad_l, cur_y, main_w, th, title_str))
+                draw_ops.append(("title", "sec_title", pad_l, cur_y, tw, th, title_str))
                 cur_y += th + 6
         elif sec == "subtitle" and desc_str:
+            if body_top_y is None:
+                body_top_y = cur_y
             dh = draw_rich_text(dummy, ddraw, 0, 0, main_w * SCALE, desc_str, f_desc, f_fval_b, (219, 222, 225), 18 * SCALE, cfg, dry_run=True) // SCALE
             if "sec_subtitle" not in free_map:
                 draw_ops.append(("subtitle", "sec_subtitle", pad_l, cur_y, main_w, dh, desc_str))
                 cur_y += dh + 8
         elif sec == "fields":
+            if body_top_y is None:
+                body_top_y = cur_y
             inline_fields = []
-            bottom_full_fields = []
             for bf in fields:
                 fid_key = "fld_" + bf["id"]
                 if fid_key in free_map:
                     continue
-                if not bf["inline"] and tmode in ("right_bottom", "right_both"):
-                    bottom_full_fields.append(bf)
-                else:
-                    inline_fields.append(bf)
+                inline_fields.append(bf)
 
-            # Lay out inline_fields in 3-column grid across main_w
+            # Lay out inline_fields in 3-column grid and full-width fields (Players/Cell) in main_w to the left of Green Space
             col_gap = 12
             col_w = (main_w - col_gap * 2) // 3
             col_idx = 0
@@ -465,7 +469,7 @@ def render_card(in_path, out_path):
                     fw = main_w
                     fh = 16 + (draw_rich_text(dummy, ddraw, 0, 0, fw * SCALE, bf["value"], f_fval, f_fval_b, (219, 222, 225), 18 * SCALE, cfg, dry_run=True) // SCALE)
                     draw_ops.append(("field", "fld_" + bf["id"], pad_l, cur_y, fw, fh, bf))
-                    cur_y += fh + 8
+                    cur_y += fh + 6
                 else:
                     fx = pad_l + col_idx * (col_w + col_gap)
                     fh = 16 + (draw_rich_text(dummy, ddraw, 0, 0, col_w * SCALE, bf["value"], f_fval, f_fval_b, (219, 222, 225), 18 * SCALE, cfg, dry_run=True) // SCALE)
@@ -480,33 +484,18 @@ def render_card(in_path, out_path):
             if col_idx > 0:
                 cur_y += row_h + 8
 
-            # Bottom split row: left = bottom_full_fields (Players, Agency Cell), right = Cover Art under Session Time!
-            split_top_y = cur_y + 2
-            left_full_w = (CARD_W - pad_l - pad_r - cov_w - 14) if (tmode == "right_bottom" and "art_cover" not in free_map) else main_w
-            left_y = split_top_y
-            for bf in bottom_full_fields:
-                fh = 16 + (draw_rich_text(dummy, ddraw, 0, 0, left_full_w * SCALE, bf["value"], f_fval, f_fval_b, (219, 222, 225), 18 * SCALE, cfg, dry_run=True) // SCALE)
-                draw_ops.append(("field", "fld_" + bf["id"], pad_l, left_y, left_full_w, fh, bf))
-                left_y += fh + 8
+    if body_top_y is None:
+        body_top_y = cur_y
 
-            if tmode == "right_bottom" and "art_cover" not in free_map:
-                cov_x = CARD_W - pad_r - cov_w
-                cov_y = split_top_y
-                draw_ops.append(("cover", "art_cover", cov_x, cov_y, cov_w, cov_h, None))
-                cur_y = max(left_y, cov_y + cov_h + 6)
-            else:
-                cur_y = left_y
-
-    # Default positions for art_logo and non-right_bottom art_cover when not in free_map
+    # Right column (Green Space, directly below Title row): Cover Art (and optional Logo if right_both)
+    right_y = body_top_y
     if has_right_logo and "art_logo" not in free_map:
-        draw_ops.append(("logo", "art_logo", CARD_W - pad_r - log_w, pad_t, log_w, log_h, None))
-    if tmode == "right_both" and "art_cover" not in free_map:
-        cy = pad_t + log_h + 8
-        draw_ops.append(("cover", "art_cover", CARD_W - pad_r - cov_w, cy, cov_w, cov_h, None))
-        cur_y = max(cur_y, cy + cov_h + 6)
-    elif tmode == "right" and "art_cover" not in free_map:
-        draw_ops.append(("cover", "art_cover", CARD_W - pad_r - cov_w, pad_t, cov_w, cov_h, None))
-        cur_y = max(cur_y, pad_t + cov_h + 6)
+        draw_ops.append(("logo", "art_logo", CARD_W - pad_r - log_w, right_y, log_w, log_h, None))
+        right_y += log_h + 8
+    if has_right_cov and "art_cover" not in free_map:
+        cov_x = CARD_W - pad_r - cov_w
+        draw_ops.append(("cover", "art_cover", cov_x, right_y, cov_w, cov_h, None))
+        cur_y = max(cur_y, right_y + cov_h + 4)
     elif tmode in ("logo_top_cover_bottom", "bottom") and "art_cover" not in free_map:
         draw_ops.append(("cover", "art_cover", pad_l, cur_y + 4, cov_w, cov_h, None))
         cur_y += cov_h + 10

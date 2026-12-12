@@ -200,6 +200,11 @@ constexpr const char* kBody = R"HTML(<body>
     </form>
   </section>
   <section id="nativeModuleSettings" class="hidden"><h2>Module configuration</h2><div id="moduleConfig"></div></section>
+  <section id="secSfosRegions" class="hidden">
+    <h2>SFOS Server Regions &amp; Experimental Sandbox</h2>
+    <p class="mute">Enable or disable individual SFOS regions in the in-game Region Select list, or restart/shut down a single region (such as <b>EXPERIMENTAL</b> for testing server-side memory patches like Ukraine Ivankov / Hazmat fixes) without interrupting players in other regions.</p>
+    <div class="scroll"><table id="sfosRegionsTable"></table></div>
+  </section>
   <section id="secPolicy" class="hidden"><h2>Omega Strain policies <span class="mute" id="policyVersion"></span></h2>
     <form id="fUsage"><label>EULA / Terms of Use<textarea id="usageEdit" maxlength="8192"></textarea></label><button type="submit">Save EULA</button></form>
     <form id="fPrivacy"><label>Privacy policy (empty skips the page)<textarea id="privacyEdit" maxlength="8192"></textarea></label><button type="submit">Save privacy policy</button></form>
@@ -345,6 +350,7 @@ constexpr const char* kBodyDiscord = R"HTML(
               <div><span id="dcPrevBotName" class="dc-bot-name">Omega Server</span><span class="dc-app-tag">APP</span><span class="dc-msg-time">Today at 7:01 PM</span></div>
             </div>
             <div id="dcPrevEmbed" class="dc-embed">
+              <div id="dcPrevTopTitle" style="margin-bottom:4px"></div>
               <div id="dcPrevEmbedBody" class="dc-embed-body">
                 <div id="dcPrevMain" class="dc-embed-main"></div>
                 <div id="dcPrevThumbWrap"></div>
@@ -643,6 +649,22 @@ function render(s) {
     }));
     const card = discord?.card ?? (activeModId === "sfos" ? s.policy.discord_card : null);
     if (card) syncDiscordCard(card, activeModId);
+    table($("sfosRegionsTable"), ["ID", "Region Name", "Status", "Players", "Active Matches", "Actions"],
+      (s.sfos_regions || []).map((r) => [
+        r.id,
+        group(el("strong", r.name), ...(r.experimental ? [chip("Experimental Sandbox")] : [])),
+        chip(r.enabled ? "Online (Visible)" : "Disabled (Hidden)"),
+        r.players || 0,
+        r.games || 0,
+        group(
+          r.enabled
+            ? btn("Disable", "danger", () => act({ action: "sfos_region", region_id: r.id, operation: "disable" }, "Disable SFOS region '" + r.name + "' so it no longer appears to players and close active rooms in it?"))
+            : btn("Enable", "primary", () => act({ action: "sfos_region", region_id: r.id, operation: "enable" })),
+          btn("Restart Region", "", () => act({ action: "sfos_region", region_id: r.id, operation: "restart" }, "Restart SFOS region '" + r.name + "' (closes rooms and disconnects players in this region only)?")),
+          btn("Shutdown Region", "danger", () => act({ action: "sfos_region", region_id: r.id, operation: "shutdown" }, "Shut down SFOS region '" + r.name + "' and hide it from players?"))
+        )
+      ]),
+      "No SFOS regions configured.");
   }
   $("dnasState").textContent = v.dnas || "unavailable";
   for (const b of $("dnasActions").querySelectorAll("button")) b.disabled = !v.dnas || v.dnas === "unavailable";
@@ -867,6 +889,7 @@ function setView(id, tab, server, focus = false) {
   $("nativeAccounts").classList.toggle("hidden", !serverView && !(hasModule && moduleTab === "users"));
   $("nativeMatches").classList.toggle("hidden", !serverView && !(native && moduleTab === "matches"));
   $("nativeModuleSettings").classList.toggle("hidden", !(admin && hasModule && moduleTab === "settings"));
+  $("secSfosRegions").classList.toggle("hidden", !(admin && (serverView || (currentModule === "sfos" && (moduleTab === "players" || moduleTab === "matches" || moduleTab === "settings")))));
   $("secPolicy").classList.toggle("hidden", !(sfosAdmin && moduleTab === "policies"));
   $("secDiscord").classList.toggle("hidden", !(admin && hasModule && moduleTab === "discord"));
   $("moduleTabs").classList.toggle("hidden", !hasModule);
@@ -1666,7 +1689,8 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
     else if (f.id === "match_deltas") add(name, "**Daniel**: +12 kills, +45 shots\n**Lian**: +8 kills, +31 shots");
   });
 
-  const main = $("dcPrevMain");
+  const topTitle = $("dcPrevTopTitle"), main = $("dcPrevMain");
+  topTitle.replaceChildren();
   main.replaceChildren();
   const order = (dcState.section_order || "title,subtitle,fields").split(",");
   order.forEach((sec, sIdx) => {
@@ -1702,7 +1726,8 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
     if (sec === "title") {
       secEl.append(el("div", fullTitle, "dc-embed-title"));
       dcBindFreeItem(secEl, "sec_title", embed);
-      main.append(secEl);
+      if (sIdx === 0) topTitle.append(secEl);
+      else main.append(secEl);
     } else if (sec === "subtitle") {
       if (missionLine) {
         const d = el("div", null, "dc-embed-desc");
@@ -1713,9 +1738,6 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
       }
     } else if (sec === "fields") {
       const grid = el("div", null, "dc-embed-fields");
-      let tmode = dcState.thumbnail_mode || "right_bottom";
-      if (tmode === "split_logo" || tmode === "bottom_right") tmode = "right_bottom";
-      const bottomFullFields = [];
       builtFields.forEach((bf) => {
         const card = el("div", null, "dc-pfield" + (bf.inline ? "" : " full"));
         card.draggable = (dcState.grid_lock !== false);
@@ -1770,26 +1792,9 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
         dcAppendRichText(val, bf.value);
         card.append(head, val);
         dcBindFreeItem(card, "fld_" + bf.id, embed);
-        if (!bf.inline && (tmode === "right_bottom" || tmode === "right_both")) {
-          card.classList.remove("full");
-          bottomFullFields.push(card);
-        } else {
-          grid.append(card);
-        }
+        grid.append(card);
       });
       secEl.append(grid);
-      if (bottomFullFields.length > 0) {
-        const splitRow = el("div");
-        splitRow.style.cssText = "display:grid;grid-template-columns:1fr auto;gap:12px;align-items:start;margin-top:8px";
-        const leftCol = el("div");
-        leftCol.style.cssText = "display:grid;gap:8px;min-width:0";
-        bottomFullFields.forEach((c) => leftCol.append(c));
-        const rightArtSlot = el("div");
-        rightArtSlot.id = "dcPrevUnderSessionSlot";
-        rightArtSlot.style.cssText = "display:flex;justify-content:flex-end;align-items:flex-start";
-        splitRow.append(leftCol, rightArtSlot);
-        secEl.append(splitRow);
-      }
       main.append(secEl);
       $("dcPrevLowerBody").classList.add("hidden");
     }
@@ -1799,7 +1804,7 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
 constexpr const char* kScriptDiscord4 = R"HTML(
   const thumbWrap = $("dcPrevThumbWrap"), bannerWrap = $("dcPrevBannerWrap");
   thumbWrap.replaceChildren(); bannerWrap.replaceChildren();
-  thumbWrap.style.cssText = "display:flex;flex-direction:column;align-self:stretch;min-width:86px";
+  thumbWrap.style.cssText = "display:flex;flex-direction:column;gap:8px;align-items:flex-end;align-self:start";
   let tmode = dcState.thumbnail_mode || "right_bottom";
   if (tmode === "split_logo" || tmode === "bottom_right") tmode = "right_bottom";
   const covW = Number(dcState.cover_w) || 136, covH = Number(dcState.cover_h) || 192;
@@ -1836,32 +1841,17 @@ constexpr const char* kScriptDiscord4 = R"HTML(
     bindArtDrag(thLogo, "art_logo");
     return thLogo;
   };
-  if (tmode === "right_bottom" || tmode === "right_both") {
-    if (dcState.show_top_logo !== false) thumbWrap.append(makeLogoBox());
+  if (tmode === "right_bottom" || tmode === "right_both" || tmode === "right") {
+    if (tmode === "right_both" && dcState.show_top_logo !== false) thumbWrap.append(makeLogoBox());
     const thCov = el("div", null, "dc-thumb");
     thCov.style.cssText = "width:" + covW + "px;height:" + covH + "px;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,.35)";
-    thCov.title = "Game Cover Art (under Session Time). Drag bottom-right corner handle to resize, or uncheck Grid Lock to place anywhere.";
+    thCov.title = "Game Cover Art (Right Side below Title). Drag bottom-right corner handle to resize, or uncheck Grid Lock to place anywhere.";
     thCov.append(dcMakeCoverSvg(reg));
     dcAttachResizeGrip(thCov, "art_cover");
     bindArtDrag(thCov, "art_cover");
-    const underSlot = $("dcPrevUnderSessionSlot");
-    if (underSlot && tmode === "right_bottom") {
-      underSlot.append(thCov);
-    } else {
-      const rowWrap = el("div");
-      rowWrap.style.cssText = "display:flex;justify-content:flex-end;width:100%;margin-top:6px";
-      rowWrap.append(thCov);
-      bannerWrap.append(rowWrap);
-    }
+    thumbWrap.append(thCov);
   } else if (tmode === "logo_top_cover_bottom" || tmode === "logo_only") {
     if (dcState.show_top_logo !== false) thumbWrap.append(makeLogoBox());
-  } else if (tmode === "right") {
-    const th = el("div", null, "dc-thumb");
-    th.style.cssText = "width:" + covW + "px;height:" + covH + "px";
-    th.append(dcMakeCoverSvg(reg));
-    dcAttachResizeGrip(th, "cover");
-    bindArtDrag(th, "art_cover");
-    thumbWrap.append(th);
   }
   if (tmode === "logo_top_cover_bottom" || tmode === "bottom") {
     const bn = el("div", null, "dc-banner");

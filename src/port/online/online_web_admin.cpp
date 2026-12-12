@@ -1245,6 +1245,18 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
         } else {
             return bad("discord: set, add, remove, clear, test, set_card, or reset_card expected");
         }
+    } else if (act == "sfos_region") {
+        if (!is_admin) return forbidden("sfos_region: administrator required");
+        const std::string rid_str = std::string(trim(field("region_id")));
+        const std::string op = std::string(trim(field("operation")));
+        if (!all_digits(rid_str) || rid_str.empty())
+            return bad("sfos_region: region_id (1..7) expected");
+        const int rid = std::atoi(rid_str.c_str());
+        if (rid < kLocationUsa || rid > kLocationExperimental)
+            return bad("sfos_region: region_id must be 1..7");
+        if (op != "enable" && op != "disable" && op != "shutdown" && op != "restart")
+            return bad("sfos_region: operation must be enable, disable, shutdown, or restart");
+        line = "region " + std::to_string(rid) + " " + op;
     } else {
         return bad("unknown action '" + one_line(act, 32) + "'");
     }
@@ -1837,6 +1849,30 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
         w.key("max_players").num(g.max_players).key("status").num(g.world_status).key("password").boolean(!g.password.empty());
         w.key("created").num(g.created).key("age_s").num(now > g.created ? now - g.created : 0);
         w.end_object();
+    }
+    w.end_array();
+    // -- sfos_regions
+    w.key("sfos_regions").begin_array();
+    if (games.empty() || games.contains("sfos")) {
+        for (std::int32_t rid = kLocationUsa; rid <= kLocationExperimental; ++rid) {
+            std::size_t r_players = 0, r_games = 0;
+            for (const auto& v : sessions) {
+                const std::string gid = v.game_id.empty() ? "sfos" : v.game_id;
+                if (gid == "sfos" && v.account_id != 0 && v.location_id == rid) ++r_players;
+            }
+            for (const auto& [wid, g] : srv.games()) {
+                (void)wid;
+                if (srv.game_id_for_app(g.app_id) == "sfos" && g.location_id == rid) ++r_games;
+            }
+            w.begin_object()
+                .key("id").num(rid)
+                .key("name").str(OmegaServer::location_name(rid))
+                .key("enabled").boolean(srv.sfos_region_enabled(rid))
+                .key("experimental").boolean(rid == kLocationExperimental)
+                .key("players").num(r_players)
+                .key("games").num(r_games)
+                .end_object();
+        }
     }
     w.end_array();
     // -- recent results (newest first) and the statistics store

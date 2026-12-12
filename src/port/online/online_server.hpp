@@ -133,13 +133,13 @@ struct ServerConfig {
         bool show_title_region = true;
         bool show_title_status_prefix = true;
         bool show_mission_subtitle = true;
-        bool show_top_logo = true;
+        bool show_top_logo = false;
         std::string mission_subtitle_prefix = "Mission: ";
         std::string thumbnail_mode = "right_bottom";  // "right_bottom" | "right_both" | "right" | "logo_only" | "logo_top_cover_bottom" | "bottom" | "none"
         bool show_timestamp = true;
         bool show_runtime_on_end = true;
         bool grid_lock = true;
-        bool render_card_image = false;
+        bool render_card_image = true;
         int cover_w = 136;
         int cover_h = 192;
         int logo_w = 104;
@@ -212,6 +212,7 @@ struct ServerConfig {
         bool operator==(const GameModuleConfig&) const = default;
     };
     std::vector<GameModuleConfig> game_modules = default_game_modules();
+    std::set<std::int32_t> disabled_sfos_regions;
     static std::vector<GameModuleConfig> default_game_modules();
 };
 
@@ -251,6 +252,7 @@ static constexpr std::int32_t kLocationAsia = 3;
 static constexpr std::int32_t kLocationUsaCheats = 4;
 static constexpr std::int32_t kLocationEuropeCheats = 5;
 static constexpr std::int32_t kLocationAsiaCheats = 6;
+static constexpr std::int32_t kLocationExperimental = 7;
 
 struct ServerGame {
     std::uint32_t world_id = 0;
@@ -364,7 +366,10 @@ public:
     static constexpr std::int32_t kLocationUsaCheats = 4;
     static constexpr std::int32_t kLocationEuropeCheats = 5;
     static constexpr std::int32_t kLocationAsiaCheats = 6;
+    static constexpr std::int32_t kLocationExperimental = 7;
     static const char* location_name(std::int32_t location_id);
+    bool sfos_region_enabled(std::int32_t location_id) const;
+    std::string manage_sfos_region(std::int32_t location_id, std::string_view op, std::string_view who);
 
     using SendFn = std::function<void(std::uint32_t conn, std::vector<std::uint8_t> frame)>;
     using CloseFn = std::function<void(std::uint32_t conn)>;
