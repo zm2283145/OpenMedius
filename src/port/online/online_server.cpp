@@ -2827,6 +2827,12 @@ void OmegaServer::keep_stats(Conn& c, std::span<const std::uint8_t> blob, const 
         p.account = c.account_id;
         p.name = c.name;
         const bool had_entry = valid_stats(p.entry);
+        if (!had_entry ||
+            (std::string_view(source) == "AccountUpdateStats" &&
+             decode_stats(p.entry).filter == kStatsFilterNone &&
+             decode_stats(blob).filter != kStatsFilterNone)) {
+            std::copy_n(blob.begin(), kStatsBlobSize, p.entry.begin());
+        }
         std::copy_n(blob.begin(), kStatsBlobSize, p.final.begin());
         if (!it->second.in_progress && had_entry && std::string_view(source) == "PlayerReport" &&
             describe_stats_change(p.entry, p.final) != "no change") {
@@ -5585,6 +5591,8 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
              << ",\"inline\":" << (out_fields[i].is_inline ? "true" : "false") << "}";
     }
     json << "]";
+    const std::string dns_ip = !config_.public_ip.empty() ? config_.public_ip : std::string("127.0.0.1");
+    json << ",\"footer\":{\"text\":" << discord_json_str("DNS: " + dns_ip) << "}";
     if (card.show_timestamp && now > 0)
         json << ",\"timestamp\":" << discord_json_str(format_iso8601_utc(now));
     json << "}]}";
@@ -5874,6 +5882,8 @@ std::string OmegaServer::build_uya_discord_game_payload(const UyaMatchState& g, 
              << ",\"inline\":" << (out_fields[i].is_inline ? "true" : "false") << "}";
     }
     json << "]";
+    const std::string dns_ip = !config_.public_ip.empty() ? config_.public_ip : std::string("127.0.0.1");
+    json << ",\"footer\":{\"text\":" << discord_json_str("DNS: " + dns_ip) << "}";
     if (card.show_timestamp && now > 0)
         json << ",\"timestamp\":" << discord_json_str(format_iso8601_utc(now));
     json << "}]}";

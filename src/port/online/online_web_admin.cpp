@@ -1411,7 +1411,7 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
     w.begin_object();
     // -- server
     w.key("server").begin_object();
-    w.key("name").str(srv.config().server_name).key("version").str(version_);
+    w.key("name").str(srv.config().server_name).key("version").str(version_).key("public_ip").str(srv.config().public_ip);
     if (global_scope) {
         w.key("now").num(now).key("started_at").num(srv.started_at()).key("uptime_s").num(now > srv.started_at() ? now - srv.started_at() : 0);
         w.key("connections").begin_object().key("total").num(sessions.size()).key("port").num(port).key("original").num(original).end_object();
@@ -1816,9 +1816,11 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
         const auto host_result = g.results.find(g.host_account);
         if (host_result != g.results.end() && valid_stats(host_result->second.entry)) {
             const StatsFields f = decode_stats(host_result->second.entry);
-            mission_idx = static_cast<int>(f.mission);
-            filter_idx = static_cast<int>(f.filter);
-            w.key("mission").num(static_cast<unsigned>(f.mission)).key("filter").num(static_cast<unsigned>(f.filter));
+            if (f.filter != kStatsFilterNone || mission_idx < 0) mission_idx = static_cast<int>(f.mission);
+            if (f.filter != kStatsFilterNone || filter_idx < 0) filter_idx = static_cast<int>(f.filter);
+            w.key("mission").num(static_cast<unsigned>(mission_idx)).key("filter").num(static_cast<unsigned>(filter_idx));
+        } else if (mission_idx >= 0 && filter_idx >= 0) {
+            w.key("mission").num(static_cast<unsigned>(mission_idx)).key("filter").num(static_cast<unsigned>(filter_idx));
         } else {
             w.key("mission").null().key("filter").null();
         }

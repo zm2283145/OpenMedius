@@ -540,8 +540,10 @@ def render_card(in_path, out_path):
         if oy + oh + 8 > max_bottom:
             max_bottom = oy + oh + 8
 
+    foot_text = ((emb.get("footer") or {}).get("text") or "").strip()
     has_ts = bool(emb.get("timestamp"))
-    if has_ts:
+    has_foot = bool(foot_text or has_ts)
+    if has_foot:
         foot_y = max_bottom + 2
         max_bottom = foot_y + 18
 
@@ -590,8 +592,11 @@ def render_card(in_path, out_path):
                 rounded = round_corners(resized, 6 * SCALE)
                 canvas.paste(rounded, (sx, sy), rounded)
 
-    if has_ts:
-        draw.text((pad_l * SCALE, foot_y * SCALE), "Live Match Status", font=f_foot, fill=(168, 175, 184, 255))
+    if has_foot:
+        ft_label = foot_text if foot_text else "Live Match Status"
+        if foot_text and has_ts:
+            ft_label = f"{foot_text} \u2022 Live Match Status"
+        draw.text((pad_l * SCALE, foot_y * SCALE), ft_label, font=f_foot, fill=(168, 175, 184, 255))
 
     # Boost contrast & crispness so rendered card text matches live Discord text vibrancy
     canvas = ImageEnhance.Contrast(canvas).enhance(1.08)

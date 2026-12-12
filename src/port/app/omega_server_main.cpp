@@ -1640,9 +1640,19 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         });
         server.set_discord_notify([&](std::uint32_t world_id, OmegaServer::DiscordAction action,
                                       const std::string& webhook_url, const std::string& payload) -> std::string {
-            const auto uya_urls = server.discord_webhooks_for_module("rcuya");
-            const bool is_uya = (world_id & 0x80000000u) != 0 ||
-                                std::find(uya_urls.begin(), uya_urls.end(), webhook_url) != uya_urls.end();
+            bool is_uya = (world_id & 0x80000000u) != 0;
+            if (!is_uya && world_id != 0) {
+                if (const auto git = server.games().find(world_id); git != server.games().end())
+                    is_uya = (server.game_id_for_app(git->second.app_id) == "rcuya");
+            }
+            if (!is_uya && world_id == 0) {
+                const auto sfos_urls = server.discord_webhooks_for_module("sfos");
+                const auto uya_urls = server.discord_webhooks_for_module("rcuya");
+                if (std::find(uya_urls.begin(), uya_urls.end(), webhook_url) != uya_urls.end() &&
+                    std::find(sfos_urls.begin(), sfos_urls.end(), webhook_url) == sfos_urls.end()) {
+                    is_uya = true;
+                }
+            }
             const auto card_snap = is_uya ? server.config().uya_discord_card : server.config().discord_card;
             discord_workers.submit([&, world_id, action, url = webhook_url, body = payload, card_snap]() -> std::function<void()> {
                 std::string existing_msg_id;
@@ -1666,6 +1676,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                         if (!new_id.empty()) {
                             std::lock_guard<std::mutex> lock(discord_map_mutex);
                             discord_world_messages[key] = new_id;
+                        } else if (!response_body.empty()) {
+                            status = "discord rejected POST: " + response_body.substr(0, 200);
                         }
                     }
                 }

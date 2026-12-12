@@ -81,7 +81,7 @@ private:
                   std::function<void(HttpResponse)> respond);
     std::string activity_json() const;
     std::string player_json(std::uint32_t account_id) const;
-    std::string players_json(std::string_view query, std::size_t offset, std::size_t limit) const;
+    std::string players_json(std::string_view query, std::size_t offset, std::size_t limit, std::string_view game = {}) const;
     std::string cells_json(std::string_view query, std::size_t offset, std::size_t limit) const;
     void finish(std::uint32_t conn, std::uint64_t serial, const HttpResponse& response);
     WebPlayersConfig cfg_;

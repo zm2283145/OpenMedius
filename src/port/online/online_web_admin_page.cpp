@@ -599,6 +599,7 @@ constexpr const char* kScriptStatus = R"HTML(function renderPolicy(p) {
 function render(s) {
   lastStatus = s;
   const v = s.server;
+  if (v?.public_ip) window.dcServerDnsIp = v.public_ip;
   $("title").firstChild.textContent = v.name + " ";
   $("subtitle").textContent = v.version;
   if (v.connections) {
@@ -1871,8 +1872,9 @@ constexpr const char* kScriptDiscord4 = R"HTML(
     bannerWrap.append(bn);
   }
   const foot = $("dcPrevFoot");
-  foot.textContent = dcState.show_timestamp ? "Today at 7:01 PM" : "";
-  foot.classList.toggle("hidden", !dcState.show_timestamp);
+  const dnsText = "DNS: " + (window.dcServerDnsIp || "40.117.248.140");
+  foot.textContent = dcState.show_timestamp ? (dnsText + " \u2022 Today at 7:01 PM") : dnsText;
+  foot.classList.remove("hidden");
 
   // Apply saved free-hand positions (even when Grid Lock is turned back ON!):
   embed.style.minHeight = "";

@@ -563,8 +563,8 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
     if (!get) return respond(error(405, "GET expected"));
     if (req.path != "/api/me" && req.path != "/api/activity" && req.path != "/api/player" && req.path != "/api/players" && req.path != "/api/cells")
         return respond(error(404, "not found"));
-    if (!s || !s->authenticated()) return respond(error(401, "sign in first"));
     if (req.path == "/api/activity") return respond(json(200, activity_json()));
+    if (!s || !s->authenticated()) return respond(error(401, "sign in first"));
     if (!s->account_id) return respond(error(401, "sign in first"));
     if (req.path == "/api/me") return respond(json(200, player_json(s->account_id)));
     bool valid = true;
@@ -579,12 +579,12 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
         return respond(json(200, player_json(static_cast<std::uint32_t>(id))));
     }
     const auto field = [&](const char* k) { const auto it = q.find(k); return it == q.end() ? std::string() : it->second; };
-    const auto search = field("q"), offset_text = field("offset"), limit_text = field("limit");
+    const auto search = field("q"), offset_text = field("offset"), limit_text = field("limit"), game = lower(field("game"));
     std::size_t offset = 0, limit = 25;
-    if (search.size() > 64 || (!offset_text.empty() && !number(offset_text, 8, 10000000, offset)) ||
+    if (search.size() > 64 || game.size() > 24 || (!offset_text.empty() && !number(offset_text, 8, 10000000, offset)) ||
         (!limit_text.empty() && !number(limit_text, 2, 50, limit)) || limit == 0)
         return respond(error(400, "bad page query"));
-    return respond(json(200, req.path == "/api/players" ? players_json(search, offset, limit)
+    return respond(json(200, req.path == "/api/players" ? players_json(search, offset, limit, game)
                                                         : cells_json(search, offset, limit)));
 }
 
@@ -654,8 +654,8 @@ std::string WebPlayers::activity_json() const {
         int filter_idx = parsed ? parsed->c : -1;
         if (const auto hr = g.results.find(g.host_account); hr != g.results.end() && valid_stats(hr->second.entry)) {
             const StatsFields hf = decode_stats(hr->second.entry);
-            mission_idx = static_cast<int>(hf.mission);
-            filter_idx = static_cast<int>(hf.filter);
+            if (hf.filter != kStatsFilterNone || mission_idx < 0) mission_idx = static_cast<int>(hf.mission);
+            if (hf.filter != kStatsFilterNone || filter_idx < 0) filter_idx = static_cast<int>(hf.filter);
         }
         const std::size_t max_p = g.max_players > 0 ? static_cast<std::size_t>(g.max_players) : 4u;
         const bool in_prog = g.in_progress || (g.mgcl_conn == 0 && g.world_status == kWorldClosed);
@@ -689,9 +689,10 @@ std::string WebPlayers::activity_json() const {
             else w.key("cell").null();
             if (const auto* rec = server_->stats_view().find(pid); rec && valid_stats(rec->blob)) {
                 const StatsFields sf = decode_stats(rec->blob);
-                w.key("rank").num(sf.rank).key("kills").num(sf.kills).key("deaths").num(sf.deaths);
+                const std::string rlabel = std::string(online_rank_name(sf.rank)) + " - " + std::string(online_rank_title(sf.rank));
+                w.key("rank").num(sf.rank).key("rank_label").str(rlabel).key("kills").num(sf.kills).key("deaths").num(sf.deaths);
             } else {
-                w.key("rank").null().key("kills").null().key("deaths").null();
+                w.key("rank").null().key("rank_label").null().key("kills").null().key("deaths").null();
             }
             w.end_object();
         }
@@ -788,7 +789,13 @@ std::string WebPlayers::activity_json() const {
     w.end_array();
     w.key("uya_players").begin_array();
     if (uya_snap) {
-        for (const auto& up : uya_snap->players) {
+        auto up_list = uya_snap->players;
+        std::sort(up_list.begin(), up_list.end(), [](const auto& a, const auto& b) {
+            const std::string la = lower(a.name), lb = lower(b.name);
+            if (la != lb) return la < lb;
+            return a.id < b.id;
+        });
+        for (const auto& up : up_list) {
             if (up.stale) continue;
             w.begin_object()
                 .key("id").num(up.id)
@@ -801,8 +808,16 @@ std::string WebPlayers::activity_json() const {
                 .end_object();
         }
     } else if (!legacy_uya) {
+        std::vector<OmegaServer::AdminSessionView> uya_online;
         for (const auto& vs : server_->admin_sessions()) {
-            if (!vs.account_id || vs.game_id != "rcuya") continue;
+            if (vs.account_id && vs.game_id == "rcuya") uya_online.push_back(vs);
+        }
+        std::sort(uya_online.begin(), uya_online.end(), [](const auto& a, const auto& b) {
+            const std::string la = lower(a.name), lb = lower(b.name);
+            if (la != lb) return la < lb;
+            return a.account_id < b.account_id;
+        });
+        for (const auto& vs : uya_online) {
             std::string where = "Online Lobby", game;
             if (vs.world_id) {
                 if (const auto git = server_->games().find(vs.world_id); git != server_->games().end()) {
@@ -821,6 +836,42 @@ std::string WebPlayers::activity_json() const {
                 .key("where").str(where)
                 .key("game").str(game)
                 .end_object();
+        }
+    }
+    w.end_array();
+    w.key("public_players").begin_array();
+    {
+        const auto presence = presence_of(*server_);
+        std::vector<const Account*> all_accts;
+        for (const auto& a : server_->accounts_view().accounts()) all_accts.push_back(&a);
+        std::sort(all_accts.begin(), all_accts.end(), [&](const Account* a, const Account* b) {
+            const bool a_on = status_of(presence, a->id) != "offline";
+            const bool b_on = status_of(presence, b->id) != "offline";
+            if (a_on != b_on) return a_on > b_on;
+            const std::string la = lower(a->name), lb = lower(b->name);
+            if (la != lb) return la < lb;
+            return a->id < b->id;
+        });
+        for (const Account* a : all_accts) {
+            const std::string gid = a->game_id.empty() ? "sfos" : a->game_id;
+            const auto* cell = server_->social_view().clan_for(a->id);
+            w.begin_object()
+                .key("id").num(a->id)
+                .key("name").str(a->name)
+                .key("game_id").str(gid)
+                .key("status").str(status_of(presence, a->id))
+                .key("cell");
+            if (cell) w.begin_object().key("id").num(cell->id).key("name").str(cell->name.substr(0, 64)).end_object();
+            else w.null();
+            w.key("stats");
+            if (const auto* r = server_->stats_view().find(a->id); r && valid_stats(r->blob)) {
+                const auto f = decode_stats(r->blob);
+                const std::string rlabel = std::string(online_rank_name(f.rank)) + " - " + std::string(online_rank_title(f.rank));
+                w.begin_object().key("rank").num(f.rank).key("rank_label").str(rlabel)
+                    .key("kills").num(f.kills).key("deaths").num(f.deaths)
+                    .key("games").num(r->games).end_object();
+            } else w.null();
+            w.end_object();
         }
     }
     w.end_array();
@@ -864,10 +915,12 @@ std::string WebPlayers::player_json(std::uint32_t id) const {
     w.key("stats");
     if (const auto* record = server_->stats_view().find(id); record && valid_stats(record->blob)) {
         const auto f = decode_stats(record->blob);
+        const std::string rlabel = std::string(online_rank_name(f.rank)) + " - " + std::string(online_rank_title(f.rank));
         w.begin_object().key("rank").num(f.rank).key("kills").num(f.kills).key("deaths").num(f.deaths)
             .key("shots").num(f.shots).key("hits").num(f.hits).key("accuracy").num(f.accuracy)
             .key("aim_accuracy").num(f.aim_accuracy).key("ratings").num(f.ratings)
-            .key("updated").num(record->updated).key("games").num(record->games).end_object();
+            .key("updated").num(record->updated).key("games").num(record->games)
+            .key("rank_label").str(rlabel).end_object();
     } else w.null();
     if ((a->game_id.empty() ? "sfos" : a->game_id) == "rcuya") {
         w.key("uya_stats");
@@ -887,13 +940,23 @@ std::string WebPlayers::player_json(std::uint32_t id) const {
     w.end_object();
     return w.text();
 }
-std::string WebPlayers::players_json(std::string_view query, std::size_t offset, std::size_t limit) const {
+std::string WebPlayers::players_json(std::string_view query, std::size_t offset, std::size_t limit, std::string_view game) const {
     const auto needle = lower(query);
-    std::vector<const Account*> matched;
-    for (const auto& a : server_->accounts_view().accounts())
-        if (needle.empty() || lower(a.name).find(needle) != std::string::npos) matched.push_back(&a);
-    std::sort(matched.begin(), matched.end(), [](const Account* a, const Account* b) { return a->id < b->id; });
     const auto presence = presence_of(*server_);
+    std::vector<const Account*> matched;
+    for (const auto& a : server_->accounts_view().accounts()) {
+        const std::string agid = a.game_id.empty() ? "sfos" : a.game_id;
+        if (!game.empty() && agid != game) continue;
+        if (needle.empty() || lower(a.name).find(needle) != std::string::npos) matched.push_back(&a);
+    }
+    std::sort(matched.begin(), matched.end(), [&](const Account* a, const Account* b) {
+        const bool a_on = status_of(presence, a->id) != "offline";
+        const bool b_on = status_of(presence, b->id) != "offline";
+        if (a_on != b_on) return a_on > b_on;
+        const std::string la = lower(a->name), lb = lower(b->name);
+        if (la != lb) return la < lb;
+        return a->id < b->id;
+    });
     JsonWriter w;
     w.begin_object().key("total").num(matched.size()).key("offset").num(offset).key("limit").num(limit)
         .key("players").begin_array();
@@ -907,10 +970,12 @@ std::string WebPlayers::players_json(std::string_view query, std::size_t offset,
         w.key("stats");
         if (const auto* r = server_->stats_view().find(a.id); r && valid_stats(r->blob)) {
             const auto f = decode_stats(r->blob);
+            const std::string rlabel = std::string(online_rank_name(f.rank)) + " - " + std::string(online_rank_title(f.rank));
             w.begin_object().key("rank").num(f.rank).key("kills").num(f.kills).key("deaths").num(f.deaths)
                 .key("shots").num(f.shots).key("hits").num(f.hits).key("accuracy").num(f.accuracy)
                 .key("aim_accuracy").num(f.aim_accuracy).key("ratings").num(f.ratings)
-                .key("updated").num(r->updated).key("games").num(r->games).end_object();
+                .key("updated").num(r->updated).key("games").num(r->games)
+                .key("rank_label").str(rlabel).end_object();
         } else w.null();
         w.end_object();
     }
@@ -936,12 +1001,23 @@ std::string WebPlayers::cells_json(std::string_view query, std::size_t offset, s
         if (leader) w.begin_object().key("id").num(leader->id).key("name").str(leader->name).end_object();
         else w.null();
         w.key("members").begin_array();
-        std::size_t members = 0;
+        std::vector<const Account*> sorted_members;
         for (const auto member : c.members) {
+            if (const auto* a = server_->accounts_view().find(member)) sorted_members.push_back(a);
+        }
+        std::sort(sorted_members.begin(), sorted_members.end(), [&](const Account* a, const Account* b) {
+            const bool a_on = status_of(presence, a->id) != "offline";
+            const bool b_on = status_of(presence, b->id) != "offline";
+            if (a_on != b_on) return a_on > b_on;
+            const std::string la = lower(a->name), lb = lower(b->name);
+            if (la != lb) return la < lb;
+            return a->id < b->id;
+        });
+        std::size_t members = 0;
+        for (const Account* a : sorted_members) {
             if (members++ >= 200) break;  // a single imported Cell cannot make a response unbounded
-            if (const auto* a = server_->accounts_view().find(member))
-                w.begin_object().key("id").num(a->id).key("name").str(a->name)
-                    .key("status").str(status_of(presence, a->id)).end_object();
+            w.begin_object().key("id").num(a->id).key("name").str(a->name)
+                .key("status").str(status_of(presence, a->id)).end_object();
         }
         w.end_array().key("message").str(c.message.substr(0, 1024)).end_object();
     }

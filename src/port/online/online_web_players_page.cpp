@@ -49,7 +49,7 @@ main.shell{padding-top:26px;padding-bottom:48px}
 <div id="loginPanel" role="tabpanel" aria-labelledby="loginTab"><form id="loginForm"><label><span id="loginNameLabel">Username</span><input name="name" autocomplete="username" required minlength="1" maxlength="31" pattern="[^\x00-\x1F\x7F-\xFF]+" title="1–31 printable ASCII characters; no leading or trailing space"></label><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="31"></label><label id="loginTotpWrap">Authenticator 6-digit MFA code (if enabled)<input id="loginTotp" name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="Optional unless MFA is enabled"></label><div class="actions"><button type="submit">Sign in</button></div><p id="loginMessage" class="message" role="status" aria-live="polite"></p></form></div>
 <div id="registerPanel" class="hidden" role="tabpanel" aria-labelledby="registerTab"><form id="registerForm"><label><span id="registerNameLabel">Username</span><input name="name" autocomplete="username" required minlength="1" maxlength="31" pattern="[^\x00-\x1F\x7F-\xFF]+" title="1–31 printable ASCII characters; no leading or trailing space"></label><label>Password<input name="password" type="password" autocomplete="new-password" required maxlength="31"></label><p class="hint">Use a unique password. Account names and passwords are limited to 1–31 printable ASCII characters for console compatibility. Each game has its own separate account.</p><div id="policyPanel"><p class="hint">Review the current policy and announcements for this game before registering.</p><h3 id="usageTitle">Usage policy / EULA</h3><div id="usage" class="policy-copy"></div><div id="privacyWrap"><h3>Privacy policy</h3><div id="privacy" class="policy-copy"></div></div><h3 id="announcementTitle">Announcement</h3><div id="announcement" class="policy-copy"></div></div><label class="check"><input name="accept" type="checkbox" required> <span id="acceptPolicyLabel">I accept the policies for this game.</span></label><div class="actions"><button type="submit">Create account</button></div><p id="registerMessage" class="message" role="status" aria-live="polite"></p></form></div>
 <div id="resetPanel" class="hidden" role="tabpanel" aria-labelledby="resetTab"><form id="resetForm"><p class="hint">If you enabled Authenticator App MFA on your account, enter your username, a current 6-digit code from your Authenticator app, and your new password.</p><label>Username<input name="name" autocomplete="username" required minlength="1" maxlength="31"></label><label>6-digit Authenticator MFA code<input name="totp" inputmode="numeric" autocomplete="one-time-code" required maxlength="8" placeholder="123456"></label><label>New password (1–31 characters, no spaces)<input name="password" type="password" autocomplete="new-password" required maxlength="31"></label><div class="actions"><button type="submit">Reset password</button></div><p id="resetMessage" class="message" role="status" aria-live="polite"></p></form></div></section>
-<div id="dashboard" class="stack hidden"><section class="panel" aria-labelledby="meTitle"><h2 id="meTitle">My account</h2><div id="me"></div><div id="myStats" class="metric-grid"></div><p id="myStatsHint" class="hint">Stats are reported by clients after completed missions. Some missions and older accounts may have no report.</p>
+<div id="dashboard" class="stack"><section id="myAccountSection" class="panel hidden" aria-labelledby="meTitle"><h2 id="meTitle">My account</h2><div id="me"></div><div id="myStats" class="metric-grid"></div><p id="myStatsHint" class="hint">Stats are reported by clients after completed missions. Some missions and older accounts may have no report.</p>
 <div id="mfaPanel"><hr class="divider"><h3>Authenticator App MFA &amp; Password Recovery</h3><p id="mfaStatus" class="small muted"></p><div id="mfaSetupBox" class="hidden"><div class="actions"><button id="mfaStartBtn" class="secondary" type="button">Set up Authenticator App</button></div><div id="mfaEnrollStep" class="hidden"><p class="small muted">Scan this QR code in Microsoft Authenticator, Google Authenticator, Authy, 1Password, or Bitwarden (or enter the setup key manually):</p><p><svg viewBox="0 0 49 49" width="196" height="196" shape-rendering="crispEdges" role="img" aria-label="Authenticator QR code"><rect width="49" height="49" fill="#ffffff"/><path id="mfaQrPath" fill="#000000" d=""/></svg></p><p><strong id="mfaSecretText"></strong></p><p id="mfaUriText" class="small muted"></p><form id="mfaEnableForm" class="toolbar"><label>6-digit verification code<input id="mfaEnableCode" inputmode="numeric" maxlength="8" placeholder="123456" required></label><button type="submit">Enable MFA</button></form></div></div><form id="mfaDisableForm" class="toolbar hidden"><label>Current 6-digit MFA code<input id="mfaDisableCode" inputmode="numeric" maxlength="8" placeholder="123456" required></label><button class="secondary" type="submit">Disable MFA</button></form><p id="mfaMessage" class="message" role="status" aria-live="polite"></p></div></section>
 <div class="cols"><section class="panel" aria-labelledby="liveGamesTitle"><div class="result-head"><h2 id="liveGamesTitle">Active Matches</h2><span id="liveGamesBadge" class="badge">0 active</span></div><div id="liveGamesList" class="results" aria-live="polite"></div></section>
 <section class="panel" aria-labelledby="recentMissionsTitle"><div class="result-head"><h2 id="recentMissionsTitle">Recent Mission Reports</h2><span id="recentMissionsSub" class="small muted">Latest completed</span></div><div id="recentMissionsList" class="results" aria-live="polite"></div></section></div>
@@ -62,7 +62,10 @@ main.shell{padding-top:26px;padding-bottom:48px}
 
 constexpr std::string_view script = R"PORTAL('use strict';
 const $=id=>document.getElementById(id);
-const state={csrf:'',policy:null,uyaMenu:null,uyaPolicy:'',uyaPlayers:[],mfaEnabled:false,pendingSecret:'',currentGame:'sfos',inHub:true,modules:[],players:{offset:0,q:'',total:0},cells:{offset:0,q:'',total:0},limit:25};
+const state={csrf:'',policy:null,uyaMenu:null,uyaPolicy:'',uyaPlayers:[],publicPlayers:[],openPlayerId:0,mfaEnabled:false,pendingSecret:'',currentGame:'sfos',inHub:true,modules:[],players:{offset:0,q:'',total:0},cells:{offset:0,q:'',total:0},limit:25};
+const SFOS_RANKS=['R1 - Field Agent','R2 - Investigative Agent','R3 - Intelligence Agent','O1 - Field Officer','O2 - Investigative Officer','O3 - Intelligence Officer','O4 - Field Research Specialist','S1 - Investigative Research Specialist','S2 - Intelligence Research Specialist','S3 - Field Analyst Specialist','S4 - Investigative Analyst Specialist','S5 - Intelligence Analyst Specialist','C1 - Field Supervisor','C2 - Investigative Supervisor','C3 - Intelligence Supervisor','C4 - Field Operations Commander','C5 - Investigative Operations Commander','C6 - Intelligence Operations Commander','T1 - Assistant Chief of Operations','T2 - Deputy Chief of Operations','T3 - Chief of Operations','T4 - Commander in Chief'];
+function fmtSfosRank(rank,label){if(label)return label;if(rank===null||rank===undefined||rank==='')return '-';const idx=Number(rank);return Number.isFinite(idx)&&idx>=0&&idx<SFOS_RANKS.length?SFOS_RANKS[idx]:String(rank);}
+function sortPlayersOnlineFirst(list){return [...(list||[])].sort((a,b)=>{const aOn=a.status==='online'||a.status==='in_game'?1:0,bOn=b.status==='online'||b.status==='in_game'?1:0;if(aOn!==bOn)return bOn-aOn;return String(a.name||'').localeCompare(String(b.name||''),undefined,{sensitivity:'base'});});}
 const moduleStatus=status=>status==='online'?'Online':status==='maintenance'?'Maintenance':status==='disabled'?'Offline':'Status unknown';
 function fmtSecret(s){return String(s||'').replace(/(.{4})/g,'$1 ').trim();}
 function message(id,text,error=false){const el=$(id);el.textContent=text||'';el.className='message'+(text?(error?' error':' success'):'');}
@@ -117,11 +120,12 @@ function syncPortalAuthState(){
  $('liveGamesTitle').textContent=uya?'Active Matches':'Active Missions';
  $('recentMissionsTitle').textContent=uya?'Cities & Lobby Rooms':'Recent Mission Reports';
  $('recentMissionsSub').textContent=uya?'Live lobby channels':'Latest completed';
- $('playersTitle').textContent=uya?'Online players':'Find players';
+ $('playersTitle').textContent='Players';
  $('playersSearchLabel').textContent=uya?'Username':'Agent name';
  $('cellsTitle').textContent=uya?'Announcements & EULA':'Find Cells';
  $('auth').classList.toggle('hidden',signedIntoThisGame);
- $('dashboard').classList.toggle('hidden',!signedIntoThisGame);
+ $('myAccountSection').classList.toggle('hidden',!signedIntoThisGame);
+ $('dashboard').classList.remove('hidden');
 }
 function openGamePortal(gid,focus=false){
  state.currentGame=gid||'sfos';
@@ -144,7 +148,7 @@ function openGamePortal(gid,focus=false){
  syncPortalAuthState();
  tab('login');
  if(uya)loadUyaMenu();
- if((state.account&&(state.account.game_id||'sfos')===state.currentGame))loadDashboard();
+ loadDashboard();
  if(focus)$('portalHeroTitle').focus();
 }
 function showAllGamesHub(){
@@ -197,13 +201,16 @@ function renderUyaOnlinePlayers(){
  if(state.currentGame!=='rcuya')return;
  const out=$('playersResults');clear(out);
  const q=(state.players.q||'').toLowerCase();
- const rows=(state.uyaPlayers||[]).filter(p=>!q||String(p.name||'').toLowerCase().includes(q));
- if(!rows.length){out.append(node('div','empty','No players currently online in this game.'));return;}
+ const pub=(state.publicPlayers||[]).filter(p=>p.game_id==='rcuya');
+ const onlineMap=new Map((state.uyaPlayers||[]).map(p=>[String(p.name||'').toLowerCase(),p]));
+ const merged=pub.length?pub.map(p=>{const live=onlineMap.get(String(p.name||'').toLowerCase());return live?{...p,...live,status:live.status||'online'}:p;}):(state.uyaPlayers||[]);
+ const rows=sortPlayersOnlineFirst(merged).filter(p=>!q||String(p.name||'').toLowerCase().includes(q));
+ if(!rows.length){out.append(node('div','empty','No players found for this game.'));return;}
  for(const p of rows){
   const card=node('div','result'),top=node('div','result-head');
-  top.append(node('strong','',p.name||'Player'),statusBadge(p.status||'online'));
-  const details=[p.platform,p.region,p.where,p.game?`Match: ${p.game}`:''].filter(Boolean).join(' · ');
-  card.append(top,node('p','small muted',details||'In lobby'));
+  top.append(node('strong','',p.name||'Player'),statusBadge(p.status||'offline'));
+  const details=[p.platform,p.region,p.where,p.game?`Match: ${p.game}`:'',p.cell?.name?`Clan: ${p.cell.name}`:''].filter(Boolean).join(' · ');
+  card.append(top,node('p','small muted',details||(p.status&&p.status!=='offline'?'In lobby':'Offline')));
   out.append(card);
  }
 }
@@ -232,15 +239,18 @@ async function loadPolicy(){
  try{const p=await api('/api/policy');state.policy=p;$('usage').textContent=p.usage||'No usage policy provided.';$('privacy').textContent=p.privacy||'No privacy policy provided.';$('announcement').textContent=p.announcement||'No announcement.';}catch(e){message('registerMessage',e.message,true);}
 }
 function metric(parent,name,value){const box=node('div','metric');box.append(node('strong','',value??'-'),node('span','',name));parent.append(box);}
-function stats(parent,s){if(!s){parent.append(node('p','muted','No stats reported yet.'));return;}const grid=node('div','metric-grid');for(const [k,v] of [['Rank',s.rank],['Games',s.games],['Kills',s.kills],['Deaths',s.deaths],['Shots',s.shots],['Hits',s.hits],['Accuracy',s.accuracy],['Aim accuracy',s.aim_accuracy],['Ratings',s.ratings]])metric(grid,k,v);parent.append(grid);if(s.updated)parent.append(node('p','small muted','Last reported: '+s.updated));}
-function playerLine(p){const card=node('div','result');const top=node('div','result-head');const button=node('button','',' '+(p.name||'Unnamed agent'));button.type='button';button.addEventListener('click',()=>openPlayer(p.id));top.append(button,statusBadge(p.status));card.append(top);card.append(node('p','small muted',p.cell?'Cell: '+p.cell.name:'No Cell'));return card;}
-function cellLine(c){const card=node('div','result');card.append(node('h3','',c.name||'Unnamed Cell'));card.append(node('p','small muted','Leader: '+(c.leader?.name||'Unknown')));if(c.message)card.append(node('p','',c.message));const members=Array.isArray(c.members)?c.members:[];card.append(node('p','small muted',members.length+' member'+(members.length===1?'':'s')));if(members.length){const list=node('ul','members');for(const m of members){const li=node('li');li.append(node('span','',m.name||'Unnamed agent'),' ',statusBadge(m.status));list.append(li);}card.append(list);}return card;}
+function stats(parent,s){if(!s){parent.append(node('p','muted','No stats reported yet.'));return;}const grid=node('div','metric-grid');for(const [k,v] of [['Rank',fmtSfosRank(s.rank,s.rank_label)],['Games',s.games],['Kills',s.kills],['Deaths',s.deaths],['Shots',s.shots],['Hits',s.hits],['Accuracy',s.accuracy],['Aim accuracy',s.aim_accuracy],['Ratings',s.ratings]])metric(grid,k,v);parent.append(grid);if(s.updated)parent.append(node('p','small muted','Last reported: '+s.updated));}
+function playerLine(p){const card=node('div','result');const top=node('div','result-head');const button=node('button','',' '+(p.name||'Unnamed agent'));button.type='button';button.addEventListener('click',()=>openPlayer(p.id));top.append(button,statusBadge(p.status));card.append(top);const rnk=p.stats?fmtSfosRank(p.stats.rank,p.stats.rank_label):'';const sub=[rnk&&rnk!=='-'?rnk:'',p.cell?'Cell: '+p.cell.name:'No Cell'].filter(Boolean).join(' · ');card.append(node('p','small muted',sub||'No Cell'));return card;}
+function cellLine(c){const card=node('div','result');card.append(node('h3','',c.name||'Unnamed Cell'));card.append(node('p','small muted','Leader: '+(c.leader?.name||'Unknown')));if(c.message)card.append(node('p','',c.message));const members=sortPlayersOnlineFirst(Array.isArray(c.members)?c.members:[]);card.append(node('p','small muted',members.length+' member'+(members.length===1?'':'s')));if(members.length){const list=node('ul','members');for(const m of members){const li=node('li');li.append(node('span','',m.name||'Unnamed agent'),' ',statusBadge(m.status));list.append(li);}card.append(list);}return card;}
 async function loadMe(){
- const me=$('me'),box=$('myStats');clear(me);clear(box);
+ const signedIntoThisGame=Boolean(state.account&&(state.account.game_id||'sfos')===state.currentGame);
+ if(!signedIntoThisGame)return;
+ const me=$('me'),box=$('myStats');
  if(state.currentGame==='rcuya'){
   const a=state.account||{};
   let uyaStats=null,clanName=null;
   try{const p=await api('/api/me');uyaStats=p.uya_stats||null;clanName=p.cell?.name||null;}catch{}
+  clear(me);clear(box);
   me.append(node('strong','',a.name||'Player'),' ',statusBadge(a.status||'offline'));
   me.append(node('p','small muted',clanName?'Clan: '+clanName:(a.where||'Use these credentials when signing in from your console.')));
   for(const [k,v] of [['Account ID','#'+(a.id||'-')],['Status',labelStatus(a.status||'offline')],['Platform',a.platform||'PS2 / PCSX2 / PS3'],['Location',a.where||'Offline'],['Active Match',a.game||'None']])metric(box,k,v);
@@ -249,12 +259,30 @@ async function loadMe(){
   }
   return;
  }
- const p=await api('/api/me');clear(me);me.append(node('strong','',p.name||'Unnamed agent'),' ',statusBadge(p.status));me.append(node('p','small muted',p.cell?'Cell: '+p.cell.name:'No Cell'));clear(box);if(p.stats)for(const [k,v] of [['Rank',p.stats.rank],['Games',p.stats.games],['Kills',p.stats.kills],['Deaths',p.stats.deaths],['Accuracy',p.stats.accuracy]])metric(box,k,v);else box.append(node('p','muted','No stats reported yet.'));
+ const p=await api('/api/me');clear(me);me.append(node('strong','',p.name||'Unnamed agent'),' ',statusBadge(p.status));me.append(node('p','small muted',p.cell?'Cell: '+p.cell.name:'No Cell'));clear(box);if(p.stats)for(const [k,v] of [['Rank',fmtSfosRank(p.stats.rank,p.stats.rank_label)],['Games',p.stats.games],['Kills',p.stats.kills],['Deaths',p.stats.deaths],['Accuracy',p.stats.accuracy]])metric(box,k,v);else box.append(node('p','muted','No stats reported yet.'));
 }
-async function openPlayer(id){if(!id||state.currentGame==='rcuya')return;const panel=$('detailPanel');panel.classList.remove('hidden');const target=$('detail');clear(target);target.append(node('p','muted','Loading agent…'));panel.scrollIntoView({block:'start'});try{const p=await api('/api/player?id='+encodeURIComponent(id));clear(target);const head=node('div','result-head');head.append(node('h3','',p.name||'Unnamed agent'),statusBadge(p.status));target.append(head,node('p','muted',p.cell?'Cell: '+p.cell.name:'No Cell'));stats(target,p.stats);}catch(e){clear(target);target.append(node('p','message error',e.message));}}
-async function loadList(kind){
+async function openPlayer(id,silent=false){if(!id||state.currentGame==='rcuya')return;state.openPlayerId=id;const panel=$('detailPanel');panel.classList.remove('hidden');const target=$('detail');if(!silent){clear(target);target.append(node('p','muted','Loading agent…'));panel.scrollIntoView({block:'start'});}try{const p=await api('/api/player?id='+encodeURIComponent(id));clear(target);const head=node('div','result-head');head.append(node('h3','',p.name||'Unnamed agent'),statusBadge(p.status));target.append(head,node('p','muted',p.cell?'Cell: '+p.cell.name:'No Cell'));stats(target,p.stats);}catch(e){if(!silent){clear(target);target.append(node('p','message error',e.message));}}}
+function renderPublicPlayersFallback(){
+ const s=state.players,out=$('playersResults'),page=$('playersPage');
+ const q=(s.q||'').toLowerCase();
+ const all=sortPlayersOnlineFirst((state.publicPlayers||[]).filter(p=>(p.game_id||'sfos')===state.currentGame&&(!q||String(p.name||'').toLowerCase().includes(q))));
+ s.total=all.length;
+ const rows=all.slice(s.offset,s.offset+state.limit);
+ clear(out);
+ if(!rows.length)out.append(node('div','empty','No players found.'));
+ else for(const row of rows)out.append(playerLine(row));
+ page.textContent=s.total?`${s.offset+1}–${Math.min(s.offset+rows.length,s.total)} of ${s.total}`:'0 results';
+ $('playersPrev').disabled=s.offset===0;$('playersNext').disabled=s.offset+rows.length>=s.total;
+}
+async function loadList(kind,silent=false){
  if(state.currentGame==='rcuya'){if(kind==='players')renderUyaOnlinePlayers();else renderUyaNoticesCard();return;}
- const s=state[kind],out=$(kind+'Results'),page=$(kind+'Page');clear(out);out.append(node('p','muted','Loading…'));const query=new URLSearchParams({offset:String(s.offset),limit:String(state.limit),q:s.q});try{const data=await api('/api/'+kind+'?'+query);s.total=Number(data.total)||0;s.offset=Number(data.offset)||0;const rows=Array.isArray(data[kind])?data[kind]:[];clear(out);if(!rows.length)out.append(node('div','empty',kind==='players'?'No players found.':'No Cells found.'));else for(const row of rows)out.append(kind==='players'?playerLine(row):cellLine(row));page.textContent=s.total?`${s.offset+1}–${Math.min(s.offset+rows.length,s.total)} of ${s.total}`:'0 results';$(kind+'Prev').disabled=s.offset===0;$(kind+'Next').disabled=s.offset+rows.length>=s.total;}catch(e){clear(out);out.append(node('p','message error',e.message));page.textContent='';$(kind+'Prev').disabled=true;$(kind+'Next').disabled=true;}
+ const signedIntoThisGame=Boolean(state.account&&(state.account.game_id||'sfos')===state.currentGame);
+ if(!signedIntoThisGame){
+  if(kind==='players')renderPublicPlayersFallback();
+  else{const out=$('cellsResults');clear(out);out.append(node('div','empty','Sign in to browse Agency Cells.'));$('cellsPage').textContent='';$('cellsPrev').disabled=true;$('cellsNext').disabled=true;}
+  return;
+ }
+ const s=state[kind],out=$(kind+'Results'),page=$(kind+'Page');if(!silent){clear(out);out.append(node('p','muted','Loading…'));}const query=new URLSearchParams({offset:String(s.offset),limit:String(state.limit),q:s.q,game:state.currentGame});try{const data=await api('/api/'+kind+'?'+query);s.total=Number(data.total)||0;s.offset=Number(data.offset)||0;const rawRows=Array.isArray(data[kind])?data[kind]:[];const rows=kind==='players'?sortPlayersOnlineFirst(rawRows):rawRows;clear(out);if(!rows.length)out.append(node('div','empty',kind==='players'?'No players found.':'No Cells found.'));else for(const row of rows)out.append(kind==='players'?playerLine(row):cellLine(row));page.textContent=s.total?`${s.offset+1}–${Math.min(s.offset+rows.length,s.total)} of ${s.total}`:'0 results';$(kind+'Prev').disabled=s.offset===0;$(kind+'Next').disabled=s.offset+rows.length>=s.total;}catch(e){if(kind==='players'){renderPublicPlayersFallback();return;}if(!silent){clear(out);out.append(node('p','message error',e.message));page.textContent='';$(kind+'Prev').disabled=true;$(kind+'Next').disabled=true;}}
 }
 )PORTAL";
 
@@ -264,6 +292,7 @@ constexpr std::string_view activity_script = R"PORTAL(async function loadActivit
  try{
   const data=await api('/api/activity');
   if(module!==state.currentGame)return;
+  if(Array.isArray(data.public_players))state.publicPlayers=data.public_players;
   const games=(Array.isArray(data.games)?data.games:[]).filter(g=>g.game_id===module);
   $('liveGamesBadge').textContent=games.length+' active';
   $('liveGamesBadge').className='badge'+(games.length?' online':'');
@@ -280,7 +309,7 @@ constexpr std::string_view activity_script = R"PORTAL(async function loadActivit
      const li=node('li');
      if(p.codename)li.append(node('strong','small',p.codename+': '));
      const btn=node('button','',p.name||'Player');btn.type='button';if(p.id)btn.addEventListener('click',()=>openPlayer(p.id));
-     const meta=[];if(p.platform)meta.push(p.platform);if(p.rank!==null&&p.rank!==undefined)meta.push('Rank '+p.rank);if(p.cell)meta.push('Cell: '+p.cell);if(p.kills!==null&&p.kills!==undefined)meta.push(`${p.kills}K / ${p.deaths||0}D`);
+     const meta=[];if(p.platform)meta.push(p.platform);if(p.rank_label||(p.rank!==null&&p.rank!==undefined))meta.push(fmtSfosRank(p.rank,p.rank_label));if(p.cell)meta.push('Cell: '+p.cell);if(p.kills!==null&&p.kills!==undefined)meta.push(`${p.kills}K / ${p.deaths||0}D`);
      li.append(btn,meta.length?node('span','small muted',' - '+meta.join(' · ')):'');
      ul.append(li);
     }
@@ -349,15 +378,16 @@ constexpr std::string_view activity_script = R"PORTAL(async function loadActivit
     }
     resOut.append(card);
    }
+   if(!(state.account&&(state.account.game_id||'sfos')===module))renderPublicPlayersFallback();
   }
  }catch(e){
   if(module!==state.currentGame)return;
   clear(gamesOut);gamesOut.append(node('p','message error',e.message));
  }
 }
-async function loadDashboard(){const jobs=[loadMe(),loadActivity(),loadList('players'),loadList('cells')];const results=await Promise.allSettled(jobs);if(results[0].status==='rejected')message('globalMessage',results[0].reason.message,true);}
-async function session(){try{const data=await api('/api/session');state.csrf=data.csrf||'';renderServerCounts(data.server,data.modules);if(data.authenticated){showSignedIn(data.account);if(state.inHub)openGamePortal(data.account?.game_id||'sfos');else await loadDashboard();}else showSignedOut();}catch(e){showSignedOut();renderServerCounts();message('globalMessage',e.message,true);}}
-setInterval(async()=>{try{const r=await fetch('/api/session',{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json','X-Omega-Player':'1'}});if(!r.ok){renderServerCounts();return;}const d=await r.json();renderServerCounts(d.server,d.modules);if(d.authenticated){state.account=d.account;if(!state.inHub&&(d.account?.game_id||'sfos')===state.currentGame){loadMe();loadActivity();}}}catch{renderServerCounts();}},10000);
+async function loadDashboard(silent=false){const jobs=[loadActivity(),loadList('players',silent),loadList('cells',silent)];if(state.account&&(state.account.game_id||'sfos')===state.currentGame)jobs.unshift(loadMe());if(silent&&state.openPlayerId&&!$('detailPanel').classList.contains('hidden'))jobs.push(openPlayer(state.openPlayerId,true));const results=await Promise.allSettled(jobs);if(!silent&&results[0]?.status==='rejected')message('globalMessage',results[0].reason.message,true);}
+async function session(){try{const data=await api('/api/session');state.csrf=data.csrf||'';renderServerCounts(data.server,data.modules);if(data.authenticated){showSignedIn(data.account);if(state.inHub)openGamePortal(data.account?.game_id||'sfos');else await loadDashboard();}else{showSignedOut();if(!state.inHub)await loadDashboard(true);}}catch(e){showSignedOut();renderServerCounts();message('globalMessage',e.message,true);}}
+setInterval(async()=>{try{const r=await fetch('/api/session',{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json','X-Omega-Player':'1'}});if(!r.ok){renderServerCounts();return;}const d=await r.json();renderServerCounts(d.server,d.modules);if(d.authenticated){state.account=d.account;syncPortalAuthState();}else if(state.account){showSignedOut();}if(!state.inHub)await loadDashboard(true);}catch{renderServerCounts();}},3000);
 function formData(form){return new FormData(form);}
 $('backToHubBtn').addEventListener('click',showAllGamesHub);
 $('loginTab').addEventListener('click',()=>tab('login'));$('registerTab').addEventListener('click',()=>tab('register'));$('resetTab').addEventListener('click',()=>tab('reset'));
