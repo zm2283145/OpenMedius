@@ -3028,7 +3028,8 @@ void test_original_wire() {
     cfg.port = 10080;
     Harness h(cfg);
     {
-        // The dashboard status is not a switch for the original wire protocol.
+        // Both Up Your Arsenal regions (10684 NTSC-U/C and 10683 PAL) are accepted natively on the original listener,
+        // whereas an unimplemented app ID (e.g. 99999) is refused.
         h.server.find_game_module_mutable("rcuya")->status = "online";
         for (const std::int32_t app_id : {10684, 10683}) {
             RtSession uya(1);
@@ -3039,10 +3040,24 @@ void test_original_wire() {
             const auto conn = static_cast<std::uint32_t>(app_id);
             h.connect_original(conn);
             require(reply.connected && reply.app_id == app_id &&
-                        !h.server.accept_original_client(conn, reply.app_id, uya.client_info()),
-                    "both Up Your Arsenal regions are identified but refused on the Omega Strain listener");
+                        h.server.accept_original_client(conn, reply.app_id, uya.client_info()),
+                    "both Up Your Arsenal regions are accepted natively on the original listener");
             for (const auto& frame : reply.medius) h.server.on_frame(conn, frame);
-            require(h.take(conn, mid::SessionBeginResponse).empty(), "a refused client cannot begin an Omega Strain session");
+            require(!h.take(conn, mid::SessionBeginResponse).empty(), "a native UYA client begins a Medius session");
+            h.server.on_disconnect(conn);
+        }
+        {
+            RtSession unimplemented(1);
+            put_i32(connect, 5, 10472);
+            auto req = rt_message(rtmsg::ClientConnectTcp, connect);
+            req.insert(req.end(), app_bytes.begin(), app_bytes.end());
+            const auto reply = unimplemented.feed(req);
+            const std::uint32_t conn = 10472;
+            h.connect_original(conn);
+            require(reply.connected && !h.server.accept_original_client(conn, reply.app_id, unimplemented.client_info()),
+                    "unimplemented app ID is refused on the original listener");
+            for (const auto& frame : reply.medius) h.server.on_frame(conn, frame);
+            require(h.take(conn, mid::SessionBeginResponse).empty(), "a refused client cannot begin a Medius session");
         }
     }
     h.connect_original(1);

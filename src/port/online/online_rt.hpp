@@ -93,10 +93,12 @@ public:
         std::vector<std::string> log;
         bool connected = false;               // a complete TCP connect was decoded just now
         std::int32_t app_id = 0;               // the software ID declared by that RT connect
+        std::string connect_session_key;      // SessionKey / AccessToken carried in RT_MSG_CLIENT_CONNECT_TCP (+0x49/+0x5a)
         bool close = false;
         std::optional<UyaHandoff> uya;
     };
-    explicit RtSession(std::uint16_t client_index) : index_(client_index) {}
+    explicit RtSession(std::uint16_t client_index, std::uint32_t peer_ip = 0)
+        : index_(client_index), peer_ip_(peer_ip) {}
     struct TransportProbe {
         std::uint32_t peer_ip;
         bool include_sfos = false;
@@ -137,11 +139,13 @@ private:
     rtcrypto::Block rc_key_{};
     std::vector<std::uint8_t> buffer_;
     std::uint16_t index_ = 0;
+    std::uint32_t peer_ip_ = 0;
     std::optional<TransportProbe> transport_probe_;
     bool uya_handoff_ = false;
     bool uya_only_ = false;
     bool connected_ = false;
     bool bad_ = false;
+    std::int32_t app_id_ = 0;
     std::string client_info_;
 };
 

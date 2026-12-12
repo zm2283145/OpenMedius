@@ -282,7 +282,7 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
     }
     if (req.path == "/api/uya/menu") {
         if (!get) return respond(error(405, "GET expected"));
-        return respond(uya_public_menu());
+        return respond(uya_public_menu(server_));
     }
     Session* s = session_of(req, ip);
     const auto now = clock_ ? clock_() : 0;
@@ -306,9 +306,35 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
         w.begin_object().key("authenticated").boolean(s->authenticated()).key("csrf").str(s->csrf).key("account");
         if (s->account_id) {
             const auto* a = server_->accounts_view().find(s->account_id);
+            const std::string gid = a->game_id.empty() ? "sfos" : a->game_id;
             w.begin_object().key("id").num(a->id).key("name").str(a->name)
-                .key("game_id").str(a->game_id.empty() ? "sfos" : a->game_id)
-                .key("mfa_enabled").boolean(!a->totp_secret.empty()).end_object();
+                .key("game_id").str(gid)
+                .key("mfa_enabled").boolean(!a->totp_secret.empty());
+            if (gid == "rcuya") {
+                std::string uya_status = "offline", uya_where, uya_plat = "PS2 / PCSX2 / PS3", uya_reg = "NTSC-U/C", uya_game;
+                for (const auto& vs : server_->admin_sessions()) {
+                    if (vs.account_id == a->id) {
+                        uya_status = vs.world_id ? "in_game" : "online";
+                        uya_plat = vs.platform_label;
+                        uya_reg = vs.region.empty() ? "NTSC-U/C" : vs.region;
+                        if (vs.world_id) {
+                            if (const auto git = server_->games().find(vs.world_id); git != server_->games().end()) {
+                                uya_game = server_->uya_match_from_game(git->second).name;
+                                uya_where = "In match: " + uya_game;
+                            } else {
+                                uya_where = "In match #" + std::to_string(vs.world_id);
+                            }
+                        } else {
+                            uya_where = "Online Lobby";
+                        }
+                        break;
+                    }
+                }
+                w.key("status").str(uya_status).key("where").str(uya_where)
+                    .key("platform").str(uya_plat).key("region").str(uya_reg)
+                    .key("game").str(uya_game);
+            }
+            w.end_object();
         } else if (s->uya_id) {
             std::string uya_status = "offline", uya_where, uya_plat = "PS2", uya_reg = "NTSC-U/C", uya_game;
             if (const auto uya_snap = web_uya::load_snapshot(web_uya::directory())) {
@@ -342,18 +368,21 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
             ++active_matches;
             game_matches[server_->game_id_for_app(g.app_id)]++;
         }
-        if (const auto uya_snap = web_uya::load_snapshot(web_uya::directory())) {
-            std::size_t uya_online = 0, uya_in_game = 0;
-            for (const auto& p : uya_snap->players) {
-                if (p.stale) continue;
-                ++uya_online;
-                if (p.world_id) ++uya_in_game;
+        const char* env_dir = std::getenv("OPENMEDIUS_UYA_CONTROL_DIR");
+        if (env_dir && *env_dir) {
+            if (const auto uya_snap = web_uya::load_snapshot(web_uya::directory())) {
+                std::size_t uya_online = 0, uya_in_game = 0;
+                for (const auto& p : uya_snap->players) {
+                    if (p.stale) continue;
+                    ++uya_online;
+                    if (p.world_id) ++uya_in_game;
+                }
+                game_players["rcuya"] = uya_online;
+                game_matches["rcuya"] = static_cast<std::size_t>(uya_snap->matches);
+                online_count += uya_online;
+                in_game_count += uya_in_game;
+                active_matches += static_cast<std::size_t>(uya_snap->matches);
             }
-            game_players["rcuya"] = uya_online;
-            game_matches["rcuya"] = static_cast<std::size_t>(uya_snap->matches);
-            online_count += uya_online;
-            in_game_count += uya_in_game;
-            active_matches += static_cast<std::size_t>(uya_snap->matches);
         }
         w.key("server").begin_object()
             .key("name").str(server_->config().server_name)
@@ -408,18 +437,26 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
         const auto field = [&](const char* k) { const auto it = f.find(k); return it == f.end() ? std::string() : it->second; };
         const auto name = field("name"), password = field("password"), totp = field("totp"), game_id = field("game_id");
         const bool registration = req.path == "/api/register";
-        if (lower(game_id) == "rcuya")
+        const char* env_dir = std::getenv("OPENMEDIUS_UYA_CONTROL_DIR");
+        const bool legacy_uya = (env_dir && *env_dir);
+        if (lower(game_id) == "rcuya" && legacy_uya)
             return uya_auth(req, ip, registration, name, password, field("accept") == "yes", field("uya_policy"), std::move(respond));
         if (!AccountStore::valid_name(name) || !AccountStore::valid_password(password) || totp.size() > 16)
             return respond(error(400, "invalid name or password"));
         std::uint32_t policy_version = 0;
         if (registration) {
-            std::size_t version = 0;
-            const auto text = field("policy_version");
-            if (field("accept") != "yes" || !number(text, 10, std::numeric_limits<std::uint32_t>::max(), version) ||
-                version != server_->config().policy_version)
-                return respond(error(400, "accept the current policy first"));
-            policy_version = static_cast<std::uint32_t>(version);
+            if (lower(game_id) == "rcuya") {
+                if (field("accept") != "yes")
+                    return respond(error(400, "Review and accept the current UYA EULA before registering."));
+                policy_version = server_->config().policy_version;
+            } else {
+                std::size_t version = 0;
+                const auto text = field("policy_version");
+                if (field("accept") != "yes" || !number(text, 10, std::numeric_limits<std::uint32_t>::max(), version) ||
+                    version != server_->config().policy_version)
+                    return respond(error(400, "accept the current policy first"));
+                policy_version = static_cast<std::uint32_t>(version);
+            }
         }
         const auto serial = attach_serial_;
         const auto old_key = cookie_value(*req.header("cookie"), kCookie);
@@ -577,6 +614,41 @@ std::string WebPlayers::activity_json() const {
         .end_object();
     w.key("games").begin_array();
     for (const auto& [wid, g] : server_->games()) {
+        const std::string gid = server_->game_id_for_app(g.app_id);
+        if (gid == "rcuya") {
+            const UyaMatchState ug = server_->uya_match_from_game(g);
+            const bool in_prog = ug.status == "in_progress" || ug.status == "progress";
+            const bool is_full = !in_prog && (ug.status == "full" || (ug.max_players > 0 && ug.player_count >= ug.max_players));
+            const bool is_open = !in_prog && !is_full;
+            const std::string title = ug.map.empty() ? ug.name : (ug.map + (ug.mode.empty() ? "" : (" · " + ug.mode)));
+            w.begin_object()
+                .key("world_id").num(ug.world_id)
+                .key("game_id").str("rcuya")
+                .key("app_id").num(g.app_id == 10683 ? 10683u : 10684u)
+                .key("name").str(ug.name)
+                .key("status").str(is_open ? "open" : (is_full ? "full" : "in_progress"))
+                .key("status_label").str(is_open ? "Open to join" : (is_full ? "Full (In Staging)" : "In Progress"))
+                .key("mission").str(title)
+                .key("map").str(ug.map)
+                .key("mode").str(ug.mode)
+                .key("filter").str(ug.rules.empty() ? "Standard Rules" : ug.rules)
+                .key("region").str(ug.region + (ug.city.empty() ? "" : (" · " + ug.city)))
+                .key("weapons").str(ug.weapons)
+                .key("host").str(ug.host)
+                .key("player_count").num(ug.player_count)
+                .key("max_players").num(ug.max_players ? ug.max_players : 8)
+                .key("password").boolean(ug.password)
+                .key("age_s").num(ug.age_s)
+                .key("players").begin_array();
+            for (const auto& sp : ug.players) {
+                w.begin_object().key("id").num(0).key("name").str(sp.name)
+                    .key("platform").str(sp.platform)
+                    .key("codename").null().key("cell").null()
+                    .key("rank").null().key("kills").null().key("deaths").null().end_object();
+            }
+            w.end_array().key("chat").begin_array().end_array().end_object();
+            continue;
+        }
         const auto parsed = parse_game_name(g.game_name);
         int mission_idx = parsed ? parsed->b : -1;
         int filter_idx = parsed ? parsed->c : -1;
@@ -630,7 +702,9 @@ std::string WebPlayers::activity_json() const {
         }
         w.end_array().end_object();
     }
-    const auto uya_snap = web_uya::load_snapshot(web_uya::directory());
+    const char* env_dir = std::getenv("OPENMEDIUS_UYA_CONTROL_DIR");
+    const bool legacy_uya = (env_dir && *env_dir);
+    const auto uya_snap = legacy_uya ? web_uya::load_snapshot(web_uya::directory()) : std::nullopt;
     if (uya_snap) {
         for (const auto& ug : uya_snap->games) {
             const bool in_prog = ug.status == "in_progress" || ug.status == "progress";
@@ -680,6 +754,36 @@ std::string WebPlayers::activity_json() const {
                 .key("password").boolean(ch.password)
                 .end_object();
         }
+    } else if (!legacy_uya) {
+        for (const auto& [cid, ch] : server_->channels_view()) {
+            if (server_->game_id_for_app(ch.app_id) != "rcuya" || ch.generic_field_1 == 0) continue;
+            std::string dname = ch.name;
+            if (ch.name.size() >= 12 && ch.name.starts_with("CY") && ch.name[10] == '-') {
+                switch (ch.name[11] - '0') {
+                case 0: dname = "Aquatos"; break;
+                case 1: dname = "Metropolis"; break;
+                case 2: dname = "Marcadia"; break;
+                case 3: dname = "Tyhrranosis"; break;
+                case 4: dname = "Veldin"; break;
+                default: break;
+                }
+            }
+            std::size_t ch_games = 0;
+            for (const auto& [wid, g] : server_->games()) {
+                (void)wid;
+                if (static_cast<std::uint32_t>(g.game_level) == cid && g.world_status != kWorldClosed) ++ch_games;
+            }
+            w.begin_object()
+                .key("id").num(cid)
+                .key("name").str(ch.name)
+                .key("display_name").str(dname)
+                .key("kind").str(ch.generic_field_1 == 1 ? "city" : (ch.generic_field_1 == 6 ? "lobby" : "custom"))
+                .key("player_count").num(server_->channel_member_count(cid))
+                .key("max_players").num(ch.max_players > 0 ? static_cast<std::uint64_t>(ch.max_players) : 64u)
+                .key("game_count").num(ch_games)
+                .key("password").boolean(!ch.password.empty())
+                .end_object();
+        }
     }
     w.end_array();
     w.key("uya_players").begin_array();
@@ -694,6 +798,28 @@ std::string WebPlayers::activity_json() const {
                 .key("region").str(up.region)
                 .key("where").str(up.where)
                 .key("game").str(up.game)
+                .end_object();
+        }
+    } else if (!legacy_uya) {
+        for (const auto& vs : server_->admin_sessions()) {
+            if (!vs.account_id || vs.game_id != "rcuya") continue;
+            std::string where = "Online Lobby", game;
+            if (vs.world_id) {
+                if (const auto git = server_->games().find(vs.world_id); git != server_->games().end()) {
+                    game = server_->uya_match_from_game(git->second).name;
+                    where = "In match: " + game;
+                } else {
+                    where = "In match #" + std::to_string(vs.world_id);
+                }
+            }
+            w.begin_object()
+                .key("id").num(vs.account_id)
+                .key("name").str(vs.name)
+                .key("status").str(vs.world_id ? "in_game" : "online")
+                .key("platform").str(vs.platform_label)
+                .key("region").str(vs.region.empty() ? "NTSC-U/C" : vs.region)
+                .key("where").str(where)
+                .key("game").str(game)
                 .end_object();
         }
     }
@@ -743,6 +869,21 @@ std::string WebPlayers::player_json(std::uint32_t id) const {
             .key("aim_accuracy").num(f.aim_accuracy).key("ratings").num(f.ratings)
             .key("updated").num(record->updated).key("games").num(record->games).end_object();
     } else w.null();
+    if ((a->game_id.empty() ? "sfos" : a->game_id) == "rcuya") {
+        w.key("uya_stats");
+        if (const auto* uw = server_->stats_view().find_uya_wide(id)) {
+            w.begin_object()
+                .key("games").num(static_cast<std::uint64_t>(std::max(0, (*uw)[2])))
+                .key("wins").num(static_cast<std::uint64_t>(std::max(0, (*uw)[3])))
+                .key("losses").num(static_cast<std::uint64_t>(std::max(0, (*uw)[4])))
+                .key("kills").num(static_cast<std::uint64_t>(std::max(0, (*uw)[5])))
+                .key("deaths").num(static_cast<std::uint64_t>(std::max(0, (*uw)[6])))
+                .key("suicides").num(static_cast<std::uint64_t>(std::max(0, (*uw)[8])))
+                .key("nodes").num(static_cast<std::uint64_t>(std::max(0, (*uw)[13])))
+                .key("base_dmg").num(static_cast<std::uint64_t>(std::max(0, (*uw)[17])))
+                .end_object();
+        } else w.null();
+    }
     w.end_object();
     return w.text();
 }

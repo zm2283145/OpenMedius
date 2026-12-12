@@ -218,14 +218,37 @@ void RtSession::probe_message(std::uint8_t type, std::span<const std::uint8_t> p
 void RtSession::connect_sfos(std::span<const std::uint8_t> p, Output& out) {
     // 0x002fea88: version, u16 target, u32 software ID, then the signature and connection data.
     out.app_id = get_i32(p, 5);
+    app_id_ = out.app_id;
+    if (p.size() >= 0x49 + 17) {
+        auto read_cstr = [](std::span<const std::uint8_t> s) {
+            std::size_t n = 0;
+            while (n < s.size() && s[n] != 0) ++n;
+            return std::string(reinterpret_cast<const char*>(s.data()), n);
+        };
+        out.connect_session_key = read_cstr(p.subspan(0x49, 17));
+        if (out.connect_session_key.empty() && p.size() >= 0x5a + 17) {
+            out.connect_session_key = read_cstr(p.subspan(0x5a, 17));
+        }
+    }
     char b[96];
     std::snprintf(b, sizeof b, "%u.%u.%u, target %u, software id %u", p[0], p[1], p[2],
                   static_cast<unsigned>(p[3] | p[4] << 8), static_cast<unsigned>(out.app_id));
     client_info_ = std::string("RT client ") + b;
     out.log.push_back("rt: connect (TCP), " + client_info_);
-    std::vector<std::uint8_t> accept = {1, 8, 0x84, static_cast<std::uint8_t>(index_ & 0xff),
+    const bool is_uya = (out.app_id == games::kRcuyaNtscAppId || out.app_id == games::kRcuyaPalAppId);
+    if (is_uya && secure_) {
+        reply(out.to_client, rtmsg::ServerCryptKeyGame, rc_key_);
+    }
+    std::vector<std::uint8_t> accept = {1, 8, static_cast<std::uint8_t>(is_uya ? 0x10 : 0x84),
+                                        static_cast<std::uint8_t>(index_ & 0xff),
                                         static_cast<std::uint8_t>(index_ >> 8), 1, 0};
-    accept.resize(accept.size() + 16, 0);
+    if (is_uya && peer_ip_ != 0) {
+        char address[16];
+        std::snprintf(address, sizeof address, "%u.%u.%u.%u", peer_ip_ >> 24, (peer_ip_ >> 16) & 255,
+                      (peer_ip_ >> 8) & 255, peer_ip_ & 255);
+        accept.insert(accept.end(), address, address + std::strlen(address));
+    }
+    accept.resize(23, 0);
     reply(out.to_client, rtmsg::ServerConnectAccept, accept);
     const std::uint8_t done[2] = {1, 0};
     reply(out.to_client, rtmsg::ServerConnectComplete, done);
@@ -347,6 +370,12 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
     case rtmsg::ClientConnectUdp:
         out.log.push_back(std::string(head) + ": connect (UDP kind) on the TCP stream; ignored");
         return;
+    case rtmsg::ClientConnectReadyTcp: {
+        const std::uint8_t done[2] = {1, 0};
+        reply(out.to_client, rtmsg::ServerConnectComplete, done);
+        out.log.push_back(std::string(head) + ": connect ready (TCP), answered with ServerConnectComplete");
+        return;
+    }
     case rtmsg::ClientEcho: {
         // 134on4: the keep-alive (0x002fddf0 queues type 5, byte 0xa5, every 15 s in state 8); the client's type-5
         // handler 0x002ff760 takes one off its count of unanswered echoes, and any received byte restarts its 35 s
@@ -391,6 +420,9 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             f.type = body[1];
         } else if (body[0] == rtmsg::kMediusClass4Channel && body[1] < mid::kClass4Count) {
             f.type = static_cast<std::uint16_t>(mid::kClass4Base + body[1]);  // 134on4: class-4 entry -> its id
+        } else if (body[0] == rtmsg::kMediusClass4Channel &&
+                   (app_id_ == games::kRcuyaNtscAppId || app_id_ == games::kRcuyaPalAppId) && body[1] <= 38) {
+            f.type = static_cast<std::uint16_t>(mid::kClass4ExtBase + body[1]);
         } else if (body[0] == rtmsg::kMgclChannel && body[1] < mid::kMgclCount) {
             f.type = static_cast<std::uint16_t>(mid::kMgclBase + body[1]);  // 134on4 batch 3: MGCL (class 3)
         } else {
@@ -418,6 +450,9 @@ std::vector<std::uint8_t> RtSession::from_server_frame(const Frame& f, std::stri
     if (f.type >= mid::kClass4Base && f.type < mid::kClass4Base + mid::kClass4Count) {
         channel = rtmsg::kMediusClass4Channel;  // 134on4: the class-4 registrations (contacts 259 / 262, ...)
         sub = static_cast<std::uint16_t>(f.type - mid::kClass4Base);
+    } else if (f.type >= mid::kClass4ExtBase && f.type < mid::kClass4ExtBase + 0x100) {
+        channel = rtmsg::kMediusClass4Channel;
+        sub = static_cast<std::uint16_t>(f.type - mid::kClass4ExtBase);
     } else if (f.type >= mid::kMgclBase && f.type < mid::kMgclBase + mid::kMgclCount) {
         channel = rtmsg::kMgclChannel;  // 134on4 batch 3: the MGCL answers and the host's JoinGame request
         sub = static_cast<std::uint16_t>(f.type - mid::kMgclBase);

@@ -16,9 +16,10 @@ It is built as a fast, self-hostable, fully open-source alternative to closed-so
 - **Full Social & Stats Support**: Complete support for accounts, rankings, mission statistics, leaderboards, friend/contact lists, and Agency Cells.
 
 ### 2. *Ratchet & Clank: Up Your Arsenal*
-- **NTSC-U/C & PAL Support**: Hosts both North American and European releases on the same public server address alongside *The Omega Strain*.
-- **Full Lobby, City & Match Support**: Supports city selection (**Aquatos**, **Metropolis**, **Marcadia**, **Tyhrranosis**, **Veldin**), custom and clan rooms, and all multiplayer modes (**Siege**, **Capture the Flag**, **Deathmatch**, **Team Deathmatch**) across all 10 maps.
-- **Automatic Platform Detection**: Uses the same hardware detection as *The Omega Strain* to show whether players are on **PS2**, **PCSX2**, or **PS3**.
+- **100% Native C++ Implementation (No External Horizon Server Required)**: Runs completely inside `omega_server` (native Medius authentication, lobby, clans, leaderboards, and native DME TCP + Aux UDP match relay), making it ready for both original PS2 consoles and future native PC/console ports.
+- **NTSC-U/C & PAL Support**: Hosts both North American (`10684`) and European (`10683`) releases on the same public server address alongside *The Omega Strain*.
+- **Full Lobby, City & Match Support**: Supports city selection (**Aquatos**, **Metropolis**, **Marcadia**, **Tyhrranosis**, **Veldin**), custom and clan rooms, buddy/ignore lists, clans, leaderboards, and all multiplayer modes (**Siege**, **Capture the Flag**, **Deathmatch**, **Team Deathmatch**) across all 10 maps.
+- **Automatic Platform Detection**: Uses the same hardware detection as *The Omega Strain* to show whether players are on **PS2**, **PCSX2**, **PS3**, or a **native port**.
 - **Accurate Match Status**: Tracks lobbies from **Open to join (Staging)** to **Full (Staging)**, **In Progress**, and **Ended**.
 
 ---
@@ -154,6 +155,8 @@ port=10080
 relay_port=10076
 original_port=10075
 nat_port=10077
+uya_dme_port=10073
+uya_dme_udp_base=50000
 original_rt_key=omega_rt_key.txt
 web_admin=1
 web_bind=127.0.0.1

@@ -11,7 +11,7 @@ inline ServerConfig::GameModuleConfig make_rcuya_module() {
     m.id = "rcuya";
     m.name = "Ratchet & Clank: Up Your Arsenal";
     m.platform_family = "PS2";
-    m.status = "maintenance";
+    m.status = "online";
     m.pool_mode = "local";
     m.separate_users = true;
     m.app_ids = {kRcuyaNtscAppId, kRcuyaPalAppId};

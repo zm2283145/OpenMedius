@@ -13,11 +13,13 @@
 //
 // Kept in one text file ("<file>.tmp" + rename, online_files.hpp), separate from the accounts.
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
 #include <map>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +49,7 @@ public:
         std::string name;
         std::string message;
         std::set<std::uint32_t> members;
+        std::array<std::uint8_t, 256> stats{};
     };
     struct ClanInvitation {
         std::uint32_t id = 0;
@@ -81,14 +84,24 @@ public:
     const Clan* clan(std::uint32_t id) const;
     const Clan* clan_by_name(std::string_view name) const;
     const Clan* clan_for(std::uint32_t account) const;
-    std::pair<std::int32_t, std::uint32_t> create_clan(std::uint32_t leader, std::string name);
+    const std::map<std::uint32_t, Clan>& clans() const { return clans_; }
+    std::pair<std::int32_t, std::uint32_t> create_clan(std::uint32_t leader, std::string name,
+                                                       std::span<const std::uint8_t> initial_stats = {});
     std::int32_t disband_clan(std::uint32_t account, std::uint32_t clan_id);
     std::int32_t set_clan_message(std::uint32_t account, std::string message);
+    std::int32_t set_clan_stats(std::uint32_t account, std::uint32_t clan_id, std::span<const std::uint8_t> stats);
+    std::int32_t transfer_clan_leadership(std::uint32_t leader, std::uint32_t new_leader);
     std::pair<std::int32_t, std::uint32_t> invite_to_clan(std::uint32_t leader, std::uint32_t account,
                                                          std::string message);
     std::vector<ClanInvitation> clan_invitations(std::uint32_t account) const;
+    std::vector<ClanInvitation> clan_invitations_sent(std::uint32_t leader) const;
+    std::int32_t revoke_clan_invitation(std::uint32_t leader, std::uint32_t invitation_or_account);
     std::int32_t answer_clan_invitation(std::uint32_t account, std::uint32_t invitation_id, bool accept);
     std::int32_t remove_clan_member(std::uint32_t actor, std::uint32_t clan_id, std::uint32_t account);
+
+    const std::set<std::uint32_t>& ignored(std::uint32_t account) const;
+    bool add_ignore(std::uint32_t owner, std::uint32_t other);
+    bool remove_ignore(std::uint32_t owner, std::uint32_t other);
 
     // An account was deleted: every trace of it goes.
     void forget(std::uint32_t account);
@@ -99,6 +112,7 @@ private:
     int backups_ = 0;
     std::uint64_t backup_interval_ = 0;
     std::map<std::uint32_t, std::set<std::uint32_t>> contacts_;
+    std::map<std::uint32_t, std::set<std::uint32_t>> ignored_;
     std::map<std::uint32_t, std::vector<Invitation>> invitations_;  // by invitee, oldest first
     std::map<std::uint32_t, std::vector<Recent>> recent_;          // newest first
     std::map<std::uint32_t, Clan> clans_;

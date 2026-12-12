@@ -110,11 +110,20 @@ public:
 
     // Keeps a valid record (false: not version 0xb, ignored).
     bool update(std::uint32_t account, std::span<const std::uint8_t> blob, std::uint64_t now);
+    bool update_raw(std::uint32_t account, std::span<const std::uint8_t> blob, std::uint64_t now);
     const AccountStatsRecord* find(std::uint32_t account) const;
     void forget(std::uint32_t account);
     void add_result(GameResult result);  // counts a game for each player; keeps the newest max_results
     const std::vector<GameResult>& results() const { return results_; }
     const std::map<std::uint32_t, AccountStatsRecord>& records() const { return records_; }
+
+    using UyaWideStats = std::array<std::int32_t, 100>;
+    void update_uya_wide(std::uint32_t account, const UyaWideStats& wide);
+    const UyaWideStats* find_uya_wide(std::uint32_t account) const;
+    const std::map<std::uint32_t, UyaWideStats>& uya_wide_records() const { return uya_wide_; }
+    void update_uya_clan_wide(std::uint32_t clan_id, const UyaWideStats& wide);
+    const UyaWideStats* find_uya_clan_wide(std::uint32_t clan_id) const;
+    const std::map<std::uint32_t, UyaWideStats>& uya_clan_wide_records() const { return uya_clan_wide_; }
 
 private:
     std::filesystem::path file_;
@@ -124,6 +133,8 @@ private:
     std::uint64_t backup_interval_;
     std::map<std::uint32_t, AccountStatsRecord> records_;
     std::vector<GameResult> results_;
+    std::map<std::uint32_t, UyaWideStats> uya_wide_;
+    std::map<std::uint32_t, UyaWideStats> uya_clan_wide_;
 };
 
 }  // namespace omega::online

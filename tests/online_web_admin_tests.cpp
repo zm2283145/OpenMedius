@@ -6,6 +6,7 @@
 #include "online_hash.hpp"
 #include "online_protocol.hpp"
 #include "online_server.hpp"
+#include "online_stats.hpp"
 #include "online_tcp.hpp"
 #include "online_web_admin.hpp"
 #include "online_web_players.hpp"
@@ -1001,6 +1002,147 @@ void test_uya_web_control() {
     require(h.act(reset + "42").status == 400 && !fs::exists(request), "reset rechecks the latest snapshot on submit");
 }
 
+void test_native_uya_protocol_and_web() {
+    WebHarness h;
+    WebPlayers portal({}, {}, {}, {}, [&] { return h.now; });
+    portal.attach(&h.server);
+    std::string p_cookie, p_csrf;
+    auto player_http = [&](std::string method, std::string path, std::string body = "") {
+        HttpRequest req;
+        req.method = std::move(method);
+        req.path = std::move(path);
+        req.headers.emplace_back("host", "127.0.0.1:10082");
+        if (!p_cookie.empty()) req.headers.emplace_back("cookie", std::string(WebPlayers::kCookie) + "=" + p_cookie);
+        if (req.method == "POST") {
+            req.headers.emplace_back("origin", "http://127.0.0.1:10082");
+            req.headers.emplace_back("x-omega-player", "1");
+            req.headers.emplace_back("content-type", "application/x-www-form-urlencoded");
+            req.headers.emplace_back("x-csrf-token", p_csrf);
+        }
+        req.body = std::move(body);
+        std::optional<HttpResponse> response;
+        portal.handle(req, 0x7f000001, [&](HttpResponse r) { response = std::move(r); });
+        require(response.has_value(), "native UYA player portal response completes");
+        return *response;
+    };
+    const auto menu = player_http("GET", "/api/uya/menu");
+    require(menu.status == 200 && has(menu.body, "\"native\":true") && has(menu.body, "\"auth_available\":true") &&
+                has(menu.body, "OpenMedius UYA"),
+            "native UYA public menu works without Horizon");
+    const auto sess = player_http("GET", "/api/session");
+    for (const auto& [k, v] : sess.headers) {
+        if (k == "Set-Cookie") p_cookie = v.substr(std::string(WebPlayers::kCookie).size() + 1, 64);
+    }
+    const auto csrf_pos = sess.body.find("\"csrf\":\"");
+    require(csrf_pos != std::string::npos, "player session csrf");
+    p_csrf = sess.body.substr(csrf_pos + 8, 64);
+
+    require(player_http("POST", "/api/register", "name=RatchetUya&password=uya-pass-1&accept=yes&game_id=rcuya").status == 200,
+            "register native UYA account on player portal");
+    const Account* uya_acc = h.accounts.find("RatchetUya");
+    require(uya_acc && uya_acc->game_id == "rcuya", "native UYA account stored with game_id=rcuya");
+
+    // Connect a retail UYA client (10684) and run the full City + Match flow natively.
+    h.server.on_connect(50, 0x0a000032, ClientKind::Original);
+    require(h.server.accept_original_client(50, 10684, "RT client 1.8.132, target 1, software id 10684", "N0428"),
+            "UYA NTSC-U/C accepted natively on original listener");
+    h.server.on_frame(50, Frame{mid::MediusSessionBegin, std::vector<std::uint8_t>(0x1c, 0)});
+    const auto sb = h.take(50, mid::MediusSessionBeginResponse);
+    require(!sb.empty() && get_i32(sb.back().body, kStatusOffset) == 0, "UYA SessionBegin");
+    h.server.on_frame(50, Frame{mid::AccountLogin, request::login("sb", "RatchetUya", "uya-pass-1")});
+    const auto al = h.take(50, mid::AccountLoginResponse);
+    require(!al.empty() && get_i32(al.back().body, kStatusOffset) == 0 && get_i32(al.back().body, 0x20) == 1,
+            "UYA AccountLogin returns COMMON LOBBY WorldID=1");
+
+    // GetLocations returns all 5 UYA cities (40..44).
+    h.server.on_frame(50, Frame{mid::GetLocations, std::vector<std::uint8_t>(0x28, 0)});
+    const auto locs = h.take(50, mid::GetLocationsResponse);
+    require(locs.size() == 5 && get_i32(locs[0].body, 0x18) == 40 && get_str(locs[0].body, 0x1c, 64) == "Aquatos" &&
+                get_i32(locs[2].body, 0x18) == 42 && get_str(locs[2].body, 0x1c, 64) == "Marcadia",
+            "UYA GetLocations returns 40..44 cities");
+
+    // Even if an old broken city ID (75) was saved in wide stats[0], GetLadderStatsWide normalizes it to 40 (Aquatos).
+    StatsStore::UyaWideStats broken_wide{};
+    broken_wide[0] = 75;
+    broken_wide[5] = 42;
+    h.server.stats().update_uya_wide(uya_acc->id, broken_wide);
+    std::vector<std::uint8_t> get_wide(0x20, 0);
+    put_i32(get_wide, 0x18, static_cast<std::int32_t>(uya_acc->id));
+    h.server.on_frame(50, Frame{mid::GetLadderStatsWide, get_wide});
+    const auto gw = h.take(50, mid::GetLadderStatsWideResponse);
+    require(!gw.empty() && get_i32(gw.back().body, 0x20) == 40 && get_i32(gw.back().body, 0x20 + 5 * 4) == 42,
+            "UYA GetLadderStatsWide normalizes out-of-range city ID 75 to 40");
+
+    // SetLobbyWorldFilter for Marcadia (city 42 -> mask2 = 1 << 2 = 4) + ChannelList_ExtraInfo1.
+    std::vector<std::uint8_t> slwf(0x30, 0);
+    put_i32(slwf, 0x18, 1);  // FilterMask1 = 1
+    put_i32(slwf, 0x1c, 4);  // FilterMask2 = 4 (Marcadia)
+    put_i32(slwf, 0x28, 1);  // LobbyFilterType = Equals
+    put_i32(slwf, 0x2c, 3);  // FilterMaskLevel
+    h.server.on_frame(50, Frame{mid::SetLobbyWorldFilter, slwf});
+    const auto slwf_r = h.take(50, mid::SetLobbyWorldFilterResponse);
+    require(!slwf_r.empty() && get_i32(slwf_r.back().body, 0x18) == 0 && get_i32(slwf_r.back().body, 0x20) == 4,
+            "UYA SetLobbyWorldFilter echoes filter masks");
+
+    std::vector<std::uint8_t> cle(0x20, 0);
+    cle[0x15] = 1;
+    cle[0x17] = 16;
+    h.server.on_frame(50, Frame{mid::ChannelListExtraInfo1, cle});
+    const auto ch_list = h.take(50, mid::ChannelListExtraInfoResponse);
+    require(ch_list.size() == 1 && get_str(ch_list[0].body, 0x3c, 64) == "CY00000000-02",
+            "UYA ChannelListExtraInfo1 filters to Marcadia CY00000000-02");
+    const auto marcadia_id = static_cast<std::uint32_t>(get_i32(ch_list[0].body, 0x1c));
+
+    std::vector<std::uint8_t> jc(0x60, 0);
+    put_i32(jc, 0x28, static_cast<std::int32_t>(marcadia_id));
+    h.server.on_frame(50, Frame{mid::JoinChannel, jc});
+    const auto jcr = h.take(50, mid::JoinChannelResponse);
+    require(!jcr.empty() && get_i32(jcr.back().body, kStatusOffset) == 0, "UYA JoinChannel Marcadia");
+
+    // Host a UYA match via CreateGame1 (0x0407).
+    std::vector<std::uint8_t> cg1(0xd4, 0);
+    std::string packed_name(64, '\0');
+    const std::string visible = "MarcadiaCTF";
+    std::copy(visible.begin(), visible.end(), packed_name.begin());
+    packed_name[0x11] = 0;  // vehicles on
+    packed_name[0x16] = 2;  // Hoven Gorge
+    packed_name[0x17] = 1;  // Capture the Flag
+    packed_name[0x19] = 15; // 15 min
+    put_i32(cg1, 0x2c, 2);  // min players
+    put_i32(cg1, 0x30, 8);  // max players
+    put_i32(cg1, 0x34, static_cast<std::int32_t>(marcadia_id));
+    std::copy(packed_name.begin(), packed_name.end(), cg1.begin() + 0x38);
+    put_i32(cg1, 0xb8, 0xFF); // PlayerSkillLevel (all 8 weapons)
+    put_i32(cg1, 0xbc, 5);    // RulesSet (5 caps)
+    put_i32(cg1, 0xc0, 4);    // GenericField1 (Marcadia bit)
+    h.server.on_frame(50, Frame{mid::CreateGame1, cg1});
+    const auto cgr = h.take(50, mid::CreateGameResponse0);
+    require(!cgr.empty() && get_i32(cgr.back().body, kStatusOffset) == 0, "UYA CreateGame1 returns CreateGameResponse0 (30)");
+    const auto uya_world = static_cast<std::uint32_t>(get_i32(cgr.back().body, 0x1c));
+
+    std::vector<std::uint8_t> jg(0x100, 0);
+    put_i32(jg, 0x28, static_cast<std::int32_t>(uya_world));
+    h.server.on_frame(50, Frame{mid::JoinGame, jg});
+    const auto jgr = h.take(50, mid::JoinGameResponse);
+    require(!jgr.empty() && get_i32(jgr.back().body, kStatusOffset) == 0 &&
+                get_i32(jgr.back().body, 0x38) == 10073,
+            "UYA JoinGameResponse directs client to native UYA DME port 10073");
+
+    // Verify Admin Portal status and actions in native mode.
+    require(h.sign_in_web("", "tok-secret").status == 200, "sign in to admin portal");
+    const auto st = h.http("GET", "/api/status").body;
+    require(has(st, "\"uya\":{\"configured\":true,\"native\":true") &&
+                has(st, "\"name\":\"MarcadiaCTF\"") && has(st, "\"city\":\"Marcadia\"") &&
+                has(st, "\"map\":\"Hoven Gorge\"") && has(st, "\"mode\":\"Capture the Flag\""),
+            "Admin status JSON reports native UYA match and city state");
+    require(h.act("action=uya_menu&part=eula&title=Native+UYA+EULA&body=Welcome+to+native+OpenMedius+UYA").status == 200 &&
+                has(player_http("GET", "/api/uya/menu").body, "Native UYA EULA"),
+            "Admin uya_menu updates native UYA policy immediately");
+    require(h.act("action=uya_close_game&world_id=" + std::to_string(uya_world)).status == 200 &&
+                h.server.games().empty(),
+            "Admin uya_close_game closes native UYA match");
+}
+
 // ---- Loopback end to end: omega_server's two listeners and a port client --------------------------------------------
 
 std::string header_value(const std::string& response, const std::string& name) {
@@ -1270,6 +1412,7 @@ void test_online_web_admin() {
     test_account_deletion();
     test_web_policy_editor();
     test_uya_web_control();
+    test_native_uya_protocol_and_web();
     test_moderator_and_mfa();
     test_web_admin_loopback();
 }

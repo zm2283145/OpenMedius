@@ -188,8 +188,8 @@ constexpr const char* kBody = R"HTML(<body>
     <h2>Game modules</h2>
     <div class="module-grid"><div id="nativeModuleCards"></div>
       <article class="module-card"><button id="openUya" type="button" class="module-open">
-        <span id="uyaCardStatus" class="module-status">Checking Horizon</span><span class="module-name">Ratchet &amp; Clank: Up Your Arsenal</span>
-        <span id="uyaCardCounts" class="module-metrics">Activity unavailable</span><span class="mute">PlayStation 2 / Horizon</span>
+        <span id="uyaCardStatus" class="module-status">Online (Native)</span><span class="module-name">Ratchet &amp; Clank: Up Your Arsenal</span>
+        <span id="uyaCardCounts" class="module-metrics">Loading activity…</span><span class="mute">PlayStation 2 / Native C++ Medius &amp; DME</span>
       </button></article>
     </div>
     <form class="row" id="fAddGameModule" style="margin-top:8px">
@@ -208,8 +208,8 @@ constexpr const char* kBody = R"HTML(<body>
   </section>
   <section id="uyaCard" class="hidden">
         <div id="uyaSummaryHeader">
-          <h2>Ratchet &amp; Clank: Up Your Arsenal (Horizon)</h2>
-          <p id="uyaState" class="mute">Checking Horizon integration…</p>
+          <h2>Ratchet &amp; Clank: Up Your Arsenal (Native OpenMedius)</h2>
+          <p id="uyaState" class="mute">Native C++ Medius &amp; DME server active…</p>
           <p id="uyaCounts" aria-live="polite"></p>
         </div>
         <div id="uyaPlayersSection">
@@ -480,7 +480,7 @@ function btn(text, cls, fn) { const b = el("button", text, cls); b.type = "butto
 function group(...nodes) { const s = el("span"); for (const n of nodes) { s.append(n, " "); } return s; }
 function chip(text) { return el("span", text, "chip" + (String(text).startsWith("PS2") ? " ps2" : "")); }
 function gameChoices() {
-  return moduleList.filter(g => g.id !== "rcuya").map(g => [g.id, g.name]);
+  return moduleList.map(g => [g.id, g.name]);
 }
 function scopeOptions() { return [...gameChoices(), ["all", "All native games"]]; }
 function roleOptions() {
@@ -610,7 +610,7 @@ function render(s) {
     $("memory").textContent = v.memory ? "process: " + v.memory : "";
   }
   const modules = s.policy.game_modules || [];
-  const nextGames = JSON.stringify(modules.filter(g => g.id !== "rcuya").map(g => [g.id, g.name]));
+  const nextGames = JSON.stringify(modules.map(g => [g.id, g.name]));
   if ($("newAcctGame").dataset.games !== nextGames) {
     $("newAcctGame").dataset.games = nextGames;
     moduleList = modules;
@@ -851,7 +851,7 @@ function setView(id, tab, server, focus = false) {
   $("viewLabel").textContent = currentModule ? "Game module / " + currentModule : "Operations dashboard";
   $("viewTitle").textContent = currentModule ? name : serverView ? "Server operations" : "Game modules";
   $("viewCopy").textContent = native ? "Native OpenMedius / " + (gm.regions_label || gm.platform_family || "PlayStation")
-    : currentModule ? "Horizon backend / PS2, PCSX2 & PS3 hardware probe, cities, matches, policies, and Discord."
+    : currentModule ? "Native OpenMedius C++ Medius & DME / PS2, PCSX2 & PS3 hardware probe, cities, matches, policies, and Discord."
     : serverView ? "Shared services, all native activity, and global moderation."
     : "Select a game to manage its players, rooms, and supported settings.";
   document.querySelectorAll("[data-server]").forEach(panel => panel.classList.toggle("hidden", !serverView || (!admin && panel.hasAttribute("data-admin"))));
@@ -863,14 +863,14 @@ function setView(id, tab, server, focus = false) {
   $("uyaMatchesSection").classList.toggle("hidden", !(uyaAdmin && moduleTab === "matches"));
   $("uyaEditor").classList.toggle("hidden", !(uyaAdmin && moduleTab === "policies"));
   $("nativePlayers").classList.toggle("hidden", !serverView && !(native && moduleTab === "players"));
-  $("nativeAccounts").classList.toggle("hidden", !serverView && !(native && moduleTab === "users"));
+  $("nativeAccounts").classList.toggle("hidden", !serverView && !(hasModule && moduleTab === "users"));
   $("nativeMatches").classList.toggle("hidden", !serverView && !(native && moduleTab === "matches"));
   $("nativeModuleSettings").classList.toggle("hidden", !(admin && hasModule && moduleTab === "settings"));
   $("secPolicy").classList.toggle("hidden", !(sfosAdmin && moduleTab === "policies"));
   $("secDiscord").classList.toggle("hidden", !(admin && hasModule && moduleTab === "discord"));
   $("moduleTabs").classList.toggle("hidden", !hasModule);
   $("moduleTabs").replaceChildren(...(hasModule ? (uya ? [
-    ["players", "Connected players"], ["matches", "Matches & rooms"],
+    ["players", "Connected players"], ["users", "Users"], ["matches", "Matches & rooms"],
     ...(admin ? [["settings", "Configuration"], ["policies", "Policies & announcements"], ["discord", "Discord"]] : [])
   ] : [
     ["players", "Connected players"], ["users", "Users"], ["matches", "Matches"],
@@ -882,10 +882,10 @@ function setView(id, tab, server, focus = false) {
     b.setAttribute("aria-current", String(key === moduleTab));
     return b;
   }) : []));
-  scopeAccounts(native ? id : "", name);
+  scopeAccounts(hasModule ? id : "", name);
   nativeMatchGame = native ? id : "";
   $("nativeMatchScope").textContent = native ? "Native matches in " + name : "All native games";
-  if (native && moduleTab === "users" && [...$("newAcctGame").options].some(o => o.value === id)) $("newAcctGame").value = id;
+  if (hasModule && moduleTab === "users" && [...$("newAcctGame").options].some(o => o.value === id)) $("newAcctGame").value = id;
   if (lastStatus) render(lastStatus);
   if (focus) $("viewTitle").focus();
 }
@@ -945,16 +945,18 @@ const uyaPairs = [
 ];
 function renderUya(uya) {
   const snap = uya?.snapshot;
-  $("uyaState").textContent = !uya ? "Horizon integration status unavailable"
-    : !uya.configured ? "Horizon web integration not configured"
-    : snap ? "Horizon activity snapshot (live PS2 / PCSX2 / PS3 hardware probe enabled)"
-    : "Horizon activity snapshot unavailable or too old";
+  const isNative = Boolean(uya?.native);
+  $("uyaState").textContent = !uya ? "UYA module status unavailable"
+    : !uya.configured ? "UYA web integration not configured"
+    : isNative ? "Native C++ Medius & DME active (PS2 / PCSX2 / PS3 hardware probe enabled)"
+    : snap ? "Activity snapshot active (live PS2 / PCSX2 / PS3 hardware probe enabled)"
+    : "Activity snapshot unavailable or too old";
   const activePl = snap ? snap.players.filter(p => p.state === "active").length : 0;
   const customRooms = snap?.custom_rooms ?? 0;
   $("uyaCounts").textContent = snap
     ? `${activePl} active players · ${snap.connections} authenticated connections · ${snap.active_matches} active matches · ${customRooms} custom room${customRooms === 1 ? "" : "s"}`
     : "";
-  $("uyaCardStatus").textContent = !uya?.configured ? "Not connected" : snap ? "Online (Horizon)" : "Activity unavailable";
+  $("uyaCardStatus").textContent = !uya?.configured ? "Not connected" : isNative ? "Online (Native)" : snap ? "Online" : "Activity unavailable";
   $("uyaCardCounts").textContent = $("uyaCounts").textContent || "No live counts from this server";
   $("uyaMenuUnavailable").classList.toggle("hidden", !uya?.configured || Boolean(uya.menu));
   if (uya?.menu) for (const [, , title, body, titleKey, bodyKey] of uyaPairs) {
@@ -963,7 +965,7 @@ function renderUya(uya) {
   $("uyaPlayers").replaceChildren();
   $("uyaGames").replaceChildren();
   $("uyaChannels").replaceChildren();
-  $("uyaResetHelp").classList.toggle("hidden", !snap);
+  $("uyaResetHelp").classList.toggle("hidden", !snap || isNative);
   $("uyaResetHelp").textContent = uya?.can_queue_reset
     ? "Reset is only for a stale login. Horizon rechecks inactivity before acting; a queued request is not a completed reset."
     : "The Horizon reset queue is unavailable.";

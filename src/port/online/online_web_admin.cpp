@@ -774,7 +774,7 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
         return why;
     };
     const auto native_game = [&](std::string_view game) {
-        return !game.empty() && game != "rcuya" && server_->find_game_module(game);
+        return !game.empty() && server_->find_game_module(game);
     };
     if (!s.mod_games.empty()) {
         if (act == "close" || act == "game_chat") {
@@ -809,6 +809,65 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
     if (act == "uya_menu" || act == "uya_reset_stale" || act == "uya_kick" ||
         act == "uya_message" || act == "uya_close_game") {
         namespace uya = web_uya;
+        const char* env_dir = std::getenv("OPENMEDIUS_UYA_CONTROL_DIR");
+        const bool legacy_uya = (env_dir && *env_dir);
+        if (!legacy_uya) {
+            if (act == "uya_menu") {
+                const auto part = field("part"), title = field("title"), body = field("body");
+                if ((part != "eula" && part != "announcement") || !form.count("title") || !form.count("body"))
+                    return bad("Expected a UYA menu part, title and body.");
+                const bool eula = part == "eula";
+                if (!uya::valid_pair(title, body, eula))
+                    return bad("Use printable ASCII, with line breaks only in the body. The title, separator and body must fit " +
+                               std::string(eula ? "255" : "998") + " bytes.");
+                std::string cur_eula = server_->config().uya_usage_policy;
+                if (cur_eula.empty()) {
+                    cur_eula = std::string(uya::menu_defaults[0]) + "\n" + std::string(uya::menu_defaults[1]);
+                }
+                std::string cur_ann = server_->config().uya_announcements.empty()
+                                          ? (std::string(uya::menu_defaults[2]) + "\n\n" + std::string(uya::menu_defaults[3]))
+                                          : server_->config().uya_announcements.front();
+                if (eula) {
+                    cur_eula = title.empty() ? body : (title + "\n" + body);
+                } else {
+                    cur_ann = title.empty() ? body : (title + "\n\n" + body);
+                }
+                server_->set_uya_policy(cur_eula, std::vector<std::string>{cur_ann}, "web:" + who);
+                *ok = true;
+                *status = 200;
+                return "Saved UYA " + part + " to native OmegaServer policy.";
+            }
+            if (act == "uya_close_game") {
+                const auto wid = uya::account_id(field("world_id"));
+                if (!wid) return bad("Expected a positive decimal UYA world ID.");
+                const auto git = server_->games().find(*wid);
+                if (git == server_->games().end() || server_->game_id_for_app(git->second.app_id) != "rcuya")
+                    return bad("No open UYA match with that world ID.");
+                const std::string out = server_->admin_command("close " + std::to_string(*wid), "web:" + who);
+                *ok = out.rfind("close:", 0) != 0;
+                *status = *ok ? 200 : 400;
+                return out;
+            }
+            const auto account = uya::account_id(field("account_id"));
+            if (!account) return bad("Expected a positive decimal UYA account ID.");
+            const Account* target = server_->accounts_view().find(*account);
+            if (!target) return bad("No UYA account with that ID.");
+            if (act == "uya_kick" || act == "uya_reset_stale") {
+                const std::string r = reason.empty() ? (act == "uya_reset_stale" ? "session reset" : "") : reason;
+                const std::string out = server_->admin_command("kick " + target->name + (r.empty() ? "" : (" " + r)), "web:" + who);
+                *ok = out.rfind("kick:", 0) != 0;
+                *status = *ok ? 200 : 400;
+                return out;
+            }
+            if (act == "uya_message") {
+                const std::string msg_text = one_line(field("text"), 200);
+                if (msg_text.empty()) return bad("Enter a printable ASCII message up to 200 characters.");
+                const std::string out = server_->admin_command("msg " + target->name + " " + msg_text, "web:" + who);
+                *ok = out.rfind("msg:", 0) != 0;
+                *status = *ok ? 200 : 400;
+                return out;
+            }
+        }
         const auto dir = uya::directory();
         auto unavailable = [&](const char* why) {
             *status = 503;
@@ -1249,20 +1308,83 @@ std::string WebAdmin::accounts_json(std::string_view search, std::string_view ga
     return w.text();
 }
 
-HttpResponse uya_public_menu() {
-    const auto dir = web_uya::directory();
-    if (dir.empty()) return error_json(404, "UYA menu integration is not configured");
-    const auto menu = web_uya::load_menu(dir);
-    if (!menu) return error_json(503, "UYA menu is unavailable");
+namespace {
+
+web_uya::Menu native_uya_menu(const OmegaServer& srv) {
+    web_uya::Menu menu;
+    for (std::size_t i = 0; i < web_uya::menu_keys.size(); ++i) menu.text[i] = std::string(web_uya::menu_defaults[i]);
+    const std::string& eula = srv.config().uya_usage_policy;
+    if (!eula.empty()) {
+        const auto nl = eula.find('\n');
+        if (nl == std::string::npos) {
+            menu.text[0].clear();
+            menu.text[1] = eula;
+        } else {
+            menu.text[0] = eula.substr(0, nl);
+            menu.text[1] = eula.substr(nl + 1);
+        }
+    }
+    if (!srv.config().uya_announcements.empty() && !srv.config().uya_announcements.front().empty()) {
+        const std::string& ann = srv.config().uya_announcements.front();
+        const auto dbl = ann.find("\n\n");
+        if (dbl != std::string::npos) {
+            menu.text[2] = ann.substr(0, dbl);
+            menu.text[3] = ann.substr(dbl + 2);
+        } else {
+            const auto nl = ann.find('\n');
+            if (nl == std::string::npos) {
+                menu.text[2].clear();
+                menu.text[3] = ann;
+            } else {
+                menu.text[2] = ann.substr(0, nl);
+                menu.text[3] = ann.substr(nl + 1);
+            }
+        }
+    }
+    return menu;
+}
+
+std::string uya_channel_display_name(const OmegaServer::ServerChannel& ch) {
+    if (ch.name.size() >= 12 && ch.name.starts_with("CY") && ch.name[10] == '-') {
+        const int idx = (ch.name[11] >= '0' && ch.name[11] <= '9') ? (ch.name[11] - '0') : 0;
+        switch (idx) {
+        case 0: return "Aquatos";
+        case 1: return "Metropolis";
+        case 2: return "Marcadia";
+        case 3: return "Tyhrranosis";
+        case 4: return "Veldin";
+        default: break;
+        }
+    }
+    return ch.name;
+}
+
+}  // namespace
+
+HttpResponse uya_public_menu(const OmegaServer* server) {
+    const char* env_dir = std::getenv("OPENMEDIUS_UYA_CONTROL_DIR");
+    if (env_dir && *env_dir) {
+        const auto dir = web_uya::directory();
+        if (dir.empty()) return error_json(404, "UYA menu integration is not configured");
+        const auto menu = web_uya::load_menu(dir);
+        if (!menu) return error_json(503, "UYA menu is unavailable");
+        JsonWriter w;
+        w.begin_object();
+        web_uya::menu_fields(w, *menu);
+#ifdef __linux__
+        w.key("auth_available").boolean(web_uya::file_type(dir / web_uya::auth_socket_path) == std::filesystem::file_type::socket);
+#else
+        w.key("auth_available").boolean(false);
+#endif
+        w.key("uya_policy").str(menu->eula_revision()).end_object();
+        return json_response(200, w.text());
+    }
+    if (!server) return error_json(503, "UYA menu is unavailable");
+    const auto menu = native_uya_menu(*server);
     JsonWriter w;
     w.begin_object();
-    web_uya::menu_fields(w, *menu);
-#ifdef __linux__
-    w.key("auth_available").boolean(web_uya::file_type(dir / web_uya::auth_socket_path) == std::filesystem::file_type::socket);
-#else
-    w.key("auth_available").boolean(false);
-#endif
-    w.key("uya_policy").str(menu->eula_revision()).end_object();
+    web_uya::menu_fields(w, menu);
+    w.key("auth_available").boolean(true).key("native").boolean(true).key("uya_policy").str(menu.eula_revision()).end_object();
     return json_response(200, w.text());
 }
 
@@ -1461,52 +1583,85 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
     w.end_object();
     if (include_admin) {
         namespace uya = web_uya;
-        const auto dir = uya::directory();
-        const auto snapshot = uya::load_snapshot(dir);
-        const bool can_queue = snapshot.has_value() && uya::local_directory(dir / "reset");
-        w.key("uya").begin_object().key("configured").boolean(!dir.empty()).key("menu");
-        uya::menu_json(w, uya::load_menu(dir));
-        w.key("can_queue_reset").boolean(can_queue).key("snapshot");
-        if (snapshot) {
-            w.begin_object()
-                .key("connections").num(snapshot->connections)
-                .key("active_matches").num(snapshot->matches)
-                .key("custom_rooms").num(snapshot->custom_rooms);
+        const char* env_dir = std::getenv("OPENMEDIUS_UYA_CONTROL_DIR");
+        const bool legacy_uya = (env_dir && *env_dir);
+        if (!legacy_uya) {
+            const auto menu = native_uya_menu(srv);
+            const auto uya_matches = srv.uya_live_matches();
+            std::vector<const OmegaServer::AdminSessionView*> uya_sessions;
+            for (const auto& v : sessions) {
+                if (v.account_id && v.game_id == "rcuya") uya_sessions.push_back(&v);
+            }
+            std::size_t custom_rooms = 0;
+            for (const auto& [cid, ch] : srv.channels_view()) {
+                (void)cid;
+                if (srv.game_id_for_app(ch.app_id) == "rcuya" && ch.generic_field_1 != 0 && ch.generic_field_1 != 1 && ch.generic_field_1 != 6)
+                    ++custom_rooms;
+            }
+            w.key("uya").begin_object().key("configured").boolean(true).key("native").boolean(true).key("menu");
+            uya::menu_json(w, menu);
+            w.key("can_queue_reset").boolean(false).key("snapshot").begin_object()
+                .key("connections").num(uya_sessions.size())
+                .key("active_matches").num(uya_matches.size())
+                .key("custom_rooms").num(custom_rooms);
             w.key("players").begin_array();
-            for (const auto& p : snapshot->players) {
-                w.begin_object().key("account_id").num(p.id).key("name").str(p.name)
-                    .key("state").str(p.stale ? "stale" : "active").key("reset_queued")
-                    .boolean(can_queue && p.stale && uya::reset_pending(uya::reset_path(dir, p.id)))
-                    .key("platform").str(p.platform)
-                    .key("os").str(p.os)
-                    .key("romver").str(p.romver)
-                    .key("kind").str(p.kind)
-                    .key("region").str(p.region)
-                    .key("address").str(p.address)
-                    .key("where").str(p.where)
-                    .key("game").str(p.game)
-                    .key("world_id").num(p.world_id)
-                    .key("channel_id").num(p.channel_id)
-                    .key("connected_s").num(p.connected_s)
+            for (const auto* vp : uya_sessions) {
+                const auto& v = *vp;
+                std::string where = "Lobby";
+                std::string game;
+                if (v.world_id) {
+                    if (const auto git = srv.games().find(v.world_id); git != srv.games().end()) {
+                        const auto um = srv.uya_match_from_game(git->second);
+                        game = um.name;
+                        where = "In match: " + um.name;
+                    } else {
+                        where = "In match #" + std::to_string(v.world_id);
+                    }
+                } else if (v.channel_id) {
+                    if (const auto cit = srv.channels_view().find(v.channel_id); cit != srv.channels_view().end()) {
+                        where = "City: " + uya_channel_display_name(cit->second);
+                    } else {
+                        where = "Channel #" + std::to_string(v.channel_id);
+                    }
+                }
+                w.begin_object().key("account_id").num(v.account_id).key("name").str(v.name)
+                    .key("state").str("active").key("reset_queued").boolean(false)
+                    .key("platform").str(v.platform_label)
+                    .key("os").str(v.os)
+                    .key("romver").str("")
+                    .key("kind").str(kind_name(v.kind))
+                    .key("region").str(v.region.empty() ? "NTSC-U/C" : v.region)
+                    .key("address").str(ipv4_text(v.peer_ip))
+                    .key("where").str(where)
+                    .key("game").str(game)
+                    .key("world_id").num(v.world_id)
+                    .key("channel_id").num(v.channel_id)
+                    .key("connected_s").num(now > v.connected_at ? now - v.connected_at : 0)
                     .end_object();
             }
             w.end_array();
             w.key("channels").begin_array();
-            for (const auto& ch : snapshot->channels) {
+            for (const auto& [cid, ch] : srv.channels_view()) {
+                if (srv.game_id_for_app(ch.app_id) != "rcuya" || ch.generic_field_1 == 0) continue;
+                std::size_t ch_games = 0;
+                for (const auto& [wid, g] : srv.games()) {
+                    (void)wid;
+                    if (static_cast<std::uint32_t>(g.game_level) == cid && g.world_status != kWorldClosed) ++ch_games;
+                }
                 w.begin_object()
-                    .key("id").num(ch.id)
+                    .key("id").num(cid)
                     .key("name").str(ch.name)
-                    .key("display_name").str(ch.display_name)
-                    .key("kind").str(ch.kind)
-                    .key("player_count").num(ch.player_count)
-                    .key("max_players").num(ch.max_players)
-                    .key("game_count").num(ch.game_count)
-                    .key("password").boolean(ch.password)
+                    .key("display_name").str(uya_channel_display_name(ch))
+                    .key("kind").str(ch.generic_field_1 == 1 ? "city" : (ch.generic_field_1 == 6 ? "lobby" : "custom"))
+                    .key("player_count").num(srv.channel_member_count(cid))
+                    .key("max_players").num(ch.max_players > 0 ? static_cast<std::uint64_t>(ch.max_players) : 64u)
+                    .key("game_count").num(ch_games)
+                    .key("password").boolean(!ch.password.empty())
                     .end_object();
             }
             w.end_array();
             w.key("games").begin_array();
-            for (const auto& g : snapshot->games) {
+            for (const auto& g : uya_matches) {
                 w.begin_object()
                     .key("world_id").num(g.world_id)
                     .key("name").str(g.name)
@@ -1526,7 +1681,7 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
                     .key("weapons").str(g.weapons)
                     .key("status").str(g.status)
                     .key("host").str(g.host)
-                    .key("host_address").str(g.host_address)
+                    .key("host_address").str("")
                     .key("player_count").num(g.player_count)
                     .key("max_players").num(g.max_players)
                     .key("password").boolean(g.password)
@@ -1537,9 +1692,88 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
                 }
                 w.end_array().end_object();
             }
-            w.end_array().end_object();
-        } else w.null();
-        w.end_object();
+            w.end_array().end_object().end_object();
+        } else {
+            const auto dir = uya::directory();
+            const auto snapshot = uya::load_snapshot(dir);
+            const bool can_queue = snapshot.has_value() && uya::local_directory(dir / "reset");
+            w.key("uya").begin_object().key("configured").boolean(!dir.empty()).key("menu");
+            uya::menu_json(w, uya::load_menu(dir));
+            w.key("can_queue_reset").boolean(can_queue).key("snapshot");
+            if (snapshot) {
+                w.begin_object()
+                    .key("connections").num(snapshot->connections)
+                    .key("active_matches").num(snapshot->matches)
+                    .key("custom_rooms").num(snapshot->custom_rooms);
+                w.key("players").begin_array();
+                for (const auto& p : snapshot->players) {
+                    w.begin_object().key("account_id").num(p.id).key("name").str(p.name)
+                        .key("state").str(p.stale ? "stale" : "active").key("reset_queued")
+                        .boolean(can_queue && p.stale && uya::reset_pending(uya::reset_path(dir, p.id)))
+                        .key("platform").str(p.platform)
+                        .key("os").str(p.os)
+                        .key("romver").str(p.romver)
+                        .key("kind").str(p.kind)
+                        .key("region").str(p.region)
+                        .key("address").str(p.address)
+                        .key("where").str(p.where)
+                        .key("game").str(p.game)
+                        .key("world_id").num(p.world_id)
+                        .key("channel_id").num(p.channel_id)
+                        .key("connected_s").num(p.connected_s)
+                        .end_object();
+                }
+                w.end_array();
+                w.key("channels").begin_array();
+                for (const auto& ch : snapshot->channels) {
+                    w.begin_object()
+                        .key("id").num(ch.id)
+                        .key("name").str(ch.name)
+                        .key("display_name").str(ch.display_name)
+                        .key("kind").str(ch.kind)
+                        .key("player_count").num(ch.player_count)
+                        .key("max_players").num(ch.max_players)
+                        .key("game_count").num(ch.game_count)
+                        .key("password").boolean(ch.password)
+                        .end_object();
+                }
+                w.end_array();
+                w.key("games").begin_array();
+                for (const auto& g : snapshot->games) {
+                    w.begin_object()
+                        .key("world_id").num(g.world_id)
+                        .key("name").str(g.name)
+                        .key("region").str(g.region)
+                        .key("city").str(g.city)
+                        .key("map").str(g.map)
+                        .key("mode").str(g.mode)
+                        .key("rules").str(g.rules)
+                        .key("time_limit").str(g.time_limit)
+                        .key("score_limit").str(g.score_limit)
+                        .key("vehicles").str(g.vehicles)
+                        .key("friendly_fire").str(g.friendly_fire)
+                        .key("nodes").str(g.nodes)
+                        .key("base_defenses").str(g.base_defenses)
+                        .key("unlimited_ammo").str(g.unlimited_ammo)
+                        .key("spawn_weapons").str(g.spawn_weapons)
+                        .key("weapons").str(g.weapons)
+                        .key("status").str(g.status)
+                        .key("host").str(g.host)
+                        .key("host_address").str(g.host_address)
+                        .key("player_count").num(g.player_count)
+                        .key("max_players").num(g.max_players)
+                        .key("password").boolean(g.password)
+                        .key("age_s").num(g.age_s)
+                        .key("players").begin_array();
+                    for (const auto& slot : g.players) {
+                        w.begin_object().key("name").str(slot.name).key("platform").str(slot.platform).end_object();
+                    }
+                    w.end_array().end_object();
+                }
+                w.end_array().end_object();
+            } else w.null();
+            w.end_object();
+        }
     }
     // -- players (every connection; logged_in false for one that has not logged in yet)
     w.key("players").begin_array();

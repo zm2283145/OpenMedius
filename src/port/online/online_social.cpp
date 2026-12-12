@@ -66,6 +66,7 @@ void SocialStore::load() {
 
 void SocialStore::load(std::istream& in) {
     contacts_.clear();
+    ignored_.clear();
     invitations_.clear();
     recent_.clear();
     clans_.clear();
@@ -82,6 +83,8 @@ void SocialStore::load(std::istream& in) {
         try {
             if (f[0] == "contact" && f.size() == 3) {
                 contacts_[to_u32(f[1])].insert(to_u32(f[2]));
+            } else if (f[0] == "ignore" && f.size() == 3) {
+                ignored_[to_u32(f[1])].insert(to_u32(f[2]));
             } else if (f[0] == "invite" && f.size() == 4) {
                 invitations_[to_u32(f[2])].push_back({to_u32(f[1]), to_u64(f[3])});
             } else if (f[0] == "recent" && f.size() == 5) {
@@ -96,6 +99,18 @@ void SocialStore::load(std::istream& in) {
                 if (clan.name.empty() || clans_.contains(clan.id)) throw std::invalid_argument("cell");
                 next_clan_id_ = std::max(next_clan_id_, clan.id + 1);
                 clans_.emplace(clan.id, std::move(clan));
+            } else if (f[0] == "cell_stats" && f.size() == 3 && f[2].size() == 512) {
+                const auto clan = to_u32(f[1]);
+                const auto it = clans_.find(clan);
+                if (it == clans_.end()) throw std::invalid_argument("cell stats");
+                auto nib = [](char ch) -> int {
+                    if (ch >= '0' && ch <= '9') return ch - '0';
+                    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                    throw std::invalid_argument("hex");
+                };
+                for (std::size_t i = 0; i < 256; ++i)
+                    it->second.stats[i] = static_cast<std::uint8_t>((nib(f[2][2 * i]) << 4) | nib(f[2][2 * i + 1]));
             } else if (f[0] == "cell_member" && f.size() == 3) {
                 const auto clan = to_u32(f[1]);
                 const auto account = to_u32(f[2]);
@@ -128,6 +143,8 @@ void SocialStore::save() const {
     out << "# Fields are tab-separated; cell names/messages must not contain tabs or newlines.\n";
     for (const auto& [owner, set] : contacts_)
         for (const auto other : set) out << "contact\t" << owner << '\t' << other << '\n';
+    for (const auto& [owner, set] : ignored_)
+        for (const auto other : set) out << "ignore\t" << owner << '\t' << other << '\n';
     for (const auto& [to, list] : invitations_)
         for (const auto& i : list) out << "invite\t" << i.from << '\t' << to << '\t' << i.when << '\n';
     for (const auto& [owner, list] : recent_)
@@ -135,6 +152,12 @@ void SocialStore::save() const {
             out << "recent\t" << owner << '\t' << r.account << '\t' << r.when << '\t' << r.world << '\n';
     for (const auto& [id, clan] : clans_) {
         out << "cell\t" << id << '\t' << clan.leader << '\t' << clan.name << '\t' << clan.message << '\n';
+        if (std::any_of(clan.stats.begin(), clan.stats.end(), [](std::uint8_t b) { return b != 0; })) {
+            static constexpr char kHex[] = "0123456789abcdef";
+            out << "cell_stats\t" << id << '\t';
+            for (std::uint8_t b : clan.stats) out << kHex[b >> 4] << kHex[b & 0xf];
+            out << '\n';
+        }
         for (const auto member : clan.members) out << "cell_member\t" << id << '\t' << member << '\n';
     }
     for (const auto& invitation : clan_invitations_)
@@ -226,7 +249,8 @@ const SocialStore::Clan* SocialStore::clan_for(std::uint32_t account) const {
     return nullptr;
 }
 
-std::pair<std::int32_t, std::uint32_t> SocialStore::create_clan(std::uint32_t leader, std::string name) {
+std::pair<std::int32_t, std::uint32_t> SocialStore::create_clan(std::uint32_t leader, std::string name,
+                                                                std::span<const std::uint8_t> initial_stats) {
     if (!leader || name.empty() || name.size() > 32 || name.find_first_of("\t\r\n") != std::string::npos)
         return {-968, 0};
     if (clan_for(leader)) return {-992, 0};
@@ -236,6 +260,8 @@ std::pair<std::int32_t, std::uint32_t> SocialStore::create_clan(std::uint32_t le
     clan.leader = leader;
     clan.name = std::move(name);
     clan.members.insert(leader);
+    if (!initial_stats.empty())
+        std::copy_n(initial_stats.begin(), std::min<std::size_t>(initial_stats.size(), 256), clan.stats.begin());
     const auto id = clan.id;
     clans_.emplace(id, std::move(clan));
     return {0, id};
@@ -259,6 +285,25 @@ std::int32_t SocialStore::set_clan_message(std::uint32_t account, std::string me
     if (found->leader != account) return -990;
     if (message.size() > 200 || message.find_first_of("\t\r\n") != std::string::npos) return -968;
     found->message = std::move(message);
+    return 0;
+}
+
+std::int32_t SocialStore::set_clan_stats(std::uint32_t account, std::uint32_t clan_id,
+                                         std::span<const std::uint8_t> stats) {
+    auto* found = const_cast<Clan*>(clan_id ? clan(clan_id) : clan_for(account));
+    if (!found) return -971;
+    if (found->leader != account) return -990;
+    found->stats.fill(0);
+    std::copy_n(stats.begin(), std::min<std::size_t>(stats.size(), 256), found->stats.begin());
+    return 0;
+}
+
+std::int32_t SocialStore::transfer_clan_leadership(std::uint32_t leader, std::uint32_t new_leader) {
+    auto* found = const_cast<Clan*>(clan_for(leader));
+    if (!found) return -947;
+    if (found->leader != leader) return -990;
+    if (!found->members.contains(new_leader)) return -947;
+    found->leader = new_leader;
     return 0;
 }
 
@@ -289,6 +334,50 @@ std::vector<SocialStore::ClanInvitation> SocialStore::clan_invitations(std::uint
     for (const auto& invitation : clan_invitations_)
         if (invitation.account == account) out.push_back(invitation);
     return out;
+}
+
+std::vector<SocialStore::ClanInvitation> SocialStore::clan_invitations_sent(std::uint32_t leader) const {
+    std::vector<ClanInvitation> out;
+    const auto* c = clan_for(leader);
+    if (!c) return out;
+    for (const auto& invitation : clan_invitations_)
+        if (invitation.clan == c->id) out.push_back(invitation);
+    return out;
+}
+
+std::int32_t SocialStore::revoke_clan_invitation(std::uint32_t leader, std::uint32_t invitation_or_account) {
+    const auto* c = clan_for(leader);
+    if (!c) return -947;
+    if (c->leader != leader) return -990;
+    const auto before = clan_invitations_.size();
+    clan_invitations_.erase(
+        std::remove_if(clan_invitations_.begin(), clan_invitations_.end(),
+                       [&](const ClanInvitation& inv) {
+                           return inv.clan == c->id &&
+                                  (inv.id == invitation_or_account || inv.account == invitation_or_account);
+                       }),
+        clan_invitations_.end());
+    return clan_invitations_.size() < before ? 0 : -957;
+}
+
+const std::set<std::uint32_t>& SocialStore::ignored(std::uint32_t account) const {
+    const auto it = ignored_.find(account);
+    return it == ignored_.end() ? kNoContacts : it->second;
+}
+
+bool SocialStore::add_ignore(std::uint32_t owner, std::uint32_t other) {
+    if (!owner || !other || owner == other) return false;
+    auto& list = ignored_[owner];
+    if (!list.count(other) && list.size() >= kMaxContacts) return false;
+    list.insert(other);
+    return true;
+}
+
+bool SocialStore::remove_ignore(std::uint32_t owner, std::uint32_t other) {
+    const auto it = ignored_.find(owner);
+    if (it == ignored_.end() || it->second.erase(other) == 0) return false;
+    if (it->second.empty()) ignored_.erase(it);
+    return true;
 }
 
 std::int32_t SocialStore::answer_clan_invitation(std::uint32_t account, std::uint32_t invitation_id, bool accept) {
@@ -324,6 +413,8 @@ std::int32_t SocialStore::remove_clan_member(std::uint32_t actor, std::uint32_t 
 void SocialStore::forget(std::uint32_t account) {
     contacts_.erase(account);
     for (auto& [owner, set] : contacts_) set.erase(account);
+    ignored_.erase(account);
+    for (auto& [owner, set] : ignored_) set.erase(account);
     invitations_.erase(account);
     for (auto& [to, list] : invitations_)
         list.erase(std::remove_if(list.begin(), list.end(), [&](const Invitation& i) { return i.from == account; }),

@@ -159,6 +159,37 @@ bool StatsStore::update(std::uint32_t account, std::span<const std::uint8_t> blo
     return true;
 }
 
+bool StatsStore::update_raw(std::uint32_t account, std::span<const std::uint8_t> blob, std::uint64_t now) {
+    if (!account || blob.empty()) return false;
+    AccountStatsRecord& r = records_[account];
+    r.account = account;
+    r.blob.fill(0);
+    std::copy_n(blob.begin(), std::min(blob.size(), kStatsBlobSize), r.blob.begin());
+    r.updated = now;
+    ++r.reports;
+    return true;
+}
+
+void StatsStore::update_uya_wide(std::uint32_t account, const UyaWideStats& wide) {
+    if (!account) return;
+    uya_wide_[account] = wide;
+}
+
+const StatsStore::UyaWideStats* StatsStore::find_uya_wide(std::uint32_t account) const {
+    const auto it = uya_wide_.find(account);
+    return it == uya_wide_.end() ? nullptr : &it->second;
+}
+
+void StatsStore::update_uya_clan_wide(std::uint32_t clan_id, const UyaWideStats& wide) {
+    if (!clan_id) return;
+    uya_clan_wide_[clan_id] = wide;
+}
+
+const StatsStore::UyaWideStats* StatsStore::find_uya_clan_wide(std::uint32_t clan_id) const {
+    const auto it = uya_clan_wide_.find(clan_id);
+    return it == uya_clan_wide_.end() ? nullptr : &it->second;
+}
+
 const AccountStatsRecord* StatsStore::find(std::uint32_t account) const {
     const auto it = records_.find(account);
     return it == records_.end() ? nullptr : &it->second;
@@ -185,6 +216,8 @@ void StatsStore::load() {
 void StatsStore::load(std::istream& in) {
     records_.clear();
     results_.clear();
+    uya_wide_.clear();
+    uya_clan_wide_.clear();
     std::string line;
     int number = 0;
     while (std::getline(in, line)) {
@@ -193,6 +226,14 @@ void StatsStore::load(std::istream& in) {
         if (line.empty() || line[0] == '#') continue;
         const auto f = split_tabs(line);
         try {
+            if ((f[0] == "uyawide" || f[0] == "uyaclanwide") && f.size() == 102) {
+                const auto id = static_cast<std::uint32_t>(std::stoul(f[1]));
+                UyaWideStats w{};
+                for (std::size_t i = 0; i < 100; ++i) w[i] = static_cast<std::int32_t>(std::stol(f[2 + i]));
+                if (f[0] == "uyawide") uya_wide_[id] = w;
+                else uya_clan_wide_[id] = w;
+                continue;
+            }
             if (f[0] == "stats" && f.size() == 6) {
                 AccountStatsRecord r;
                 r.account = static_cast<std::uint32_t>(std::stoul(f[1]));
@@ -233,6 +274,7 @@ void StatsStore::load(std::istream& in) {
 
 void StatsStore::forget(std::uint32_t id) {
     records_.erase(id);
+    uya_wide_.erase(id);
     const auto clear_host = [id](StatsBlob& blob) {
         if (u32(blob, 0xec) == id) std::fill_n(blob.begin() + 0xec, 4, 0);
     };
@@ -260,6 +302,16 @@ void StatsStore::save() const {
             << '\t' << one_field(g.game_name) << '\t' << g.players.size();
         for (const auto& p : g.players)
             out << '\t' << p.account << '\t' << one_field(p.name) << '\t' << to_hex(p.entry) << '\t' << to_hex(p.final);
+        out << '\n';
+    }
+    for (const auto& [id, w] : uya_wide_) {
+        out << "uyawide\t" << id;
+        for (std::int32_t v : w) out << '\t' << v;
+        out << '\n';
+    }
+    for (const auto& [id, w] : uya_clan_wide_) {
+        out << "uyaclanwide\t" << id;
+        for (std::int32_t v : w) out << '\t' << v;
         out << '\n';
     }
     if (postgres_) postgres_->write(PlayerStore::Stats, out.view());

@@ -47,6 +47,13 @@ struct ServerConfig {
         "The server stores your account name, a salted digest of your password (never the password), "
         "the policy version you accepted, your bans and a log of logins, games and chat.";
     std::vector<std::string> announcements = {"Welcome to omega_server, the community server of the Omega Strain PC port."};
+    std::string uya_usage_policy =
+        "OpenMedius UYA \n"
+        "Play fair. No cheating against other players, no harassment, no impersonation.\n"
+        "Accounts that break these rules can be suspended or banned by the server's administrators.\n";
+    std::vector<std::string> uya_announcements = {
+        "Welcome to OpenMedius UYA\n\n"
+        "Welcome to Open Medius the community server of the Ratchet & Clank UYA and reimplementation of the Original PS2 server."};
     std::uint32_t policy_version = 1;  // bumped by every policy edit; each login records it on the account
     std::string admin_token;            // empty: only admin accounts can run admin commands
     std::string public_ip = "127.0.0.1";  // the address written into the login response's connect info
@@ -58,6 +65,9 @@ struct ServerConfig {
     // resolves its public address with before its ServerAuthentication (0: none; the MGCL SessionBegin answer then
     // names no NAT service and the original host cannot create a game). omega_server opens it next to original_port.
     std::uint16_t nat_port = 0;
+    std::uint16_t uya_dme_port = 10073;
+    std::uint16_t uya_dme_udp_base = 50000;
+    std::array<std::uint8_t, 64> uya_rsa_public_key{};
     std::uint16_t default_game_port = 47525;  // kLanGamePort: the host's in-level port if it reports none
     int max_players = 4;                       // kLanMaxClients
     // PORT-ONLY (132md4, ONLINE.md §6.9): who may create or join a game by the mods its client reports
@@ -254,7 +264,15 @@ struct ServerGame {
     std::uint16_t host_port = 0;
     std::vector<std::uint32_t> players;  // account ids, the host first
     std::array<std::uint32_t, 4> player_slots{};  // [0]=Cobra, [1]=Python, [2]=Viper, [3]=Dragon
+    int min_players = 1;
     int max_players = 4;
+    std::int32_t game_level = 0;
+    std::int32_t skill_level = 0;
+    std::int32_t rules_set = 0;
+    std::array<std::int32_t, 3> generic_fields{};
+    std::int32_t game_host_type = 0;
+    std::int32_t attributes = 0;
+    std::string spectator_password;
     std::int32_t world_status = kWorldStaging;
     bool in_progress = false;  // true once the host leaves the loadout screen and starts the mission
     // PORT-ONLY (132on2c, cap::GamePassword): the join password the host set (ext::GamePassword); empty: none. A
@@ -418,6 +436,19 @@ public:
     std::string module_discord_webhook_text(std::string_view game_id) const;
     const ServerConfig::DiscordCardConfig& discord_card_for_module(std::string_view game_id) const;
     ServerConfig::DiscordCardConfig& discord_card_for_module_mutable(std::string_view game_id);
+    struct ServerChannel {
+        std::uint32_t id = 0;
+        std::string name, password;
+        std::int32_t app_id = 0, max_players = 0;
+        std::uint32_t generic_field_1 = 0, generic_field_2 = 0, generic_field_3 = 0, generic_field_4 = 0;
+        std::int32_t generic_field_level = 0;
+    };
+    const std::map<std::uint32_t, ServerChannel>& channels_view() const { return channels_; }
+    std::size_t channel_member_count(std::uint32_t id) const;
+    UyaMatchState uya_match_from_game(const ServerGame& g) const;
+    std::vector<UyaMatchState> uya_live_matches() const;
+    void set_uya_policy(std::string usage_policy, std::vector<std::string> announcements, std::string_view who);
+
     std::string build_uya_discord_game_payload(const UyaMatchState& g, bool ended, std::uint64_t duration_seconds = 0,
                                                std::string_view end_reason = {}, bool is_test = false) const;
     void sync_uya_discord_games(const std::vector<UyaMatchState>& live_games);
@@ -426,7 +457,8 @@ public:
     ServerConfig::GameModuleConfig* find_game_module_mutable(std::string_view game_id);
     std::size_t close_games_for_module(std::string_view game_id, const char* why);
     // Called after decoding the RT connect and before sending an accept or passing up any Medius frames.
-    bool accept_original_client(std::uint32_t conn, std::int32_t app_id, std::string note);
+    bool accept_original_client(std::uint32_t conn, std::int32_t app_id, std::string note,
+                                std::string_view connect_session_key = {});
     std::uint64_t started_at() const { return started_at_; }
     std::uint64_t stop_due() const { return stop_.due; }  // with lifecycle_pending() != None
     // PORT-ONLY (134web1): the web admin's sign-in. An empty `name` checks `password` against admin_token (the
@@ -539,6 +571,12 @@ public:
 private:
     std::set<std::uint32_t> cleaned_deletions_;
     std::uint64_t deletion_retry_at_ = 0;
+    struct LobbyWorldFilter {
+        std::uint32_t mask1 = 0xFFFFFFFFu, mask2 = 0xFFFFFFFFu, mask3 = 0xFFFFFFFFu, mask4 = 0xFFFFFFFFu;
+        std::int32_t filter_type = 0;  // 0 = mask, 1 = equals
+        std::int32_t mask_level = 0;
+        bool active = false;
+    };
     struct Conn {
         std::uint32_t id = 0;
         std::uint32_t peer_ip = 0;
@@ -555,6 +593,7 @@ private:
         std::int32_t location_id = 0;
         std::int32_t app_id = 0;
         std::string game_id = "sfos";
+        LobbyWorldFilter lobby_filter{};
         std::uint32_t policy_seen = 0;  // the policy version this session fetched (0x004456d0) before its login
         int cheats_sent = -1;           // the last allow_cheats sent (ext::Welcome / CheatPolicy)
         std::optional<ModReport> mod_report;  // PORT-ONLY (132md4): the last ext::ModReport (cap::Mods)
@@ -710,6 +749,50 @@ private:
     void on_clan_get_all_messages(Conn& c, std::span<const std::uint8_t> req);
     void on_clan_delete_message(Conn& c, std::span<const std::uint8_t> req);
 
+    // Native UYA (10684 / 10683) Medius 1.50 handlers:
+    void ensure_default_uya_channels();
+    void on_set_lobby_world_filter(Conn& c, std::span<const std::uint8_t> req, std::uint16_t resp_type);
+    void on_channel_list_extra_info(Conn& c, std::span<const std::uint8_t> req);
+    void on_channel_list(Conn& c, std::span<const std::uint8_t> req);
+    void on_create_game_uya(Conn& c, std::span<const std::uint8_t> req);
+    void on_game_list_extra_info(Conn& c, std::span<const std::uint8_t> req);
+    void on_game_world_player_list(Conn& c, std::span<const std::uint8_t> req);
+    void on_lobby_world_player_list(Conn& c, std::span<const std::uint8_t> req);
+    void on_end_game_report(Conn& c, std::span<const std::uint8_t> req);
+    void on_player_info(Conn& c, std::span<const std::uint8_t> req);
+    void on_find_player(Conn& c, std::span<const std::uint8_t> req);
+    void on_buddy_add_direct(Conn& c, std::span<const std::uint8_t> req);
+    void on_buddy_list_basic(Conn& c, std::span<const std::uint8_t> req);
+    void on_ignore_list(Conn& c, std::span<const std::uint8_t> req);
+    void on_ignore_add(Conn& c, std::span<const std::uint8_t> req);
+    void on_ignore_remove(Conn& c, std::span<const std::uint8_t> req);
+    void on_clear_game_list_filter(Conn& c, std::span<const std::uint8_t> req);
+    void on_get_game_list_filter(Conn& c, std::span<const std::uint8_t> req);
+    void on_get_world_security_level(Conn& c, std::span<const std::uint8_t> req);
+    void on_chat_toggle(Conn& c, std::span<const std::uint8_t> req);
+    void on_binary_message(Conn& c, std::span<const std::uint8_t> req);
+    void on_generic_chat_message(Conn& c, std::span<const std::uint8_t> req);
+    void on_generic_chat_set_filter(Conn& c, std::span<const std::uint8_t> req);
+    void on_update_ladder_stats_wide(Conn& c, std::span<const std::uint8_t> req);
+    void on_get_ladder_stats_wide(Conn& c, std::span<const std::uint8_t> req);
+    void on_ladder_list_extra_info(Conn& c, std::span<const std::uint8_t> req);
+    void on_ladder_position_extra_info(Conn& c, std::span<const std::uint8_t> req);
+    void on_get_total_rankings(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_ladder_list(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_ladder_position(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_transfer_leadership(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_update_stats(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_modify_message(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_invitations_sent(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_revoke_invitation(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_request_challenge(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_get_challenges(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_respond_challenge(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_revoke_challenge(Conn& c, std::span<const std::uint8_t> req);
+    void on_clan_challenge_history(Conn& c, std::span<const std::uint8_t> req);
+    void on_account_delete(Conn& c, std::span<const std::uint8_t> req);
+    void on_file_op(Conn& c, std::uint16_t resp_type, std::span<const std::uint8_t> req);
+
     void log_out(Conn& c, const char* why);
     void leave_world(Conn& c);
     void close_world(std::uint32_t world_id, const char* why);
@@ -745,14 +828,10 @@ private:
     // 134on4 batch 2 (ONLINE.md §8.6): the original client's lobby channels (MediusCreateChannel / FindWorldByName /
     // JoinChannel / GetChannelInfo). PORT-ONLY storage: a channel lives while the server runs. The channel an
     // account joined is kept per account, since the client changes its connection after each JoinChannel.
-    struct ServerChannel {
-        std::uint32_t id = 0;
-        std::string name, password;
-        std::int32_t app_id = 0, max_players = 0;
-    };
     std::map<std::uint32_t, ServerChannel> channels_;
     std::map<std::uint32_t, std::uint32_t> account_channel_;
     std::map<std::uint32_t, std::int32_t> account_location_;
+    std::map<std::uint32_t, LobbyWorldFilter> account_lobby_filter_;
     std::map<std::uint32_t, std::string> account_hw_os_;
     std::uint32_t next_channel_ = 1;
     static constexpr std::size_t kMaxChannels = 512;

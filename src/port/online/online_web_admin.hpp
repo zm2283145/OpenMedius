@@ -83,7 +83,7 @@ std::string url_decode(std::string_view text, bool plus_is_space, bool* ok);
 std::map<std::string, std::string> parse_form(std::string_view text, bool* ok);
 std::string cookie_value(std::string_view cookie_header, std::string_view name);  // "" when absent
 std::string json_escape(std::string_view text);  // with the quotes; <, >, & and controls as \u00XX
-HttpResponse uya_public_menu();  // no Horizon connection or account details
+HttpResponse uya_public_menu(const OmegaServer* server = nullptr);  // no Horizon connection or account details
 
 // A compact JSON writer (commas placed for the caller).
 class JsonWriter {

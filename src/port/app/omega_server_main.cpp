@@ -58,6 +58,7 @@
 #include "online_files.hpp"
 #include "online_mod_report.hpp"
 #include "online_postgres.hpp"
+#include "online_uya_dme.hpp"
 #include "online_rt.hpp"
 #include "online_rt_crypto.hpp"
 #include "online_server.hpp"
@@ -1479,6 +1480,30 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         cfg.relay_port = udp.is_open() ? udp.port() : 0;
         cfg.original_port = s.original_port >= 0 ? original.port() : 0;
         cfg.nat_port = nat_socket.is_open() ? nat_socket.port() : 0;
+        if (rt_key) cfg.uya_rsa_public_key = rt_key->n;
+        std::optional<UyaDmeServer> uya_dme;
+        if (s.original_port >= 0 && !uya_mas_gateway) {
+            const std::uint16_t want_dme = s.original_port == 0 ? 0 : cfg.uya_dme_port;
+            const std::uint16_t want_udp = s.original_port == 0 ? 0 : cfg.uya_dme_udp_base;
+            uya_dme.emplace(cfg.public_ip, *bind_ip, want_dme, want_udp, rt_key, log);
+            std::string dme_err;
+            if (uya_dme->start(&dme_err)) {
+                cfg.uya_dme_port = uya_dme->tcp_port();
+                log("native UYA DME: TCP " + first_bind + ":" + std::to_string(cfg.uya_dme_port) +
+                    " + Aux UDP base :" + std::to_string(cfg.uya_dme_udp_base));
+            } else if (want_dme != 0) {
+                uya_dme.emplace(cfg.public_ip, *bind_ip, 0, 0, rt_key, log);
+                if (uya_dme->start(&dme_err)) {
+                    cfg.uya_dme_port = uya_dme->tcp_port();
+                    log("native UYA DME: TCP " + first_bind + ":" + std::to_string(cfg.uya_dme_port) + " (fallback port)");
+                } else {
+                    uya_dme.reset();
+                    log("native UYA DME listener failed: " + dme_err);
+                }
+            } else {
+                uya_dme.reset();
+            }
+        }
         AccountStore accounts(s.accounts_path, s.iterations);
         accounts.set_backups(s.backups, s.backup_interval);
         StatsStore stats(s.stats_path, s.backups, cfg.max_results, s.backup_interval);
@@ -1717,7 +1742,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                     index = i;
             if (!index) index = static_cast<std::uint16_t>(1 + ((conn - 1) % 31));
             rt_live[conn] = RtLive{index, ip, steady_ms(), false};
-            rt_sessions.emplace(conn, RtSession(index));
+            rt_sessions.emplace(conn, RtSession(index, ip));
             rt_sessions.at(conn).set_security(rt_key, s.rt_encrypt_replies);
             if (uya_mas_gateway) rt_sessions.at(conn).enable_uya_handoff();
             log("rt conn " + std::to_string(conn) + " connected from " + from + " (original client, index " +
@@ -1753,7 +1778,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 update_player_data([&] { server.on_disconnect(conn | kOriginalConn); });
                 return;
             }
-            if (out.connected && !server.accept_original_client(conn | kOriginalConn, out.app_id, it->second.client_info())) {
+            if (out.connected && !server.accept_original_client(conn | kOriginalConn, out.app_id,
+                                                                it->second.client_info(), out.connect_session_key)) {
                 original.close(conn);
                 return;
             }
@@ -1841,6 +1867,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             tcp.poll(passwords.outstanding() ? 2 : (s.original_port >= 0 ? 20 : 50), events, relay ? &udp : nullptr);
             if (s.original_port >= 0) {
                 original.poll(0, rt_events);
+                if (uya_dme) uya_dme->poll(0);
                 const std::uint64_t now_ms = steady_ms();
                 for (auto& [conn, lv] : rt_live) {
                     if (lv.closing || now_ms - lv.last_ms < kRtIdleMs) continue;

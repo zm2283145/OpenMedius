@@ -102,9 +102,9 @@ function renderGamesHub(mods){
 function syncPortalAuthState(){
  const uya=state.currentGame==='rcuya';
  const signedIntoThisGame=Boolean(state.account&&(state.account.game_id||'sfos')===state.currentGame);
- $('loginTotpWrap').classList.toggle('hidden',uya);
- $('resetTab').classList.toggle('hidden',uya);
- $('mfaPanel').classList.toggle('hidden',uya);
+ $('loginTotpWrap').classList.remove('hidden');
+ $('resetTab').classList.remove('hidden');
+ $('mfaPanel').classList.remove('hidden');
  $('cellsForm').classList.toggle('hidden',uya);
  $('cellsPaging').classList.toggle('hidden',uya);
  $('playersPaging').classList.toggle('hidden',uya);
@@ -239,9 +239,14 @@ async function loadMe(){
  const me=$('me'),box=$('myStats');clear(me);clear(box);
  if(state.currentGame==='rcuya'){
   const a=state.account||{};
+  let uyaStats=null,clanName=null;
+  try{const p=await api('/api/me');uyaStats=p.uya_stats||null;clanName=p.cell?.name||null;}catch{}
   me.append(node('strong','',a.name||'Player'),' ',statusBadge(a.status||'offline'));
-  me.append(node('p','small muted',a.where||'Use these credentials when signing in from your console.'));
+  me.append(node('p','small muted',clanName?'Clan: '+clanName:(a.where||'Use these credentials when signing in from your console.')));
   for(const [k,v] of [['Account ID','#'+(a.id||'-')],['Status',labelStatus(a.status||'offline')],['Platform',a.platform||'PS2 / PCSX2 / PS3'],['Location',a.where||'Offline'],['Active Match',a.game||'None']])metric(box,k,v);
+  if(uyaStats){
+   for(const [k,v] of [['Games',uyaStats.games],['Wins',uyaStats.wins],['Losses',uyaStats.losses],['Kills',uyaStats.kills],['Deaths',uyaStats.deaths],['Nodes',uyaStats.nodes],['Base Dmg',uyaStats.base_dmg]])metric(box,k,v);
+  }
   return;
  }
  const p=await api('/api/me');clear(me);me.append(node('strong','',p.name||'Unnamed agent'),' ',statusBadge(p.status));me.append(node('p','small muted',p.cell?'Cell: '+p.cell.name:'No Cell'));clear(box);if(p.stats)for(const [k,v] of [['Rank',p.stats.rank],['Games',p.stats.games],['Kills',p.stats.kills],['Deaths',p.stats.deaths],['Accuracy',p.stats.accuracy]])metric(box,k,v);else box.append(node('p','muted','No stats reported yet.'));

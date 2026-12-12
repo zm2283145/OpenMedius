@@ -32,25 +32,28 @@ def read_message(client):
 
 def exercise(port):
     endpoint = ("127.0.0.1", port)
-    for app_id in (10684, 10683):
+    with socket.create_connection(endpoint, timeout=3) as client:
+        client.sendall(requests(10472))
+        try:
+            reply = client.recv(1)
+        except ConnectionResetError:
+            reply = b""
+        assert not reply, "Unimplemented app ID 10472 received a response from the original listener"
+
+    for app_id in (10684, 10683, 10411):
         with socket.create_connection(endpoint, timeout=3) as client:
             client.sendall(requests(app_id))
-            try:
-                reply = client.recv(1)
-            except ConnectionResetError:
-                reply = b""
-            assert not reply, f"UYA app ID {app_id} received a response from the Omega Strain listener"
-
-    with socket.create_connection(endpoint, timeout=3) as client:
-        client.sendall(requests(10411))
-        with client.makefile("rb") as wire:
-            assert read_message(wire)[0] == 0x07, "Omega Strain did not receive RT ConnectAccept"
-            assert read_message(wire)[0] == 0x1A, "Omega Strain did not receive RT ConnectComplete"
-            kind, payload = read_message(wire)
-            assert (kind, len(payload), payload[:2]) == (0x0A, 0x32, bytes((1, 4))), (
-                "Omega Strain did not receive MediusSessionBeginResponse"
-            )
-            assert struct.unpack_from("<i", payload, 2 + 0x18)[0] == 0, "Omega Strain SessionBegin failed"
+            with client.makefile("rb") as wire:
+                first_kind, _ = read_message(wire)
+                if first_kind == 0x06:  # UYA sends ServerCryptKeyGame (0x06) before ServerConnectAccept (0x07)
+                    first_kind, _ = read_message(wire)
+                assert first_kind == 0x07, f"app ID {app_id} did not receive RT ConnectAccept"
+                assert read_message(wire)[0] == 0x1A, f"app ID {app_id} did not receive RT ConnectComplete"
+                kind, payload = read_message(wire)
+                assert (kind, len(payload), payload[:2]) == (0x0A, 0x32, bytes((1, 4))), (
+                    f"app ID {app_id} did not receive MediusSessionBeginResponse"
+                )
+                assert struct.unpack_from("<i", payload, 2 + 0x18)[0] == 0, f"app ID {app_id} SessionBegin failed"
 
 
 def main(binary):
@@ -76,9 +79,8 @@ def main(binary):
                 process.stdin.close()
                 assert process.wait(timeout=5) == 0, log_path.read_text(encoding="utf-8")
                 output = log_path.read_text(encoding="utf-8")
-                for app_id in (10684, 10683):
-                    assert f"no original-client protocol handler for rcuya (application ID {app_id})" in output, output
-                assert output.count("-> Medius 3 ") == 1, output
+                assert "no original-client protocol handler for socom2 (application ID 10472)" in output, output
+                assert output.count("-> Medius 3 ") == 3, output
             finally:
                 if process.poll() is None:
                     process.kill()

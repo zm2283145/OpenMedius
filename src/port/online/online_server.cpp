@@ -865,6 +865,11 @@ std::map<std::string, std::string> parse_server_config(std::string_view text, Se
                 cfg.relay_max_endpoints = static_cast<std::size_t>(n);
             else
                 (key == "relay_packet_rate" ? cfg.relay_packet_rate : cfg.relay_byte_rate) = static_cast<int>(n);
+        } else if (key == "uya_dme_port" || key == "uya_dme_udp_base") {
+            char* end = nullptr;
+            const long n = std::strtol(value.c_str(), &end, 10);
+            if (value.empty() || *end || n < 0 || n > 65535) throw bad();
+            (key == "uya_dme_port" ? cfg.uya_dme_port : cfg.uya_dme_udp_base) = static_cast<std::uint16_t>(n);
         } else if (key == "relay_idle") {
             const auto seconds = parse_ban_duration(value);
             if (!seconds || *seconds == kBanForever) throw bad();
@@ -908,13 +913,16 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
     std::istringstream in{std::string(text)};
     std::string line;
     std::string* target = nullptr;
-    std::string usage, privacy, discord_webhook, discord_card, uya_discord_card, game_modules_spec;
+    std::string usage, privacy, uya_usage, discord_webhook, discord_card, uya_discord_card, game_modules_spec;
     std::map<std::string, std::string> extra_module_cards;
+    bool has_uya_usage_section = false;
+    bool has_uya_announcement_section = false;
     bool has_discord_section = false;
     bool has_discord_card_section = false;
     bool has_uya_discord_card_section = false;
     bool has_game_modules_section = false;
     std::vector<std::string> announcements;
+    std::vector<std::string> uya_announcements;
     std::uint32_t version = cfg.policy_version;
     bool any_section = false;
     auto append = [](std::string& s, const std::string& l) {
@@ -931,6 +939,11 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
         } else if (t == "[announcement]") {
             announcements.emplace_back();
             target = &announcements.back(), any_section = true;
+        } else if (t == "[uya_usage]" || t == "[uya_eula]") {
+            target = &uya_usage, has_uya_usage_section = true, any_section = true;
+        } else if (t == "[uya_announcement]") {
+            uya_announcements.emplace_back();
+            target = &uya_announcements.back(), has_uya_announcement_section = true, any_section = true;
         } else if (t == "[discord_webhook]") {
             target = &discord_webhook, has_discord_section = true, any_section = true;
         } else if (t == "[discord_card]") {
@@ -964,6 +977,12 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
     cfg.announcements.clear();
     for (auto& a : announcements)
         if (!strip(a).empty()) cfg.announcements.push_back(strip(a));
+    if (has_uya_usage_section) cfg.uya_usage_policy = strip(uya_usage);
+    if (has_uya_announcement_section) {
+        cfg.uya_announcements.clear();
+        for (auto& a : uya_announcements)
+            if (!strip(a).empty()) cfg.uya_announcements.push_back(strip(a));
+    }
     if (has_discord_section) {
         const std::string url = join_discord_webhook_list(parse_discord_webhook_list(strip(discord_webhook)));
         cfg.discord_webhook_url = url;
@@ -1006,6 +1025,8 @@ std::string format_policy_file(const ServerConfig& cfg) {
            "# version: bumped by every policy edit (each login records it on the account).\n";
     out << "version=" << cfg.policy_version << "\n[usage]\n" << cfg.usage_policy << "\n[privacy]\n" << cfg.privacy_policy << "\n";
     for (const auto& a : cfg.announcements) out << "[announcement]\n" << a << "\n";
+    out << "[uya_usage]\n" << cfg.uya_usage_policy << "\n";
+    for (const auto& a : cfg.uya_announcements) out << "[uya_announcement]\n" << a << "\n";
     out << "[discord_webhook]\n" << cfg.discord_webhook_url << "\n";
     if (cfg.discord_card != ServerConfig::default_discord_card_config())
         out << "[discord_card]\n" << format_discord_card_config(cfg.discord_card) << "\n";
@@ -1022,7 +1043,8 @@ std::string format_policy_file(const ServerConfig& cfg) {
 
 OmegaServer::OmegaServer(AccountStore& accounts, ServerConfig config, SendFn send, CloseFn close, LogFn log, ClockFn clock)
     : accounts_(accounts), config_(std::move(config)), send_(std::move(send)), close_(std::move(close)),
-      log_(std::move(log)), clock_(std::move(clock)), started_at_(clock_ ? clock_() : 0) {}
+      log_(std::move(log)), clock_(std::move(clock)), started_at_(clock_ ? clock_() : 0) {
+}
 
 void OmegaServer::log(const std::string& line) {
     if (log_) log_(line);
@@ -1385,15 +1407,40 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     case mid::GetAnnouncements:
     case mid::GetAllAnnouncements: if (sized(msize::GetAnnouncements)) on_announcements(c, b); break;
     case mid::AccountUpdateStats: if (sized(msize::AccountUpdateStats)) on_update_stats(c, b); break;
-    case mid::GetAccountStats: if (sized(msize::GetAccountStats)) on_get_stats(c, b); break;
+    case mid::GetAccountStats:
+        if (c.game_id == "rcuya") {
+            if (sized(msize::GetAccountStats)) on_player_info(c, b);
+        } else {
+            if (sized(msize::GetAccountStats)) on_get_stats(c, b);
+        }
+        break;
     case mid::PlayerReport: if (sized(msize::PlayerReport)) on_player_report(c, b); break;
     case mid::WorldReport: if (sized(msize::WorldReport)) on_world_report(c, b); break;
+    case mid::EndGameReport: if (sized(0x18)) on_end_game_report(c, b); break;
+    case mid::AccountDelete: if (sized(0x46)) on_account_delete(c, b); break;
     case mid::CreateGame:
         // 253 is MediusCreateChannel (class 4 entry 0). The port's own client creates its game with it (PORT-ONLY,
         // §9.4); the original creates a lobby channel (134on4 batch 2, ONLINE.md §8.6).
         if (!sized(msize::CreateGame)) break;
         if (c.kind == ClientKind::Original) on_create_channel(c, b);
         else on_create_game(c, b);
+        break;
+    case mid::CreateChannelExt:
+        if (sized(msize::CreateGame)) on_create_channel(c, b);
+        break;
+    case mid::SetLobbyWorldFilter:
+        if (sized(0x30)) on_set_lobby_world_filter(c, b, mid::SetLobbyWorldFilterResponse);
+        break;
+    case mid::SetLobbyWorldFilter1:
+        if (sized(0x30)) on_set_lobby_world_filter(c, b, mid::SetLobbyWorldFilterResponse1);
+        break;
+    case mid::ChannelListExtraInfo0:
+    case mid::ChannelListExtraInfo1:
+    case mid::ChannelListExtraInfo:
+        if (sized(0x18)) on_channel_list_extra_info(c, b);
+        break;
+    case mid::ChannelList:
+        if (sized(0x28)) on_channel_list(c, b);
         break;
     case mid::FindWorldByName:
         if (c.kind == ClientKind::Original && sized(msize::FindWorldByName)) on_find_world_by_name(c, b);
@@ -1405,20 +1452,37 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
         if (c.kind == ClientKind::Original && sized(msize::ChannelInfo)) on_channel_info(c, b);
         break;
     case mid::SetGameListFilter: if (sized(msize::SetGameListFilter)) on_set_game_list_filter(c, b); break;
+    case mid::ClearGameListFilter: if (sized(0x2c)) on_clear_game_list_filter(c, b); break;
+    case mid::GetGameListFilter: if (sized(0x26)) on_get_game_list_filter(c, b); break;
+    case mid::CreateGame1: if (sized(0xd4)) on_create_game_uya(c, b); break;
     case mid::JoinGame:
     case mid::JoinGameRequest: if (sized(msize::JoinGame)) on_join_game(c, b); break;  // 134on4: 243 = MediusJoinGame's
     case mid::GameList: if (sized(msize::GameList)) on_game_list(c, b); break;
+    case mid::GameListExtraInfo0: if (sized(0x18)) on_game_list_extra_info(c, b); break;
     case mid::GameInfo: if (sized(msize::GameInfo)) on_game_info(c, b); break;
+    case mid::GameWorldPlayerList: if (sized(0x2c)) on_game_world_player_list(c, b); break;
+    case mid::LobbyWorldPlayerList: if (sized(0x2c)) on_lobby_world_player_list(c, b); break;
     case mid::ChatMessage: if (sized(msize::ChatMessage)) on_chat(c, b); break;
+    case mid::GenericChatMessage: if (sized(msize::ChatMessage)) on_generic_chat_message(c, b); break;
+    case mid::GenericChatSetFilter: if (sized(0x34)) on_generic_chat_set_filter(c, b); break;
+    case mid::BinaryMessage: if (sized(0x34)) on_binary_message(c, b); break;
+    case mid::ChatToggle: if (sized(0x2c)) on_chat_toggle(c, b); break;
+    case mid::GetWorldSecurityLevel: if (sized(0x30)) on_get_world_security_level(c, b); break;
     case mid::TextFilter: if (sized(msize::TextFilter)) on_text_filter(c, b); break;
     case mid::PlayerList: if (sized(msize::PlayerList)) on_player_list(c, b); break;
+    case mid::FindPlayer: if (sized(0x50)) on_find_player(c, b); break;
+    case mid::GetBuddyList: if (sized(0x26)) on_buddy_list_basic(c, b); break;
     case mid::GetBuddyListExtraInfo: if (sized(msize::GetBuddyListExtraInfo)) on_buddy_list(c, b); break;
     case mid::GetBuddyInvitations: if (sized(msize::GetBuddyInvitations)) on_buddy_invitations(c, b); break;
+    case mid::AddToBuddyList: if (sized(0x2c)) on_buddy_add_direct(c, b); break;
     case mid::AddToBuddyListConfirmation: if (sized(msize::AddToBuddyListConfirmation)) on_buddy_add(c, b); break;
     case mid::AddToBuddyListFwdConfirmationResponse:
         if (sized(msize::AddToBuddyListFwdConfirmationResponse)) on_buddy_answer(c, b);
         break;
     case mid::RemoveFromBuddyList: if (sized(msize::RemoveFromBuddyList)) on_buddy_remove(c, b); break;
+    case mid::GetIgnoreList: if (sized(0x26)) on_ignore_list(c, b); break;
+    case mid::AddToIgnoreList: if (sized(0x2c)) on_ignore_add(c, b); break;
+    case mid::RemoveFromIgnoreList: if (sized(0x2c)) on_ignore_remove(c, b); break;
     case mid::AccountGetID: if (sized(msize::AccountGetID)) on_account_get_id(c, b); break;
     case mid::CreateClan: if (sized(msize::CreateClan)) on_clan_create(c, b); break;
     case mid::DisbandClan: if (sized(msize::DisbandClan)) on_clan_disband(c, b); break;
@@ -1427,10 +1491,14 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     case mid::GetClanMemberListExtraInfo:
         if (sized(msize::GetClanMemberListExtraInfo)) on_clan_members(c, b);
         break;
+    case mid::TransferClanLeadership: if (sized(0x4c)) on_clan_transfer_leadership(c, b); break;
+    case mid::UpdateClanStats: if (sized(0x12c)) on_clan_update_stats(c, b); break;
     case mid::InvitePlayerToClan: if (sized(msize::InvitePlayerToClan)) on_clan_invite(c, b); break;
     case mid::CheckMyClanInvitations:
         if (sized(msize::CheckMyClanInvitations)) on_clan_invitations(c, b);
         break;
+    case mid::GetClanInvitationsSent: if (sized(0x30)) on_clan_invitations_sent(c, b); break;
+    case mid::RevokeClanInvitation: if (sized(0x2c)) on_clan_revoke_invitation(c, b); break;
     case mid::RespondToClanInvitation:
         if (sized(msize::RespondToClanInvitation)) on_clan_answer(c, b);
         break;
@@ -1438,6 +1506,24 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     case mid::GetMyClans: if (sized(msize::GetMyClans)) on_clan_get_mine(c, b); break;
     case mid::GetMyClanMessages: if (sized(msize::GetMyClanMessages)) on_clan_get_message(c, b); break;
     case mid::SendClanMessage: if (sized(msize::SendClanMessage)) on_clan_set_message(c, b); break;
+    case mid::ModifyClanMessage: if (sized(0xf4)) on_clan_modify_message(c, b); break;
+    case mid::RequestClanTeamChallenge: if (sized(0x2c)) on_clan_request_challenge(c, b); break;
+    case mid::GetClanTeamChallenges: if (sized(0x38)) on_clan_get_challenges(c, b); break;
+    case mid::RespondToClanTeamChallenge: if (sized(0x2c)) on_clan_respond_challenge(c, b); break;
+    case mid::RevokeClanTeamChallenge: if (sized(0x2c)) on_clan_revoke_challenge(c, b); break;
+    case mid::GetClanTeamChallengeHistory: if (sized(0x30)) on_clan_challenge_history(c, b); break;
+    case mid::UpdateLadderStatsWide: if (sized(0x1ac)) on_update_ladder_stats_wide(c, b); break;
+    case mid::GetLadderStatsWide: if (sized(0x20)) on_get_ladder_stats_wide(c, b); break;
+    case mid::LadderListExtraInfo:
+    case mid::LadderListExtraInfo0: if (sized(0x28)) on_ladder_list_extra_info(c, b); break;
+    case mid::LadderPositionExtraInfo: if (sized(0x24)) on_ladder_position_extra_info(c, b); break;
+    case mid::GetTotalRankings: if (sized(0x1c)) on_get_total_rankings(c, b); break;
+    case mid::ClanLadderList: if (sized(0x28)) on_clan_ladder_list(c, b); break;
+    case mid::ClanLadderPosition: if (sized(0x24)) on_clan_ladder_position(c, b); break;
+    case mid::FileCreate: if (sized(0x18)) on_file_op(c, mid::FileCreateResponse, b); break;
+    case mid::FileUpload: if (sized(0x18)) on_file_op(c, mid::FileUploadResponse, b); break;
+    case mid::FileClose: if (sized(0x18)) on_file_op(c, mid::FileCloseResponse, b); break;
+    case mid::FileDownload: if (sized(0x18)) on_file_op(c, mid::FileDownloadResponse, b); break;
     case mid::SetLocalizationParams:
         if (sized(msize::SetLocalizationParams)) on_set_localization(c, b);
         break;
@@ -1474,6 +1560,9 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
             c.hello.os = hw->second;
         c.location_id = other.location_id ? other.location_id : location_of(other);
         if (c.account_id && c.location_id) account_location_[c.account_id] = c.location_id;
+        c.lobby_filter = other.lobby_filter;
+        if (!c.app_id) c.app_id = other.app_id;
+        if (c.game_id == "sfos" && other.game_id != "sfos") c.game_id = other.game_id;
         // 134on4 batch 3: a game it is in (or hosts through MGCL) follows the login to the new connection.
         c.world_id = other.world_id;
         other.world_id = 0;
@@ -1502,6 +1591,8 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     c.in_channel = true;
     if (const auto loc = account_location_.find(c.account_id); loc != account_location_.end())
         c.location_id = loc->second;
+    if (const auto lf = account_lobby_filter_.find(c.account_id); lf != account_lobby_filter_.end())
+        c.lobby_filter = lf->second;
     if (const auto hw = account_hw_os_.find(c.account_id); hw != account_hw_os_.end() && c.hello.os.empty()) {
         c.hello.os = hw->second;
         c.hw_probed = true;
@@ -1567,7 +1658,7 @@ void OmegaServer::on_update_user_state(Conn& c, std::span<const std::uint8_t> re
     // remain counted as a ghost agent in the game.
     if (state == 2 && c.world_id != 0) {
         const auto it = games_.find(c.world_id);
-        if (it == games_.end() || it->second.host_conn != c.id) {
+        if (it == games_.end() || it->second.host_conn != c.id || c.game_id == "rcuya") {
             leave_world(c);
             broadcast_roster();
         }
@@ -1582,6 +1673,11 @@ const char* OmegaServer::location_name(std::int32_t location_id) {
     case kLocationUsaCheats: return "USA (CHEATS ALLOWED)";
     case kLocationEuropeCheats: return "EUROPE (CHEATS ALLOWED)";
     case kLocationAsiaCheats: return "ASIA (CHEATS ALLOWED)";
+    case 40: return "Aquatos";
+    case 41: return "Metropolis";
+    case 42: return "Marcadia";
+    case 43: return "Tyhrranosis";
+    case 44: return "Veldin";
     default: return "USA";
     }
 }
@@ -1615,8 +1711,12 @@ std::int32_t OmegaServer::location_of(const Conn& c) const {
     if (c.account_id != 0) {
         if (const auto it = account_location_.find(c.account_id); it != account_location_.end() && it->second != 0)
             return it->second;
+        if (c.game_id == "rcuya") {
+            if (const auto* w = stats_.find_uya_wide(c.account_id); w && (*w)[0] >= 40 && (*w)[0] < 100)
+                return (*w)[0];
+        }
     }
-    return kLocationUsa;
+    return c.game_id == "rcuya" ? 40 : kLocationUsa;
 }
 
 // 134on4: the region list. SFOLobby_ServerMuisGetRegionList 0x00442d80 sends GetLocations (0x26: MessageID "1",
@@ -1624,6 +1724,25 @@ std::int32_t OmegaServer::location_of(const Conn& c) const {
 // +0x18 LocationID, +0x1c LocationName[64] (appended to lobbyList when status +0x5c is 0), +0x60 EndOfList; the
 // request fails when the last row's status is negative.
 void OmegaServer::on_get_locations(Conn& c, std::span<const std::uint8_t> req) {
+    if (c.game_id == "rcuya") {
+        static constexpr std::pair<std::int32_t, const char*> kUyaCities[] = {
+            {40, "Aquatos"},
+            {41, "Metropolis"},
+            {42, "Marcadia"},
+            {43, "Tyhrranosis"},
+            {44, "Veldin"},
+        };
+        for (std::size_t i = 0; i < std::size(kUyaCities); ++i) {
+            auto r = response(req, msize::GetLocationsResponse);
+            put_i32(r, 0x18, kUyaCities[i].first);
+            put_str(r, 0x1c, 64, kUyaCities[i].second);
+            put_i32(r, 0x5c, status::Success);
+            r[0x60] = (i + 1 == std::size(kUyaCities)) ? 1 : 0;
+            send(c.id, mid::GetLocationsResponse, r);
+        }
+        if (c.kind == ClientKind::Original && !c.hw_probed) send_ps2_hardware_probe(c);
+        return;
+    }
     static constexpr std::pair<std::int32_t, const char*> kLocations[] = {
         {kLocationUsa, "USA"},
         {kLocationEurope, "EUROPE"},
@@ -1646,7 +1765,9 @@ void OmegaServer::on_get_locations(Conn& c, std::span<const std::uint8_t> req) {
 // the response (0x1c) is only waited for (SFOLobby_Callback_PickLocation 0x00446e50 keeps it), status +0x18.
 void OmegaServer::on_pick_location(Conn& c, std::span<const std::uint8_t> req) {
     const std::int32_t id = get_i32(req, 0x28);
-    const std::int32_t loc = (id >= kLocationUsa && id <= kLocationAsiaCheats) ? id : kLocationUsa;
+    const std::int32_t loc = (c.game_id == "rcuya" && id >= 40 && id < 100) ? id
+                           : (id >= kLocationUsa && id <= kLocationAsiaCheats) ? id
+                                                                               : kLocationUsa;
     c.location_id = loc;
     if (c.account_id != 0) account_location_[c.account_id] = loc;
     auto r = response(req, msize::PickLocationResponse);
@@ -1713,9 +1834,20 @@ std::uint32_t OmegaServer::channel_of(const Conn& c) const {
 }
 
 std::size_t OmegaServer::channel_members(std::uint32_t id) {
+    return channel_member_count(id);
+}
+
+std::size_t OmegaServer::channel_member_count(std::uint32_t id) const {
     std::size_t n = 0;
-    for (const auto& [account, channel] : account_channel_)
-        if (channel == id && conn_of_account(account)) ++n;
+    for (const auto& [account, channel] : account_channel_) {
+        if (channel != id) continue;
+        for (const auto& [_, c] : conns_) {
+            if (!c.closing && c.account_id == account) {
+                ++n;
+                break;
+            }
+        }
+    }
     return n;
 }
 
@@ -1732,6 +1864,11 @@ void OmegaServer::on_create_channel(Conn& c, std::span<const std::uint8_t> req) 
         c.app_id = app_id;
         c.game_id = game_id_for_app(app_id);
     }
+    const std::uint32_t gf1 = req.size() >= 0xa4 ? static_cast<std::uint32_t>(get_i32(req, 0x90)) : 0;
+    const std::uint32_t gf2 = req.size() >= 0xa4 ? static_cast<std::uint32_t>(get_i32(req, 0x94)) : 0;
+    const std::uint32_t gf3 = req.size() >= 0xa4 ? static_cast<std::uint32_t>(get_i32(req, 0x98)) : 0;
+    const std::uint32_t gf4 = req.size() >= 0xa4 ? static_cast<std::uint32_t>(get_i32(req, 0x9c)) : 0;
+    const std::int32_t gfl = req.size() >= 0xa4 ? get_i32(req, 0xa0) : 0;
     const auto* gm = find_game_module(c.game_id);
     std::int32_t code = status::Success;
     std::uint32_t id = 0;
@@ -1742,22 +1879,32 @@ void OmegaServer::on_create_channel(Conn& c, std::span<const std::uint8_t> req) 
         server_message(c, notice::Info, gm->name + " is currently under maintenance.");
     } else if (name.empty() || channels_.size() >= kMaxChannels) {
         code = status::RequestDenied;
-    } else if (std::any_of(channels_.begin(), channels_.end(), [&](const auto& kv) { return kv.second.name == name; })) {
-        code = status::ClanNameInUse;  // PORT-ONLY choice: the name is taken (the client looks it up first)
+    } else if (const auto existing = std::find_if(channels_.begin(), channels_.end(), [&](const auto& kv) {
+                   return kv.second.name == name &&
+                          game_id_for_app(kv.second.app_id) == c.game_id;
+               });
+               existing != channels_.end()) {
+        id = existing->first;
+        code = (c.game_id == "rcuya") ? status::Success : status::ClanNameInUse;
     } else {
         ServerChannel ch;
         ch.id = id = next_channel_++;
         ch.name = name;
-        ch.password = get_str(req, 0x70, 0x24);
-        ch.app_id = get_i32(req, 0x28);
+        ch.password = get_str(req, 0x70, req.size() >= 0xa4 ? 0x20 : 0x24);
+        ch.app_id = app_id ? app_id : c.app_id;
         ch.max_players = get_i32(req, 0x2c);
+        ch.generic_field_1 = gf1;
+        ch.generic_field_2 = gf2;
+        ch.generic_field_3 = gf3;
+        ch.generic_field_4 = gf4;
+        ch.generic_field_level = gfl;
         channels_[id] = ch;
         if (const std::int32_t reg = parse_region_from_channel_name(name)) {
             c.location_id = reg;
             if (c.account_id != 0) account_location_[c.account_id] = reg;
         }
         log("channel " + std::to_string(id) + " '" + name + "' created by " + c.name + " (max " +
-            std::to_string(ch.max_players) + ")");
+            std::to_string(ch.max_players) + ", gf1=" + std::to_string(gf1) + ", gf2=" + std::to_string(gf2) + ")");
     }
     put_i32(r, kStatusOffset, code);
     put_i32(r, 0x1c, static_cast<std::int32_t>(id));
@@ -1832,9 +1979,25 @@ void OmegaServer::on_join_channel(Conn& c, std::span<const std::uint8_t> req) {
         if (const std::int32_t reg = parse_region_from_channel_name(it->second.name)) {
             c.location_id = reg;
             account_location_[c.account_id] = reg;
+        } else if (c.game_id == "rcuya" && it->second.generic_field_1 == 1 && it->second.generic_field_2 != 0) {
+            for (int bit = 0; bit < 32; ++bit) {
+                if ((it->second.generic_field_2 >> bit) & 1u) {
+                    c.location_id = 40 + bit;
+                    account_location_[c.account_id] = 40 + bit;
+                    break;
+                }
+            }
         }
         put_connect_info(r, 0x1c, config_.public_ip, config_.original_port ? config_.original_port : config_.port, id,
-                         c.session_key, to_hex(random_bytes(8)));
+                         c.session_key, c.game_id == "rcuya" ? c.session_key : to_hex(random_bytes(8)));
+        if (c.game_id == "rcuya") {
+            if (config_.nat_port) {
+                put_i32(r, 0x38, kNetAddressTypeNatService);
+                put_str(r, 0x3c, 16, config_.public_ip);
+                put_i32(r, 0x4c, config_.nat_port);
+            }
+            std::copy(config_.uya_rsa_public_key.begin(), config_.uya_rsa_public_key.end(), r.begin() + 0x54);
+        }
         log("channel: " + c.name + " joins " + std::to_string(id) + " '" + it->second.name + "'");
     }
     send(c.id, mid::JoinChannelResponse, r);
@@ -2153,6 +2316,14 @@ void OmegaServer::finish_registration(Conn& c, const std::string& name, const Ac
     switch (result) {
     case CreateResult::Created:
         accounts_.set_game_id(name, c.game_id.empty() ? "sfos" : c.game_id);
+        if (c.game_id == "rcuya") {
+            StatsStore::UyaWideStats w{};
+            w[0] = 40;
+            w[12] = -1;
+            w[65] = -1;
+            stats_.update_uya_wide(id, w);
+            mark_stats_dirty();
+        }
         registrations_[c.peer_ip].push_back(now);
         accounts_dirty_ = true;  // written by tick() (132on2h)
         log("account created: " + name + " (id " + std::to_string(id) + ", game " + (c.game_id.empty() ? "sfos" : c.game_id) + ")");
@@ -2233,6 +2404,17 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     }
     const std::string conn_gid = c.game_id.empty() ? game_id_for_app(c.app_id) : c.game_id;
     const auto* gm = find_game_module(conn_gid);
+    if (check == CheckResult::NotFound && conn_gid == "rcuya" && c.kind == ClientKind::Original &&
+        config_.player_registration_enabled && AccountStore::valid_name(name) && AccountStore::valid_password(password)) {
+        std::uint32_t new_id = 0;
+        if (accounts_.create(name, password, now, &new_id) == CreateResult::Created) {
+            accounts_.set_game_id(name, "rcuya");
+            accounts_.save();
+            account = accounts_.find(new_id);
+            check = CheckResult::Ok;
+            log("account auto-created on UYA PS2 login: " + name + " (id " + std::to_string(new_id) + ", game rcuya)");
+        }
+    }
     std::int32_t code = status::Success;
     if (check == CheckResult::NotFound) {
         code = status::AccountNotFound;
@@ -2252,7 +2434,7 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
                                                    ban_source ? ban_source->ban_reason : std::string_view{});
         send_notice(c, notice::Banned, why);
         code = status::PlayerNotPrivileged;
-    } else if (c.policy_seen != config_.policy_version) {
+    } else if (conn_gid != "rcuya" && c.policy_seen != config_.policy_version) {
         // PORT-ONLY rule: the original fetches and shows the policy after DNAS and before this login (0x0029d390 ->
         // 0x004456d0 / 0x004456c0, Accept -> 0x0029dfc0 -> ACNTLOGN), so reaching the login means it was accepted;
         // a session that did not fetch the current version (the policy changed meanwhile) must reconnect and accept.
@@ -2310,9 +2492,32 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     put_i32(r, kStatusOffset, status::Success);
     put_i32(r, 0x1c, static_cast<std::int32_t>(account->id));  // 0x004475e0: account id -> lobby+0x2480
     put_i32(r, 0x20, 1);
+    std::uint32_t login_world = 0;
+    if (conn_gid == "rcuya") {
+        ensure_default_uya_channels();
+        for (const auto& [cid, ch] : channels_) {
+            if (game_id_for_app(ch.app_id) == "rcuya" && ch.generic_field_1 == 6) {
+                login_world = cid;
+                break;
+            }
+        }
+        if (login_world != 0) account_channel_[c.account_id] = login_world;
+        put_i32(r, 0x24, static_cast<std::int32_t>(login_world));
+        if (!stats_.find_uya_wide(c.account_id)) {
+            StatsStore::UyaWideStats w{};
+            w[0] = 40;
+            w[12] = -1;
+            w[65] = -1;
+            stats_.update_uya_wide(c.account_id, w);
+            mark_stats_dirty();
+        }
+    }
     put_connect_info(r, 0x28, config_.public_ip,
-                     c.kind == ClientKind::Original && config_.original_port ? config_.original_port : config_.port, 0,
-                     c.session_key, to_hex(random_bytes(8)));
+                     c.kind == ClientKind::Original && config_.original_port ? config_.original_port : config_.port,
+                     login_world, c.session_key, conn_gid == "rcuya" ? c.session_key : to_hex(random_bytes(8)));
+    if (conn_gid == "rcuya") {
+        std::copy(config_.uya_rsa_public_key.begin(), config_.uya_rsa_public_key.end(), r.begin() + 0x60);
+    }
     // 134on8: the second NetAddress of the login answer's ConnectInfo (+0x44) is the lobby's NAT service.
     // MediusUniqueCallbackAccountLoginResponseHandler 0x0046c9a0 keeps it (MediusSetNatServiceAddress 0x00467d18, and
     // NetConnect_ClientServerTCP 0x002e0210 again for the MLS move when its type is 3). A PS2 joiner needs it:
@@ -2352,11 +2557,13 @@ void OmegaServer::on_policy(Conn& c, std::span<const std::uint8_t> req) {
     // is "USAGE", else to the privacy list (+0x23fc); a nonzero status ends the text with nothing appended; the
     // request loop waits for byte +0x11c (EndOfText) of the copy at lobby +0x484.
     const bool privacy = get_i32(req, 0x28) == 1;
-    const std::string& text = privacy ? config_.privacy_policy : config_.usage_policy;
+    const std::string& text = c.game_id == "rcuya"
+        ? (privacy ? std::string{} : (config_.uya_usage_policy.empty() ? config_.usage_policy : config_.uya_usage_policy))
+        : (privacy ? config_.privacy_policy : config_.usage_policy);
     if (!privacy) c.policy_seen = config_.policy_version;
     if (text.empty()) {
         auto r = response(req, msize::GetPolicyResponse);
-        put_i32(r, kStatusOffset, status::NoResult);
+        put_i32(r, kStatusOffset, c.game_id == "rcuya" ? kMediusNoResult : status::NoResult);
         r[0x11c] = 1;
         send(c.id, mid::GetPolicyResponse, r);
         return;
@@ -2378,13 +2585,14 @@ void OmegaServer::on_announcements(Conn& c, std::span<const std::uint8_t> req) {
     // {+0x1c id, +0x20 text[1000]} to the announcement list (lobby +0x2400) unless the text starts with
     // "{SFOLOBBY_SETTINGS}" (handed to 0x00443bf0 instead); a nonzero status ends the list; the loop waits for byte
     // +0x408 (EndOfList). 0x0029cbb0 shows the rows of the first id as one page, and each OK shows the next id.
+    const auto& src = c.game_id == "rcuya" ? config_.uya_announcements : config_.announcements;
     std::vector<std::pair<std::int32_t, std::string>> rows;
-    for (std::size_t i = 0; i < config_.announcements.size(); ++i)
-        for (std::size_t pos = 0; pos < config_.announcements[i].size(); pos += 999)
-            rows.emplace_back(static_cast<std::int32_t>(i + 1), config_.announcements[i].substr(pos, 999));
+    for (std::size_t i = 0; i < src.size(); ++i)
+        for (std::size_t pos = 0; pos < src[i].size(); pos += 999)
+            rows.emplace_back(static_cast<std::int32_t>(i + 1), src[i].substr(pos, 999));
     if (rows.empty()) {
         auto r = response(req, msize::GetAnnouncementsResponse);
-        put_i32(r, kStatusOffset, status::NoResult);
+        put_i32(r, kStatusOffset, c.game_id == "rcuya" ? kMediusNoResult : status::NoResult);
         r[0x408] = 1;
         send(c.id, mid::GetAnnouncementsResponse, r);
         return;
@@ -2468,16 +2676,37 @@ void OmegaServer::on_world_report(Conn& c, std::span<const std::uint8_t> req) {
     w.world_status = get_i32(req, 0x17c);
     const bool first = !g.world_report;
     const bool count_changed = first || g.world_report->player_count != w.player_count;
+    const bool fields_changed = !first && (g.world_report->game_name != w.game_name ||
+                                           g.world_report->game_level != w.game_level ||
+                                           g.world_report->rules_set != w.rules_set ||
+                                           !std::equal(std::begin(g.world_report->generic), std::end(g.world_report->generic),
+                                                       std::begin(w.generic)));
     const std::int32_t old_world_status = g.world_status;
     const bool was_in_progress = g.in_progress;
     g.world_report = w;
     g.reported = true;
+    if (game_id_for_app(g.app_id) == "rcuya") {
+        if (req.size() >= 0x1c + 64 && req[0x1c] != 0)
+            g.game_name.assign(reinterpret_cast<const char*>(req.data() + 0x1c), 64);
+        else if (!w.game_name.empty())
+            g.game_name = w.game_name;
+        g.game_stats = w.game_stats;
+        g.min_players = w.min_players;
+        g.max_players = w.max_players;
+        g.game_level = w.game_level;
+        g.skill_level = w.skill_level;
+        g.rules_set = w.rules_set;
+        g.generic_fields = {w.generic[0], w.generic[1], w.generic[2]};
+    }
     if (w.world_status >= kWorldStaging && w.world_status <= kWorldClosed) g.world_status = w.world_status;
     const bool status_changed = (g.world_status != old_world_status);
     if (w.world_status == kWorldStaging) {
         g.in_progress = false;
     } else if (w.world_status == kWorldActive) {
         g.in_progress = true;
+    } else if (w.world_status == kWorldClosed && game_id_for_app(g.app_id) == "rcuya") {
+        close_world(world, "host closed game");
+        return;
     } else if (w.world_status == kWorldClosed) {
         const int cur_p = static_cast<int>(g.players.size());
         if (g.mgcl_conn == 0 || (cur_p < g.max_players && w.player_count < g.max_players)) {
@@ -2499,10 +2728,10 @@ void OmegaServer::on_world_report(Conn& c, std::span<const std::uint8_t> req) {
             send(c.id, rt::CheatQuery, q);
         }
     }
-    if (status_changed || count_changed || g.in_progress != was_in_progress) {
+    if (status_changed || count_changed || fields_changed || g.in_progress != was_in_progress) {
         log("game " + std::to_string(world) + " world report: " + std::to_string(w.player_count) + " player(s), status " +
             std::to_string(w.world_status) + (w.world_status == kWorldClosed ? " (closed to joins)" : ""));
-        if (status_changed || g.in_progress != was_in_progress) notify_discord_game_updated(g);
+        if (status_changed || fields_changed || g.in_progress != was_in_progress) notify_discord_game_updated(g);
     }
 }
 
@@ -2580,6 +2809,11 @@ void OmegaServer::on_cheat_query(Conn& c, std::span<const std::uint8_t> req) {
 
 void OmegaServer::keep_stats(Conn& c, std::span<const std::uint8_t> blob, const char* source) {
     if (!accounts_.find(c.account_id)) return;
+    if (c.game_id == "rcuya") {
+        stats_.update_raw(c.account_id, blob, clock_ ? clock_() : 0);
+        mark_stats_dirty();
+        return;
+    }
     if (!valid_stats(blob)) {
         log("stats: " + c.name + " " + source + " ignored (byte 0 is not version 0x0b)");
         return;
@@ -2749,7 +2983,7 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
     if (!c.account_id) code = status::WMError;
     else if (it == games_.end()) code = status::GameNotFound;
     else if (it->second.world_status == kWorldClosed ||
-             static_cast<int>(it->second.players.size()) >= it->second.max_players)
+             (c.world_id != world && static_cast<int>(it->second.players.size()) >= it->second.max_players))
         code = status::RequestDenied;
     else if (!it->second.password.empty() && get_str(req, 0x30, 32) != it->second.password)
         code = status::InvalidPassword;  // PORT-ONLY (132on2c): the GamePassword +0x30 the original leaves zero
@@ -2821,6 +3055,26 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
         }
         c.world_id = world;
         enter_world_stats(g, c);
+    }
+    if (game_id_for_app(g.app_id) == "rcuya") {
+        put_i32(r, kStatusOffset, status::Success);
+        put_i32(r, 0x1c, g.game_host_type ? g.game_host_type : 3);
+        const std::uint16_t dme_port = config_.uya_dme_port ? config_.uya_dme_port : 10073;
+        put_connect_info(r, 0x20, config_.public_ip, dme_port, g.world_id, c.session_key, c.session_key);
+        put_i32(r, 0x20, 3);  // NetConnectionTypeClientServerTCPAuxUDP
+        put_i32(r, 0x24, kNetAddressTypeExternal);
+        if (config_.nat_port) {
+            put_i32(r, 0x3c, kNetAddressTypeNatService);
+            put_str(r, 0x40, 16, config_.public_ip);
+            put_i32(r, 0x50, config_.nat_port);
+        }
+        std::copy(config_.uya_rsa_public_key.begin(), config_.uya_rsa_public_key.end(), r.begin() + 0x58);
+        send(c.id, mid::JoinGameResponse, r);
+        log("join (UYA): " + c.name + " -> world " + std::to_string(world) + " DME " + config_.public_ip + ":" +
+            std::to_string(dme_port));
+        broadcast_roster();
+        if (newly_joined) notify_discord_game_updated(g);
+        return;
     }
     // The host-address hand-off: 0x0044e280 copies +0x20.. (0x27 words) to lobby+0x1c50, which 0x0044e430 passes to
     // the game's net connect 0x0042a960.
@@ -2904,6 +3158,23 @@ void OmegaServer::on_game_info(Conn& c, std::span<const std::uint8_t> req) {
     auto it = games_.find(world);
     if (it == games_.end()) {
         put_i32(r, kStatusOffset, status::GameNotFound);
+    } else if (game_id_for_app(it->second.app_id) == "rcuya") {
+        const ServerGame& g = it->second;
+        put_i32(r, kStatusOffset, status::Success);
+        put_i32(r, 0x1c, g.app_id);
+        put_i32(r, 0x20, g.min_players);
+        put_i32(r, 0x24, g.max_players);
+        put_i32(r, 0x28, g.game_level);
+        put_i32(r, 0x2c, g.skill_level);
+        put_i32(r, 0x30, static_cast<std::int32_t>(g.players.size()));
+        for (std::size_t i = 0; i < g.game_stats.size() && i < 0x100; ++i) r[0x34 + i] = g.game_stats[i];
+        std::memcpy(r.data() + 0x134, g.game_name.data(), std::min<std::size_t>(64, g.game_name.size()));
+        put_i32(r, 0x174, g.rules_set);
+        put_i32(r, 0x178, g.generic_fields[0]);
+        put_i32(r, 0x17c, g.generic_fields[1]);
+        put_i32(r, 0x180, g.generic_fields[2]);
+        put_i32(r, 0x184, g.world_status);
+        put_i32(r, 0x188, g.game_host_type ? g.game_host_type : 3);
     } else {
         const ServerGame& g = it->second;
         put_i32(r, kStatusOffset, status::Success);
@@ -3368,7 +3639,7 @@ void OmegaServer::on_buddy_list(Conn& c, std::span<const std::uint8_t> req) {
             if (const Account* a = accounts_.find(id)) list.push_back(a);
     if (list.empty()) {
         auto r = response(req, msize::GetBuddyListExtraInfoResponse);
-        put_i32(r, kStatusOffset, c.account_id ? status::NoResult : status::WMError);
+        put_i32(r, kStatusOffset, c.account_id ? (c.game_id == "rcuya" ? kMediusNoResult : status::NoResult) : status::WMError);
         r[0xcc] = 1;
         send(c.id, mid::GetBuddyListExtraInfoResponse, r);
         return;
@@ -3380,8 +3651,10 @@ void OmegaServer::on_buddy_list(Conn& c, std::span<const std::uint8_t> req) {
         put_str(r, 0x20, 32, list[i]->name);
         if (const Conn* o = conn_of_account(list[i]->id)) {
             put_i32(r, 0x40, o->world_id ? 3 : 2);
-            put_i32(r, 0x44, 1);  // omega_server's one lobby channel
-            put_str(r, 0x4c, 64, config_.server_name);
+            const std::uint32_t ch_id = channel_of(*o);
+            const auto ch_it = ch_id ? channels_.find(ch_id) : channels_.end();
+            put_i32(r, 0x44, static_cast<std::int32_t>(ch_id ? ch_id : 1));
+            put_str(r, 0x4c, 64, ch_it != channels_.end() ? ch_it->second.name : config_.server_name);
             if (o->world_id) {
                 put_i32(r, 0x48, static_cast<std::int32_t>(o->world_id));
                 if (const auto g = games_.find(o->world_id); g != games_.end()) put_str(r, 0x8c, 64, g->second.game_name);
@@ -3562,10 +3835,11 @@ void OmegaServer::on_clan_get(Conn& c, std::span<const std::uint8_t> req) {
     const auto* clan = c.account_id ? social_.clan(static_cast<std::uint32_t>(get_i32(req, 0x2c))) : nullptr;
     put_i32(r, kStatusOffset, !c.account_id ? status::WMError : clan ? status::Success : status::ClanNotFound);
     if (clan) {
-        put_i32(r, 0x1c, 10683);
+        put_i32(r, 0x1c, c.app_id ? c.app_id : 10683);
         put_str(r, 0x20, 32, clan->name);
         put_i32(r, 0x40, static_cast<std::int32_t>(clan->leader));
         if (const auto* leader = accounts_.find(clan->leader)) put_str(r, 0x44, 32, leader->name);
+        std::copy(clan->stats.begin(), clan->stats.end(), r.begin() + 0x64);
     }
     send(c.id, mid::GetClanByIDResponse, r);
 }
@@ -3578,6 +3852,7 @@ void OmegaServer::on_clan_get_by_name(Conn& c, std::span<const std::uint8_t> req
         put_i32(r, 0x1c, static_cast<std::int32_t>(clan->id));
         put_i32(r, 0x20, static_cast<std::int32_t>(clan->leader));
         if (const auto* leader = accounts_.find(clan->leader)) put_str(r, 0x24, 32, leader->name);
+        std::copy(clan->stats.begin(), clan->stats.end(), r.begin() + 0x44);
     }
     send(c.id, mid::GetClanByNameResponse, r);
 }
@@ -3604,9 +3879,11 @@ void OmegaServer::on_clan_members(Conn& c, std::span<const std::uint8_t> req) {
             std::copy(stats->blob.begin(), stats->blob.end(), r.begin() + 0x40);
         if (const auto* member = conn_of_account(members[i]->id)) {
             put_i32(r, 0x140, member->world_id ? 3 : 2);
-            put_i32(r, 0x144, 1);
+            const std::uint32_t ch_id = channel_of(*member);
+            const auto ch_it = ch_id ? channels_.find(ch_id) : channels_.end();
+            put_i32(r, 0x144, static_cast<std::int32_t>(ch_id ? ch_id : 1));
             put_i32(r, 0x148, static_cast<std::int32_t>(member->world_id));
-            put_str(r, 0x14c, 64, config_.server_name);
+            put_str(r, 0x14c, 64, ch_it != channels_.end() ? ch_it->second.name : config_.server_name);
             if (const auto game = games_.find(member->world_id); game != games_.end())
                 put_str(r, 0x18c, 64, game->second.game_name);
         }
@@ -3729,10 +4006,11 @@ void OmegaServer::on_clan_get_mine(Conn& c, std::span<const std::uint8_t> req) {
     put_i32(r, kStatusOffset, !c.account_id ? status::WMError : clan ? status::Success : 1);
     if (clan) {
         put_i32(r, 0x1c, static_cast<std::int32_t>(clan->id));
-        put_i32(r, 0x20, 10683);
+        put_i32(r, 0x20, c.app_id ? c.app_id : 10683);
         put_str(r, 0x24, 32, clan->name);
         put_i32(r, 0x44, static_cast<std::int32_t>(clan->leader));
         if (const auto* leader = accounts_.find(clan->leader)) put_str(r, 0x48, 32, leader->name);
+        std::copy(clan->stats.begin(), clan->stats.end(), r.begin() + 0x68);
     }
     r[0x16c] = 1;
     send(c.id, mid::GetMyClansResponse, r);
@@ -4105,15 +4383,25 @@ std::vector<OmegaServer::AdminSessionView> OmegaServer::admin_sessions() const {
     return out;
 }
 
-bool OmegaServer::accept_original_client(std::uint32_t conn, std::int32_t app_id, std::string note) {
+bool OmegaServer::accept_original_client(std::uint32_t conn, std::int32_t app_id, std::string note,
+                                         std::string_view connect_session_key) {
     const auto it = conns_.find(conn);
     if (it == conns_.end() || it->second.kind != ClientKind::Original || it->second.closing) return false;
     Conn& c = it->second;
     c.note = std::move(note);
     c.app_id = app_id;
-    // The RT listener serves the Omega Strain wire protocol, even if a different module is marked online in admin.
     c.game_id = app_id == games::kRcuyaNtscAppId || app_id == games::kRcuyaPalAppId ? "rcuya" : game_id_for_app(app_id);
-    if (c.game_id == "sfos") return true;
+    if (c.game_id == "sfos" || c.game_id == "rcuya") {
+        if (c.game_id == "rcuya") {
+            ensure_default_uya_channels();
+            if (!connect_session_key.empty() && !c.account_id) {
+                std::vector<std::uint8_t> synth(kSessionKeyOffset + kSessionKeyLength, 0);
+                put_str(synth, kSessionKeyOffset, kSessionKeyLength, connect_session_key);
+                resume_original(c, synth, kSessionKeyOffset);
+            }
+        }
+        return true;
+    }
     log("conn " + std::to_string(conn) + ": no original-client protocol handler for " + c.game_id +
         " (application ID " + std::to_string(app_id) + ")");
     c.closing = true;
@@ -5688,7 +5976,9 @@ void OmegaServer::notify_discord_game_created(const ServerGame& g) {
     if (!discord_notify_ || gid.empty()) return;
     const auto urls = discord_webhooks_for_module(gid);
     if (urls.empty()) return;
-    const std::string payload = build_discord_game_payload(g, false);
+    const std::string payload = (gid == "rcuya")
+        ? build_uya_discord_game_payload(uya_match_from_game(g), false)
+        : build_discord_game_payload(g, false);
     for (const auto& url : urls)
         discord_notify_(g.world_id, DiscordAction::Create, url, payload);
 }
@@ -5698,7 +5988,9 @@ void OmegaServer::notify_discord_game_updated(const ServerGame& g) {
     if (!discord_notify_ || gid.empty()) return;
     const auto urls = discord_webhooks_for_module(gid);
     if (urls.empty()) return;
-    const std::string payload = build_discord_game_payload(g, false);
+    const std::string payload = (gid == "rcuya")
+        ? build_uya_discord_game_payload(uya_match_from_game(g), false)
+        : build_discord_game_payload(g, false);
     for (const auto& url : urls)
         discord_notify_(g.world_id, DiscordAction::Update, url, payload);
 }
@@ -5708,7 +6000,9 @@ void OmegaServer::notify_discord_game_ended(const ServerGame& g, std::uint64_t d
     if (!discord_notify_ || gid.empty()) return;
     const auto urls = discord_webhooks_for_module(gid);
     if (urls.empty()) return;
-    const std::string payload = build_discord_game_payload(g, true, duration_seconds, why);
+    const std::string payload = (gid == "rcuya")
+        ? build_uya_discord_game_payload(uya_match_from_game(g), true, duration_seconds, why)
+        : build_discord_game_payload(g, true, duration_seconds, why);
     for (const auto& url : urls)
         discord_notify_(g.world_id, DiscordAction::End, url, payload);
 }
@@ -5717,7 +6011,7 @@ bool OmegaServer::set_account_staff_role(std::string_view name, std::string_view
                                          std::string_view who, std::string& error) {
     const auto* target = accounts_.find(name);
     if (!target) { error = "No such account."; return false; }
-    if (role == "game_moderator" ? (game.empty() || game == "rcuya" || !find_game_module(game)) :
+    if (role == "game_moderator" ? (game.empty() || !find_game_module(game)) :
         (role != "player" && role != "moderator" && role != "admin")) {
         error = "Select a supported role and game module.";
         return false;
@@ -6281,6 +6575,987 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         return "unknown or incomplete command '" + cmd + "' (try help)";
     }
     return out.str();
+}
+
+// ---- Native UYA (10684 NTSC-U/C, 10683 PAL) Medius 1.50 handlers ------------------------------------------------
+
+void OmegaServer::ensure_default_uya_channels() {
+    bool has_limbo = false;
+    std::uint32_t city_mask = 0;
+    for (const auto& [cid, ch] : channels_) {
+        (void)cid;
+        if (game_id_for_app(ch.app_id) != "rcuya") continue;
+        if (ch.generic_field_1 == 6) has_limbo = true;
+        else if (ch.generic_field_1 == 1) city_mask |= ch.generic_field_2;
+    }
+    if (!has_limbo && channels_.size() < kMaxChannels) {
+        ServerChannel ch;
+        ch.id = next_channel_++;
+        ch.name = "HR00000001";
+        ch.app_id = games::kRcuyaNtscAppId;
+        ch.max_players = 224;
+        ch.generic_field_1 = 6;
+        ch.generic_field_level = 0x20;
+        channels_[ch.id] = ch;
+    }
+    for (int i = 0; i < 5 && channels_.size() < kMaxChannels; ++i) {
+        const std::uint32_t bit = 1u << i;
+        if (city_mask & bit) continue;
+        ServerChannel ch;
+        ch.id = next_channel_++;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "CY00000000-%02d", i);
+        ch.name = buf;
+        ch.app_id = games::kRcuyaNtscAppId;
+        ch.max_players = 64;
+        ch.generic_field_1 = 1;
+        ch.generic_field_2 = bit;
+        ch.generic_field_level = 3;
+        channels_[ch.id] = ch;
+    }
+}
+
+void OmegaServer::set_uya_policy(std::string usage_policy, std::vector<std::string> announcements,
+                                 std::string_view who) {
+    config_.uya_usage_policy = std::move(usage_policy);
+    config_.uya_announcements = std::move(announcements);
+    save_policy();
+    log("admin " + std::string(who) + ": updated UYA EULA and announcements");
+}
+
+UyaMatchState OmegaServer::uya_match_from_game(const ServerGame& g) const {
+    static constexpr const char* kUyaMapNames[] = {
+        "Unknown Map", "Bakisi Isles", "Hoven Gorge", "Outpost X12", "Korgon Outpost", "Metropolis",
+        "Blackwater City", "Command Center", "Blackwater Docks", "Aquatos Sewers", "Marcadia Palace"
+    };
+    static constexpr const char* kUyaWeaponNames[8] = {
+        "Gravity Bomb", "Blitz Cannon", "Flux Rifle", "Mini Rocket Tube",
+        "Lava Gun", "Morph-O-Ray", "Mines", "Holoshield"
+    };
+    UyaMatchState m;
+    m.world_id = g.world_id;
+    std::string clean_name(g.game_name.c_str());
+    if (clean_name.size() > 18) clean_name.resize(18);
+    while (!clean_name.empty() && (clean_name.back() == ' ' || clean_name.back() == '\0' || clean_name.back() == '\t'))
+        clean_name.pop_back();
+    if (clean_name.empty()) clean_name = "UYA Match";
+    m.name = clean_name;
+    m.region = (g.app_id == games::kRcuyaPalAppId) ? "PAL" : "NTSC-U/C";
+    const std::int32_t loc = (g.generic_fields[0] >= 40 && g.generic_fields[0] <= 44)
+                           ? g.generic_fields[0]
+                           : ((g.location_id >= 40 && g.location_id <= 44) ? g.location_id : 40);
+    m.city = location_name(loc);
+    const auto gf3 = static_cast<std::uint32_t>(g.generic_fields[2]);
+    const bool has_packed_name = (gf3 == 0 && g.game_name.size() >= 0x1a &&
+                                  static_cast<std::uint8_t>(g.game_name[0x16]) >= 1 &&
+                                  static_cast<std::uint8_t>(g.game_name[0x16]) <= 10);
+    const int map_idx = has_packed_name ? static_cast<int>(static_cast<std::uint8_t>(g.game_name[0x16]))
+                                        : static_cast<int>((gf3 >> 3) & 0xFu);
+    m.map = (map_idx >= 1 && map_idx <= 10) ? kUyaMapNames[map_idx] : "Bakisi Isles";
+    const int mode_idx = has_packed_name ? static_cast<int>(static_cast<std::uint8_t>(g.game_name[0x17]))
+                                         : static_cast<int>((gf3 >> 11) & 0x3u);
+    const bool teams = has_packed_name ? (g.game_name[0x18] != 0) : (((gf3 >> 18) & 1u) != 0);
+    m.mode = (mode_idx == 0) ? "Siege"
+           : (mode_idx == 1) ? "Capture the Flag"
+           : (mode_idx == 2) ? (teams ? "Team Deathmatch" : "Deathmatch")
+           : (mode_idx == 3) ? "Team Deathmatch"
+                             : "Siege";
+    const int time_mins = has_packed_name ? static_cast<int>(static_cast<std::uint8_t>(g.game_name[0x19]))
+                                          : static_cast<int>(gf3 & 0x7u) * 5;
+    const int frag_limit = static_cast<int>((gf3 >> 19) & 0x7u) * 5;
+    const int cap_limit = static_cast<int>((gf3 >> 23) & 0xFu);
+    const bool vehicles = ((gf3 >> 13) & 1u) == 0;
+    const bool friendly_fire = ((gf3 >> 14) & 1u) != 0;
+    const bool nodes = ((gf3 >> 28) & 1u) != 0;
+    const bool base_defenses = ((gf3 >> 29) & 1u) != 0;
+    const bool chargeboots = ((gf3 >> 30) & 1u) != 0;
+    const bool unlimited_ammo = ((gf3 >> 31) & 1u) != 0;
+    m.time_limit = time_mins > 0 ? std::to_string(time_mins) + " min" : "No limit";
+    m.score_limit = (mode_idx == 2) ? (frag_limit > 0 ? std::to_string(frag_limit) + " Kills" : "No limit")
+                  : (mode_idx == 1) ? (cap_limit > 0 ? std::to_string(cap_limit) + " Caps" : "No limit")
+                                    : "Base Destroyed";
+    m.vehicles = vehicles ? "Enabled" : "Disabled";
+    m.friendly_fire = friendly_fire ? "On" : "Off";
+    m.nodes = nodes ? "On" : "Off";
+    m.base_defenses = base_defenses ? "On" : "Off";
+    m.unlimited_ammo = unlimited_ammo ? "On" : "Off";
+    m.spawn_weapons = chargeboots ? "Chargeboots" : "Standard";
+    const int wmask = g.skill_level & 0xFF;
+    if (wmask == 0) {
+        m.weapons = "All 8 Enabled";
+    } else {
+        std::string wlist;
+        for (int i = 0; i < 8; ++i) {
+            if (((wmask >> i) & 1) == 0) {
+                if (!wlist.empty()) wlist += ", ";
+                wlist += kUyaWeaponNames[i];
+            }
+        }
+        m.weapons = wlist.empty() ? "None" : wlist;
+    }
+    std::string rules;
+    auto add_rule = [&](std::string_view part) {
+        if (!rules.empty()) rules += ", ";
+        rules += part;
+    };
+    if (g.rules_set == 1) add_rule("Clan");
+    else if (g.rules_set == 2) add_rule("Clan Challenge");
+    add_rule(m.time_limit);
+    if (mode_idx == 2 && frag_limit > 0) add_rule(std::to_string(frag_limit) + " kills");
+    else if (mode_idx == 1 && cap_limit > 0) add_rule(std::to_string(cap_limit) + " caps");
+    if (vehicles) add_rule("Vehicles");
+    if (friendly_fire) add_rule("Friendly Fire");
+    if (mode_idx == 0) {
+        if (nodes) add_rule("Nodes");
+        if (base_defenses) add_rule("Base Defenses");
+    }
+    if (unlimited_ammo) add_rule("Unlimited Ammo");
+    m.rules = std::move(rules);
+
+    const int pcount = std::max<int>(static_cast<int>(g.players.size()),
+                                     g.world_report ? g.world_report->player_count : 0);
+    m.player_count = static_cast<std::uint64_t>(std::max(1, pcount));
+    m.max_players = static_cast<std::uint64_t>(std::max(1, g.max_players));
+    m.password = !g.password.empty();
+    m.status = (g.in_progress || g.world_status == kWorldActive) ? "in_progress"
+             : (static_cast<int>(m.player_count) >= g.max_players) ? "full"
+                                                                   : "open";
+    const std::uint64_t now = clock_ ? clock_() : 0;
+    m.age_s = (now > g.created && g.created > 0) ? (now - g.created) : 0;
+    if (const Account* ha = accounts_.find(g.host_account)) m.host = ha->name;
+    else if (!g.players.empty()) {
+        if (const Account* fa = accounts_.find(g.players.front())) m.host = fa->name;
+    }
+    for (std::uint32_t pid : g.players) {
+        const Account* acc = accounts_.find(pid);
+        if (!acc) continue;
+        std::string plat = "PS2";
+        if (const auto hw = account_hw_os_.find(pid); hw != account_hw_os_.end()) {
+            if (hw->second == "pcsx2") plat = "PCSX2";
+            else if (hw->second == "ps3") plat = "PS3";
+        }
+        std::string disp_name = acc->name;
+        if (const auto* clan = social_.clan_for(pid); clan && !clan->name.empty()) {
+            const std::string tag = clan->name.substr(0, std::min<std::size_t>(clan->name.size(), 4));
+            disp_name = "[" + tag + "] " + disp_name;
+        }
+        m.players.push_back({std::move(disp_name), std::move(plat)});
+    }
+    return m;
+}
+
+std::vector<UyaMatchState> OmegaServer::uya_live_matches() const {
+    std::vector<UyaMatchState> out;
+    for (const auto& [wid, g] : games_) {
+        if (g.world_status != kWorldClosed && game_id_for_app(g.app_id) == "rcuya")
+            out.push_back(uya_match_from_game(g));
+    }
+    return out;
+}
+
+void OmegaServer::on_set_lobby_world_filter(Conn& c, std::span<const std::uint8_t> req, std::uint16_t resp_type) {
+    LobbyWorldFilter lf;
+    lf.mask1 = static_cast<std::uint32_t>(get_i32(req, 0x18));
+    lf.mask2 = static_cast<std::uint32_t>(get_i32(req, 0x1c));
+    lf.mask3 = static_cast<std::uint32_t>(get_i32(req, 0x20));
+    lf.mask4 = static_cast<std::uint32_t>(get_i32(req, 0x24));
+    lf.filter_type = get_i32(req, 0x28);
+    lf.mask_level = get_i32(req, 0x2c);
+    const bool is_clear = (lf.filter_type == 0 &&
+                           lf.mask1 == 0xFFFFFFFFu && lf.mask2 == 0xFFFFFFFFu &&
+                           lf.mask3 == 0xFFFFFFFFu && lf.mask4 == 0xFFFFFFFFu);
+    lf.active = !is_clear;
+    c.lobby_filter = lf;
+    if (c.account_id != 0) account_lobby_filter_[c.account_id] = lf;
+    auto r = response(req, 0x34);
+    put_i32(r, 0x18, status::Success);
+    put_i32(r, 0x1c, static_cast<std::int32_t>(lf.mask1));
+    put_i32(r, 0x20, static_cast<std::int32_t>(lf.mask2));
+    put_i32(r, 0x24, static_cast<std::int32_t>(lf.mask3));
+    put_i32(r, 0x28, static_cast<std::int32_t>(lf.mask4));
+    put_i32(r, 0x2c, lf.filter_type);
+    put_i32(r, 0x30, lf.mask_level);
+    send(c.id, resp_type, r);
+}
+
+void OmegaServer::on_channel_list_extra_info(Conn& c, std::span<const std::uint8_t> req) {
+    ensure_default_uya_channels();
+    LobbyWorldFilter lf = c.lobby_filter;
+    if (!lf.active && c.account_id != 0) {
+        if (const auto it = account_lobby_filter_.find(c.account_id); it != account_lobby_filter_.end())
+            lf = it->second;
+    }
+    std::vector<const ServerChannel*> rows;
+    for (const auto& [id, ch] : channels_) {
+        if (game_id_for_app(ch.app_id) != c.game_id) continue;
+        if (c.game_id == "rcuya" && ch.generic_field_1 == 0) continue;
+        if (lf.active) {
+            if (lf.filter_type == 1) {  // MediusLobbyFilterTypeEquals
+                if (ch.generic_field_1 != lf.mask1 || ch.generic_field_2 != lf.mask2 ||
+                    ch.generic_field_3 != lf.mask3 || ch.generic_field_4 != lf.mask4)
+                    continue;
+            } else {
+                if ((lf.mask1 && (ch.generic_field_1 & lf.mask1) == 0) ||
+                    (lf.mask2 && (ch.generic_field_2 & lf.mask2) == 0) ||
+                    (lf.mask3 && (ch.generic_field_3 & lf.mask3) == 0) ||
+                    (lf.mask4 && (ch.generic_field_4 & lf.mask4) == 0))
+                    continue;
+            }
+        }
+        rows.push_back(&ch);
+    }
+    if (rows.empty()) {
+        auto r = response(req, 0x80);
+        put_i32(r, kStatusOffset, kMediusNoResult);
+        r[0x7c] = 1;
+        send(c.id, mid::ChannelListExtraInfoResponse, r);
+        return;
+    }
+    auto put_u16_le = [](std::span<std::uint8_t> s, std::size_t off, std::uint16_t v) {
+        s[off] = static_cast<std::uint8_t>(v & 0xff);
+        s[off + 1] = static_cast<std::uint8_t>((v >> 8) & 0xff);
+    };
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const ServerChannel& ch = *rows[i];
+        auto r = response(req, 0x80);
+        put_i32(r, 0x18, status::Success);
+        put_i32(r, 0x1c, static_cast<std::int32_t>(ch.id));
+        put_u16_le(r, 0x20, static_cast<std::uint16_t>(channel_member_count(ch.id)));
+        put_u16_le(r, 0x22, static_cast<std::uint16_t>(ch.max_players > 0 ? ch.max_players : 224));
+        put_i32(r, 0x24, ch.password.empty() ? 0 : 1);
+        put_i32(r, 0x28, static_cast<std::int32_t>(ch.generic_field_1));
+        put_i32(r, 0x2c, static_cast<std::int32_t>(ch.generic_field_2));
+        put_i32(r, 0x30, static_cast<std::int32_t>(ch.generic_field_3));
+        put_i32(r, 0x34, static_cast<std::int32_t>(ch.generic_field_4));
+        put_i32(r, 0x38, ch.generic_field_level);
+        put_str(r, 0x3c, 64, ch.name);
+        r[0x7c] = (i + 1 == rows.size()) ? 1 : 0;
+        send(c.id, mid::ChannelListExtraInfoResponse, r);
+    }
+    if (c.kind == ClientKind::Original && !c.hw_probed) send_ps2_hardware_probe(c);
+}
+
+void OmegaServer::on_channel_list(Conn& c, std::span<const std::uint8_t> req) {
+    std::vector<const ServerChannel*> rows;
+    for (const auto& [id, ch] : channels_) {
+        if (game_id_for_app(ch.app_id) == c.game_id) rows.push_back(&ch);
+    }
+    if (rows.empty()) {
+        auto r = response(req, 0x68);
+        put_i32(r, kStatusOffset, kMediusNoResult);
+        r[0x64] = 1;
+        send(c.id, mid::ChannelListResponse, r);
+        return;
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        auto r = response(req, 0x68);
+        put_i32(r, 0x18, status::Success);
+        put_i32(r, 0x1c, static_cast<std::int32_t>(rows[i]->id));
+        put_str(r, 0x20, 64, rows[i]->name);
+        put_i32(r, 0x60, static_cast<std::int32_t>(channel_member_count(rows[i]->id)));
+        r[0x64] = (i + 1 == rows.size()) ? 1 : 0;
+        send(c.id, mid::ChannelListResponse, r);
+    }
+}
+
+void OmegaServer::on_create_game_uya(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, msize::CreateGameResponse);
+    if (!c.account_id) {
+        put_i32(r, kStatusOffset, status::WMError);
+        send(c.id, mid::CreateGameResponse0, r);
+        return;
+    }
+    const std::int32_t req_app = get_i32(req, 0x28);
+    const std::string gid = game_id_for_app(req_app != 0 ? req_app : c.app_id);
+    if (const auto* gm = find_game_module(gid); gm && gm->status != "online" && !c.admin && !c.moderator) {
+        put_i32(r, kStatusOffset, status::RequestDenied);
+        send(c.id, mid::CreateGameResponse0, r);
+        server_message(c, notice::Info, gm->name + " is currently under maintenance.");
+        return;
+    }
+    leave_world(c);
+    ServerGame g;
+    g.world_id = next_world_++;
+    g.location_id = location_of(c);
+    g.app_id = req_app != 0 ? req_app : (c.app_id ? c.app_id : games::kRcuyaNtscAppId);
+    g.min_players = get_i32(req, 0x2c);
+    g.max_players = std::clamp(get_i32(req, 0x30), 1, 8);
+    g.game_level = get_i32(req, 0x34);
+    if (req.size() >= 0x38 + 64)
+        g.game_name.assign(reinterpret_cast<const char*>(req.data() + 0x38), 64);
+    else
+        g.game_name = get_str(req, 0x38, 64);
+    g.password = get_str(req, 0x78, 32);
+    g.spectator_password = get_str(req, 0x98, 32);
+    g.skill_level = get_i32(req, 0xb8);
+    g.rules_set = get_i32(req, 0xbc);
+    g.generic_fields[0] = get_i32(req, 0xc0);
+    g.generic_fields[1] = get_i32(req, 0xc4);
+    g.generic_fields[2] = get_i32(req, 0xc8);
+    g.game_host_type = get_i32(req, 0xcc);
+    if (g.game_host_type == 0) g.game_host_type = 3;
+    g.attributes = get_i32(req, 0xd0);
+    g.host_conn = c.id;
+    g.host_account = c.account_id;
+    g.host_ip = c.peer_ip;
+    g.host_port = config_.uya_dme_port ? config_.uya_dme_port : 10073;
+    g.players.push_back(c.account_id);
+    g.player_slots[0] = c.account_id;
+    g.created = clock_ ? clock_() : 0;
+    g.game_stats.assign(256, 0);
+    c.world_id = g.world_id;
+    games_[g.world_id] = g;
+    enter_world_stats(games_[g.world_id], c);
+    put_i32(r, kStatusOffset, status::Success);
+    put_i32(r, 0x1c, static_cast<std::int32_t>(g.world_id));
+    send(c.id, mid::CreateGameResponse0, r);
+    log("game (UYA) " + std::to_string(g.world_id) + " created by " + c.name + ": '" + g.game_name + "'");
+    broadcast_roster();
+    notify_discord_game_created(games_[g.world_id]);
+}
+
+void OmegaServer::on_game_list_extra_info(Conn& c, std::span<const std::uint8_t> req) {
+    std::vector<const ServerGame*> open;
+    for (const auto& [id, g] : games_) {
+        if (g.world_status == kWorldClosed || g.players.empty()) continue;
+        if (game_id_for_app(g.app_id) != c.game_id) continue;
+        open.push_back(&g);
+    }
+    if (open.empty()) {
+        auto r = response(req, 0x190);
+        put_i32(r, kStatusOffset, kMediusNoResult);
+        r[0x18c] = 1;
+        send(c.id, mid::GameListExtraInfoResponse0, r);
+        return;
+    }
+    auto put_u16_le = [](std::span<std::uint8_t> s, std::size_t off, std::uint16_t v) {
+        s[off] = static_cast<std::uint8_t>(v & 0xff);
+        s[off + 1] = static_cast<std::uint8_t>((v >> 8) & 0xff);
+    };
+    for (std::size_t i = 0; i < open.size(); ++i) {
+        const ServerGame& g = *open[i];
+        auto r = response(req, 0x190);
+        put_i32(r, 0x18, status::Success);
+        put_i32(r, 0x1c, static_cast<std::int32_t>(g.world_id));
+        const int pcount = std::max<int>(1, static_cast<int>(g.players.size()));
+        put_u16_le(r, 0x20, static_cast<std::uint16_t>(pcount));
+        put_u16_le(r, 0x22, static_cast<std::uint16_t>(g.min_players > 0 ? g.min_players : 1));
+        put_u16_le(r, 0x24, static_cast<std::uint16_t>(g.max_players));
+        put_i32(r, 0x28, g.game_level);
+        put_i32(r, 0x2c, g.skill_level);
+        put_i32(r, 0x30, g.rules_set);
+        put_i32(r, 0x34, g.generic_fields[0]);
+        put_i32(r, 0x38, g.generic_fields[1]);
+        put_i32(r, 0x3c, g.generic_fields[2]);
+        put_i32(r, 0x40, g.password.empty() ? 0 : 1);
+        put_i32(r, 0x44, g.world_status);
+        put_i32(r, 0x48, g.game_host_type ? g.game_host_type : 3);
+        std::memcpy(r.data() + 0x4c, g.game_name.data(), std::min<std::size_t>(64, g.game_name.size()));
+        for (std::size_t k = 0; k < g.game_stats.size() && k < 0x100; ++k) r[0x8c + k] = g.game_stats[k];
+        r[0x18c] = (i + 1 == open.size()) ? 1 : 0;
+        send(c.id, mid::GameListExtraInfoResponse0, r);
+    }
+}
+
+void OmegaServer::on_game_world_player_list(Conn& c, std::span<const std::uint8_t> req) {
+    const auto world = static_cast<std::uint32_t>(get_i32(req, 0x28));
+    const auto it = games_.find(world);
+    std::vector<const Account*> list;
+    if (it != games_.end()) {
+        for (std::uint32_t pid : it->second.players) {
+            if (const Account* a = accounts_.find(pid)) list.push_back(a);
+        }
+    }
+    if (list.empty()) {
+        auto r = response(req, 0x148);
+        put_i32(r, kStatusOffset, kMediusNoResult);
+        r[0x144] = 1;
+        send(c.id, mid::GameWorldPlayerListResponse, r);
+        return;
+    }
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        auto r = response(req, 0x148);
+        put_i32(r, 0x18, status::Success);
+        put_i32(r, 0x1c, static_cast<std::int32_t>(list[i]->id));
+        put_str(r, 0x20, 32, list[i]->name);
+        if (const AccountStatsRecord* s = stats_.find(list[i]->id))
+            std::copy(s->blob.begin(), s->blob.end(), r.begin() + 0x40);
+        put_i32(r, 0x140, 1);  // Ethernet
+        r[0x144] = (i + 1 == list.size()) ? 1 : 0;
+        send(c.id, mid::GameWorldPlayerListResponse, r);
+    }
+}
+
+void OmegaServer::on_lobby_world_player_list(Conn& c, std::span<const std::uint8_t> req) {
+    const auto room = static_cast<std::uint32_t>(get_i32(req, 0x28));
+    std::vector<const Conn*> list;
+    for (const auto& [id, other] : conns_) {
+        if (!other.closing && other.account_id && (room == 0 || channel_of(other) == room))
+            list.push_back(&other);
+    }
+    if (list.empty()) {
+        auto r = response(req, 0x14c);
+        put_i32(r, kStatusOffset, kMediusNoResult);
+        r[0x148] = 1;
+        send(c.id, mid::LobbyWorldPlayerListResponse, r);
+        return;
+    }
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        auto r = response(req, 0x14c);
+        put_i32(r, 0x18, status::Success);
+        put_i32(r, 0x1c, list[i]->world_id ? 3 : 2);
+        put_i32(r, 0x20, static_cast<std::int32_t>(list[i]->account_id));
+        put_str(r, 0x24, 32, list[i]->name);
+        if (const AccountStatsRecord* s = stats_.find(list[i]->account_id))
+            std::copy(s->blob.begin(), s->blob.end(), r.begin() + 0x44);
+        put_i32(r, 0x144, 1);
+        r[0x148] = (i + 1 == list.size()) ? 1 : 0;
+        send(c.id, mid::LobbyWorldPlayerListResponse, r);
+    }
+}
+
+void OmegaServer::on_end_game_report(Conn& c, std::span<const std::uint8_t> req) {
+    const auto world = static_cast<std::uint32_t>(get_i32(req, 0x14));
+    if (world != 0 && games_.count(world)) {
+        close_world(world, "end game report");
+        broadcast_roster();
+    } else if (c.world_id != 0) {
+        leave_world(c);
+        broadcast_roster();
+    }
+}
+
+void OmegaServer::on_player_info(Conn& c, std::span<const std::uint8_t> req) {
+    const std::int32_t raw_id = get_i32(req, 0x28);
+    auto r = response(req, 0x14c);
+    if (!c.account_id) {
+        put_i32(r, kStatusOffset, status::WMError);
+        send(c.id, mid::PlayerInfoResponse, r);
+        return;
+    }
+    if (raw_id < 0) {
+        put_i32(r, kStatusOffset, status::Success);
+        put_i32(r, 0x3c, c.app_id ? c.app_id : games::kRcuyaNtscAppId);
+        put_i32(r, 0x40, 0);  // MediusPlayerDisconnected
+        put_i32(r, 0x44, 1);  // Ethernet
+        send(c.id, mid::PlayerInfoResponse, r);
+        return;
+    }
+    const auto id = static_cast<std::uint32_t>(raw_id);
+    const Account* a = accounts_.find(id);
+    if (!a) {
+        put_i32(r, kStatusOffset, status::AccountNotFound);
+    } else {
+        put_i32(r, kStatusOffset, status::Success);
+        put_str(r, 0x1c, 32, a->name);
+        put_i32(r, 0x3c, c.app_id ? c.app_id : games::kRcuyaNtscAppId);
+        const Conn* o = conn_of_account(id);
+        put_i32(r, 0x40, o ? (o->world_id ? 3 : 2) : 0);
+        put_i32(r, 0x44, 1);
+        if (const AccountStatsRecord* s = stats_.find(id))
+            std::copy(s->blob.begin(), s->blob.end(), r.begin() + 0x48);
+    }
+    send(c.id, mid::PlayerInfoResponse, r);
+}
+
+void OmegaServer::on_find_player(Conn& c, std::span<const std::uint8_t> req) {
+    const std::int32_t search_type = get_i32(req, 0x28);
+    const auto target_id = static_cast<std::uint32_t>(get_i32(req, 0x2c));
+    const std::string target_name = get_str(req, 0x30, 32);
+    const Account* a = nullptr;
+    if (c.account_id) {
+        a = (search_type == 0) ? accounts_.find(target_id) : accounts_.find(target_name);
+    }
+    auto r = response(req, 0x70);
+    const Conn* o = a ? conn_of_account(a->id) : nullptr;
+    if (!c.account_id) {
+        put_i32(r, kStatusOffset, status::WMError);
+    } else if (!a || !o) {
+        put_i32(r, kStatusOffset, status::AccountNotFound);
+    } else {
+        put_i32(r, 0x18, status::Success);
+        put_i32(r, 0x1c, o->app_id ? o->app_id : games::kRcuyaNtscAppId);
+        put_str(r, 0x20, 32, o->world_id ? "UYA Game" : "UYA Lobby");
+        put_i32(r, 0x40, o->world_id ? 1 : 0);  // ApplicationType: 1 = Game, 0 = LobbyChatChannel
+        put_i32(r, 0x44, static_cast<std::int32_t>(o->world_id ? o->world_id : channel_of(*o)));
+        put_i32(r, 0x48, static_cast<std::int32_t>(a->id));
+        put_str(r, 0x4c, 32, a->name);
+    }
+    r[0x6c] = 1;
+    send(c.id, mid::FindPlayerResponse, r);
+}
+
+void OmegaServer::on_buddy_add_direct(Conn& c, std::span<const std::uint8_t> req) {
+    const auto target = static_cast<std::uint32_t>(get_i32(req, 0x28));
+    auto r = response(req, 0x1c);
+    std::int32_t code = status::Success;
+    if (!c.account_id) code = status::WMError;
+    else if (!accounts_.find(target) || target == c.account_id) code = status::AccountNotFound;
+    else {
+        social_.add_contacts(c.account_id, target);
+        save_social();
+    }
+    put_i32(r, kStatusOffset, code);
+    send(c.id, mid::AddToBuddyListResponse, r);
+}
+
+void OmegaServer::on_buddy_list_basic(Conn& c, std::span<const std::uint8_t> req) {
+    std::vector<const Account*> list;
+    if (c.account_id) {
+        for (std::uint32_t id : social_.contacts(c.account_id))
+            if (const Account* a = accounts_.find(id)) list.push_back(a);
+    }
+    if (list.empty()) {
+        auto r = response(req, 0x48);
+        put_i32(r, kStatusOffset, c.account_id ? kMediusNoResult : status::WMError);
+        r[0x44] = 1;
+        send(c.id, mid::GetBuddyListResponse, r);
+        return;
+    }
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        auto r = response(req, 0x48);
+        put_i32(r, 0x18, status::Success);
+        put_i32(r, 0x1c, static_cast<std::int32_t>(list[i]->id));
+        put_str(r, 0x20, 32, list[i]->name);
+        const Conn* o = conn_of_account(list[i]->id);
+        put_i32(r, 0x40, o ? (o->world_id ? 3 : 2) : 0);
+        r[0x44] = (i + 1 == list.size()) ? 1 : 0;
+        send(c.id, mid::GetBuddyListResponse, r);
+    }
+}
+
+void OmegaServer::on_ignore_list(Conn& c, std::span<const std::uint8_t> req) {
+    std::vector<const Account*> list;
+    if (c.account_id) {
+        for (std::uint32_t id : social_.ignored(c.account_id))
+            if (const Account* a = accounts_.find(id)) list.push_back(a);
+    }
+    if (list.empty()) {
+        auto r = response(req, 0x48);
+        put_i32(r, kStatusOffset, c.account_id ? kMediusNoResult : status::WMError);
+        r[0x44] = 1;
+        send(c.id, mid::GetIgnoreListResponse, r);
+        return;
+    }
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        auto r = response(req, 0x48);
+        put_i32(r, 0x18, status::Success);
+        put_i32(r, 0x1c, static_cast<std::int32_t>(list[i]->id));
+        put_str(r, 0x20, 32, list[i]->name);
+        const Conn* o = conn_of_account(list[i]->id);
+        put_i32(r, 0x40, o ? (o->world_id ? 3 : 2) : 0);
+        r[0x44] = (i + 1 == list.size()) ? 1 : 0;
+        send(c.id, mid::GetIgnoreListResponse, r);
+    }
+}
+
+void OmegaServer::on_ignore_add(Conn& c, std::span<const std::uint8_t> req) {
+    const auto target = static_cast<std::uint32_t>(get_i32(req, 0x28));
+    auto r = response(req, 0x1c);
+    std::int32_t code = status::Success;
+    if (!c.account_id) code = status::WMError;
+    else if (!accounts_.find(target) || target == c.account_id) code = status::AccountNotFound;
+    else if (social_.add_ignore(c.account_id, target)) save_social();
+    put_i32(r, kStatusOffset, code);
+    send(c.id, mid::AddToIgnoreListResponse, r);
+}
+
+void OmegaServer::on_ignore_remove(Conn& c, std::span<const std::uint8_t> req) {
+    const auto target = static_cast<std::uint32_t>(get_i32(req, 0x28));
+    auto r = response(req, 0x1c);
+    std::int32_t code = status::Success;
+    if (!c.account_id) code = status::WMError;
+    else if (social_.remove_ignore(c.account_id, target)) save_social();
+    put_i32(r, kStatusOffset, code);
+    send(c.id, mid::RemoveFromIgnoreListResponse, r);
+}
+
+void OmegaServer::on_clear_game_list_filter(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    put_i32(r, kStatusOffset, status::Success);
+    send(c.id, mid::ClearGameListFilterResponse, r);
+}
+
+void OmegaServer::on_get_game_list_filter(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x30);
+    put_i32(r, kStatusOffset, kMediusNoResult);
+    r[0x2c] = 1;
+    send(c.id, mid::GetGameListFilterResponse0, r);
+}
+
+void OmegaServer::on_get_world_security_level(Conn& c, std::span<const std::uint8_t> req) {
+    const auto world_id = static_cast<std::uint32_t>(get_i32(req, 0x28));
+    const std::int32_t app_type = get_i32(req, 0x2c);
+    bool has_pass = false;
+    if (const auto git = games_.find(world_id); git != games_.end()) has_pass = !git->second.password.empty();
+    else if (const auto cit = channels_.find(world_id); cit != channels_.end()) has_pass = !cit->second.password.empty();
+    auto r = response(req, 0x28);
+    put_i32(r, 0x18, status::Success);
+    put_i32(r, 0x1c, static_cast<std::int32_t>(world_id));
+    put_i32(r, 0x20, app_type);
+    put_i32(r, 0x24, has_pass ? 1 : 0);
+    send(c.id, mid::GetWorldSecurityLevelResponse, r);
+}
+
+void OmegaServer::on_chat_toggle(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    put_i32(r, kStatusOffset, status::Success);
+    send(c.id, mid::ChatToggleResponse, r);
+}
+
+void OmegaServer::on_binary_message(Conn& c, std::span<const std::uint8_t> req) {
+    if (!c.account_id) return;
+    const std::int32_t msg_type = get_i32(req, 0x28);
+    const std::int32_t target_id = get_i32(req, 0x2c);
+    const std::int32_t msg_size = std::clamp(get_i32(req, 0x30), 0, 384);
+    std::vector<std::uint8_t> fwd(0x1b0, 0);
+    put_str(fwd, 0, kMessageIdLength, get_str(req, 0, kMessageIdLength));
+    put_i32(fwd, 0x18, msg_type);
+    put_i32(fwd, 0x1c, static_cast<std::int32_t>(c.account_id));
+    put_i32(fwd, 0x20, msg_size);
+    const std::size_t copy_len = std::min<std::size_t>(static_cast<std::size_t>(msg_size),
+                                                       req.size() > 0x34 ? req.size() - 0x34 : 0);
+    if (copy_len > 0) std::copy_n(req.begin() + 0x34, copy_len, fwd.begin() + 0x24);
+    const std::uint32_t room = channel_of(c);
+    for (const auto& [id, other] : conns_) {
+        if (other.closing || !other.account_id || id == c.id) continue;
+        const bool match = (msg_type != 0 && target_id > 0)
+            ? (static_cast<std::int32_t>(other.account_id) == target_id)
+            : ((c.world_id != 0 && other.world_id == c.world_id) || (room != 0 && channel_of(other) == room));
+        if (match) send(id, mid::BinaryFwdMessage, fwd);
+    }
+}
+
+void OmegaServer::on_generic_chat_message(Conn& c, std::span<const std::uint8_t> req) {
+    on_chat(c, req);
+}
+
+void OmegaServer::on_generic_chat_set_filter(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x2c);
+    put_i32(r, 0x18, status::Success);
+    if (req.size() >= 0x34) std::copy_n(req.begin() + 0x18, 0x10, r.begin() + 0x1c);
+    send(c.id, mid::GenericChatSetFilterResponse, r);
+}
+
+void OmegaServer::on_update_ladder_stats_wide(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    if (!c.account_id) {
+        put_i32(r, kStatusOffset, status::WMError);
+        send(c.id, mid::UpdateLadderStatsWideResponse, r);
+        return;
+    }
+    const std::int32_t ladder_type = get_i32(req, 0x18);
+    StatsStore::UyaWideStats w{};
+    for (std::size_t i = 0; i < 100 && 0x1c + i * 4 + 4 <= req.size(); ++i)
+        w[i] = get_i32(req, 0x1c + i * 4);
+    if (ladder_type == 1) {
+        if (const auto* clan = social_.clan_for(c.account_id)) {
+            stats_.update_uya_clan_wide(clan->id, w);
+            mark_stats_dirty();
+        }
+    } else {
+        if (w[0] < 40 || w[0] > 44) w[0] = (c.location_id >= 40 && c.location_id <= 44) ? c.location_id : 40;
+        c.location_id = w[0];
+        account_location_[c.account_id] = w[0];
+        stats_.update_uya_wide(c.account_id, w);
+        mark_stats_dirty();
+    }
+    put_i32(r, kStatusOffset, status::Success);
+    send(c.id, mid::UpdateLadderStatsWideResponse, r);
+}
+
+void OmegaServer::on_get_ladder_stats_wide(Conn& c, std::span<const std::uint8_t> req) {
+    const std::int32_t target_id = get_i32(req, 0x18);
+    const std::int32_t ladder_type = get_i32(req, 0x1c);
+    auto r = response(req, 0x1b0);
+    put_i32(r, 0x18, status::Success);
+    put_i32(r, 0x1c, target_id);
+    StatsStore::UyaWideStats w{};
+    if (ladder_type == 1) {
+        if (target_id > 0) {
+            if (const auto* found = stats_.find_uya_clan_wide(static_cast<std::uint32_t>(target_id))) w = *found;
+        }
+    } else {
+        const auto uid = static_cast<std::uint32_t>(target_id > 0 ? target_id : static_cast<std::int32_t>(c.account_id));
+        if (const auto* found = stats_.find_uya_wide(uid)) w = *found;
+        if (w[0] < 40 || w[0] > 44) w[0] = 40;
+        const auto* clan = uid ? social_.clan_for(uid) : nullptr;
+        w[12] = clan ? static_cast<std::int32_t>(clan->id) : -1;
+        w[65] = w[12];
+    }
+    for (std::size_t i = 0; i < 100; ++i) put_i32(r, 0x20 + i * 4, w[i]);
+    send(c.id, mid::GetLadderStatsWideResponse, r);
+}
+
+void OmegaServer::on_ladder_list_extra_info(Conn& c, std::span<const std::uint8_t> req) {
+    const int stat_idx = std::clamp(get_i32(req, 0x18), 0, 99);
+    const bool descending = get_i32(req, 0x1c) != 0;
+    const int start_pos = std::max(1, get_i32(req, 0x20));
+    const int page_size = std::clamp(get_i32(req, 0x24), 1, 64);
+    struct Entry {
+        const Account* acc = nullptr;
+        std::int32_t val = 0;
+    };
+    std::vector<Entry> ranked;
+    for (const auto& acc : accounts_.accounts()) {
+        if ((acc.game_id.empty() ? "sfos" : acc.game_id) != "rcuya") continue;
+        const auto* w = stats_.find_uya_wide(acc.id);
+        ranked.push_back({&acc, w ? (*w)[static_cast<std::size_t>(stat_idx)] : 0});
+    }
+    std::sort(ranked.begin(), ranked.end(), [&](const Entry& a, const Entry& b) {
+        if (a.val != b.val) return descending ? (a.val > b.val) : (a.val < b.val);
+        return a.acc->id < b.acc->id;
+    });
+    const std::size_t begin = static_cast<std::size_t>(start_pos - 1);
+    if (begin >= ranked.size()) {
+        auto r = response(req, 0x1d8);
+        put_i32(r, 0x18, kMediusNoResult);
+        r[0x1d4] = 1;
+        send(c.id, mid::LadderListExtraInfoResponse, r);
+        return;
+    }
+    const std::size_t end = std::min(ranked.size(), begin + static_cast<std::size_t>(page_size));
+    for (std::size_t i = begin; i < end; ++i) {
+        const Account& a = *ranked[i].acc;
+        auto r = response(req, 0x1d8);
+        put_i32(r, 0x18, status::Success);
+        put_i32(r, 0x1c, static_cast<std::int32_t>(i + 1));
+        put_i32(r, 0x20, ranked[i].val);
+        put_i32(r, 0x24, static_cast<std::int32_t>(a.id));
+        put_str(r, 0x28, 32, a.name);
+        if (const AccountStatsRecord* s = stats_.find(a.id))
+            std::copy(s->blob.begin(), s->blob.end(), r.begin() + 0x48);
+        if (const Conn* o = conn_of_account(a.id)) {
+            put_i32(r, 0x148, o->world_id ? 3 : 2);
+            const std::uint32_t ch_id = channel_of(*o);
+            const auto ch_it = ch_id ? channels_.find(ch_id) : channels_.end();
+            put_i32(r, 0x14c, static_cast<std::int32_t>(ch_id ? ch_id : 1));
+            put_i32(r, 0x150, static_cast<std::int32_t>(o->world_id));
+            put_str(r, 0x154, 64, ch_it != channels_.end() ? ch_it->second.name : config_.server_name);
+            if (const auto git = games_.find(o->world_id); git != games_.end())
+                put_str(r, 0x194, 64, git->second.game_name);
+        }
+        r[0x1d4] = (i + 1 == end) ? 1 : 0;
+        send(c.id, mid::LadderListExtraInfoResponse, r);
+    }
+}
+
+void OmegaServer::on_ladder_position_extra_info(Conn& c, std::span<const std::uint8_t> req) {
+    const auto target_id = static_cast<std::uint32_t>(get_i32(req, 0x18));
+    const int stat_idx = std::clamp(get_i32(req, 0x1c), 0, 99);
+    const bool descending = get_i32(req, 0x20) != 0;
+    struct Entry {
+        std::uint32_t id = 0;
+        std::int32_t val = 0;
+    };
+    std::vector<Entry> ranked;
+    for (const auto& acc : accounts_.accounts()) {
+        if ((acc.game_id.empty() ? "sfos" : acc.game_id) != "rcuya") continue;
+        const auto* w = stats_.find_uya_wide(acc.id);
+        ranked.push_back({acc.id, w ? (*w)[static_cast<std::size_t>(stat_idx)] : 0});
+    }
+    std::sort(ranked.begin(), ranked.end(), [&](const Entry& a, const Entry& b) {
+        if (a.val != b.val) return descending ? (a.val > b.val) : (a.val < b.val);
+        return a.id < b.id;
+    });
+    std::uint32_t pos = 1;
+    for (std::size_t i = 0; i < ranked.size(); ++i) {
+        if (ranked[i].id == target_id) {
+            pos = static_cast<std::uint32_t>(i + 1);
+            break;
+        }
+    }
+    auto r = response(req, 0x24);
+    put_i32(r, 0x18, status::Success);
+    put_i32(r, 0x1c, static_cast<std::int32_t>(pos));
+    put_i32(r, 0x20, static_cast<std::int32_t>(std::max<std::size_t>(1, ranked.size())));
+    send(c.id, mid::LadderPositionExtraInfoResponse, r);
+}
+
+void OmegaServer::on_get_total_rankings(Conn& c, std::span<const std::uint8_t> req) {
+    std::size_t count = 0;
+    for (const auto& acc : accounts_.accounts()) {
+        if ((acc.game_id.empty() ? "sfos" : acc.game_id) == "rcuya") ++count;
+    }
+    auto r = response(req, 0x20);
+    put_i32(r, 0x18, status::Success);
+    put_i32(r, 0x1c, static_cast<std::int32_t>(std::max<std::size_t>(1, count)));
+    send(c.id, mid::GetTotalRankingsResponse, r);
+}
+
+void OmegaServer::on_clan_ladder_list(Conn& c, std::span<const std::uint8_t> req) {
+    const int stat_idx = std::clamp(get_i32(req, 0x18), 0, 99);
+    const bool descending = get_i32(req, 0x1c) != 0;
+    const int start_pos = std::max(1, get_i32(req, 0x20));
+    const int page_size = std::clamp(get_i32(req, 0x24), 1, 64);
+    struct Entry {
+        const SocialStore::Clan* clan = nullptr;
+        std::int32_t val = 0;
+    };
+    std::vector<Entry> ranked;
+    for (const auto& [cid, cl] : social_.clans()) {
+        const auto* w = stats_.find_uya_clan_wide(cid);
+        ranked.push_back({&cl, w ? (*w)[static_cast<std::size_t>(stat_idx)] : 0});
+    }
+    std::sort(ranked.begin(), ranked.end(), [&](const Entry& a, const Entry& b) {
+        if (a.val != b.val) return descending ? (a.val > b.val) : (a.val < b.val);
+        return a.clan->id < b.clan->id;
+    });
+    const std::size_t begin = static_cast<std::size_t>(start_pos - 1);
+    if (begin >= ranked.size()) {
+        auto r = response(req, 0x48);
+        put_i32(r, 0x40, kMediusNoResult);
+        r[0x44] = 1;
+        send(c.id, mid::ClanLadderListResponse, r);
+        return;
+    }
+    const std::size_t end = std::min(ranked.size(), begin + static_cast<std::size_t>(page_size));
+    for (std::size_t i = begin; i < end; ++i) {
+        auto r = response(req, 0x48);
+        put_i32(r, 0x18, static_cast<std::int32_t>(ranked[i].clan->id));
+        put_str(r, 0x1c, 32, ranked[i].clan->name);
+        put_i32(r, 0x3c, static_cast<std::int32_t>(i + 1));
+        put_i32(r, 0x40, status::Success);
+        r[0x44] = (i + 1 == end) ? 1 : 0;
+        send(c.id, mid::ClanLadderListResponse, r);
+    }
+}
+
+void OmegaServer::on_clan_ladder_position(Conn& c, std::span<const std::uint8_t> req) {
+    const auto clan_id = static_cast<std::uint32_t>(get_i32(req, 0x18));
+    const int stat_idx = std::clamp(get_i32(req, 0x1c), 0, 99);
+    const bool descending = get_i32(req, 0x20) != 0;
+    struct Entry {
+        std::uint32_t id = 0;
+        std::int32_t val = 0;
+    };
+    std::vector<Entry> ranked;
+    for (const auto& [cid, cl] : social_.clans()) {
+        const auto* w = stats_.find_uya_clan_wide(cid);
+        ranked.push_back({cid, w ? (*w)[static_cast<std::size_t>(stat_idx)] : 0});
+    }
+    std::sort(ranked.begin(), ranked.end(), [&](const Entry& a, const Entry& b) {
+        if (a.val != b.val) return descending ? (a.val > b.val) : (a.val < b.val);
+        return a.id < b.id;
+    });
+    std::uint32_t pos = 1;
+    for (std::size_t i = 0; i < ranked.size(); ++i) {
+        if (ranked[i].id == clan_id) {
+            pos = static_cast<std::uint32_t>(i + 1);
+            break;
+        }
+    }
+    auto r = response(req, 0x24);
+    put_i32(r, 0x18, status::Success);
+    put_i32(r, 0x1c, static_cast<std::int32_t>(pos));
+    put_i32(r, 0x20, static_cast<std::int32_t>(std::max<std::size_t>(1, ranked.size())));
+    send(c.id, mid::ClanLadderPositionResponse, r);
+}
+
+void OmegaServer::on_clan_transfer_leadership(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    const auto new_leader = static_cast<std::uint32_t>(get_i32(req, 0x28));
+    const std::int32_t code = c.account_id ? social_.transfer_clan_leadership(c.account_id, new_leader) : status::WMError;
+    if (code == status::Success) save_social();
+    put_i32(r, kStatusOffset, code);
+    send(c.id, mid::TransferClanLeadershipResponse, r);
+}
+
+void OmegaServer::on_clan_update_stats(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    const auto clan_id = static_cast<std::uint32_t>(get_i32(req, 0x28));
+    const std::int32_t code = c.account_id ? social_.set_clan_stats(c.account_id, clan_id, req.subspan(0x2c, 256))
+                                           : status::WMError;
+    if (code == status::Success) save_social();
+    put_i32(r, kStatusOffset, code);
+    send(c.id, mid::UpdateClanStatsResponse, r);
+}
+
+void OmegaServer::on_clan_modify_message(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    const std::int32_t code = c.account_id ? social_.set_clan_message(c.account_id, get_str(req, 0x2c, 200))
+                                           : status::WMError;
+    if (code == status::Success) save_social();
+    put_i32(r, kStatusOffset, code);
+    send(c.id, mid::ModifyClanMessageResponse, r);
+}
+
+void OmegaServer::on_clan_invitations_sent(Conn& c, std::span<const std::uint8_t> req) {
+    const auto list = c.account_id ? social_.clan_invitations_sent(c.account_id)
+                                   : std::vector<SocialStore::ClanInvitation>{};
+    if (list.empty()) {
+        auto r = response(req, 0x114);
+        put_i32(r, kStatusOffset, c.account_id ? kMediusNoResult : status::WMError);
+        r[0x110] = 1;
+        send(c.id, mid::GetClanInvitationsSentResponse, r);
+        return;
+    }
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        auto r = response(req, 0x114);
+        put_i32(r, 0x18, status::Success);
+        put_i32(r, 0x1c, static_cast<std::int32_t>(list[i].account));
+        if (const Account* a = accounts_.find(list[i].account)) put_str(r, 0x20, 32, a->name);
+        put_str(r, 0x40, 200, list[i].message);
+        put_i32(r, 0x108, 0);
+        put_i32(r, 0x10c, static_cast<std::int32_t>(list[i].id));
+        r[0x110] = (i + 1 == list.size()) ? 1 : 0;
+        send(c.id, mid::GetClanInvitationsSentResponse, r);
+    }
+}
+
+void OmegaServer::on_clan_revoke_invitation(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    const auto target = static_cast<std::uint32_t>(get_i32(req, 0x28));
+    const std::int32_t code = c.account_id ? social_.revoke_clan_invitation(c.account_id, target) : status::WMError;
+    if (code == status::Success) save_social();
+    put_i32(r, kStatusOffset, code);
+    send(c.id, mid::RevokeClanInvitationResponse, r);
+}
+
+void OmegaServer::on_clan_request_challenge(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    put_i32(r, kStatusOffset, status::Success);
+    send(c.id, mid::RequestClanTeamChallengeResponse, r);
+}
+
+void OmegaServer::on_clan_get_challenges(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c4);
+    put_i32(r, kStatusOffset, kMediusNoResult);
+    r[0x1bc] = 1;
+    send(c.id, mid::GetClanTeamChallengesResponse, r);
+}
+
+void OmegaServer::on_clan_respond_challenge(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    put_i32(r, kStatusOffset, status::Success);
+    send(c.id, mid::RespondToClanTeamChallengeResponse, r);
+}
+
+void OmegaServer::on_clan_revoke_challenge(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    put_i32(r, kStatusOffset, status::Success);
+    send(c.id, mid::RevokeClanTeamChallengeResponse, r);
+}
+
+void OmegaServer::on_clan_challenge_history(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x28);
+    put_i32(r, kStatusOffset, kMediusNoResult);
+    r[0x24] = 1;
+    send(c.id, mid::GetClanTeamChallengeHistoryResponse, r);
+}
+
+void OmegaServer::on_account_delete(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, 0x1c);
+    put_i32(r, kStatusOffset, status::Success);
+    send(c.id, mid::AccountDeleteResponse, r);
+}
+
+void OmegaServer::on_file_op(Conn& c, std::uint16_t resp_type, std::span<const std::uint8_t> req) {
+    const std::size_t sz = (resp_type == mid::FileDownloadResponse) ? 0x144 : 0x1c;
+    auto r = response(req, sz);
+    put_i32(r, kStatusOffset, status::Success);
+    if (resp_type == mid::FileDownloadResponse) put_i32(r, 0x13c, 3);  // MediusXferStatus: Completed
+    send(c.id, resp_type, r);
 }
 
 }  // namespace omega::online
