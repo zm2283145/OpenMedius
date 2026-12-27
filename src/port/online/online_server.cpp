@@ -985,6 +985,27 @@ std::map<std::string, std::string> parse_server_config(std::string_view text, Se
                 if (end == std::string::npos) break;
                 p = end + 1;
             }
+        } else if (key == "sfos_region_port_ports") {
+            cfg.sfos_region_port_ports.clear();
+            std::size_t p = 0;
+            while (p < value.size()) {
+                const std::size_t end = value.find_first_of(",; \t", p);
+                const std::string tok = value.substr(p, end == std::string::npos ? std::string::npos : end - p);
+                if (!tok.empty()) {
+                    const std::size_t colon = tok.find(':');
+                    if (colon == std::string::npos || colon == 0 || colon + 1 >= tok.size()) throw bad();
+                    const std::string s_rid = tok.substr(0, colon);
+                    const std::string s_port = tok.substr(colon + 1);
+                    char* e1 = nullptr;
+                    char* e2 = nullptr;
+                    const long rid = std::strtol(s_rid.c_str(), &e1, 10);
+                    const long rport = std::strtol(s_port.c_str(), &e2, 10);
+                    if (*e1 || *e2 || rid < 1 || rid > 7 || rport < 1 || rport > 65535) throw bad();
+                    cfg.sfos_region_port_ports[static_cast<std::int32_t>(rid)] = static_cast<std::uint16_t>(rport);
+                }
+                if (end == std::string::npos) break;
+                p = end + 1;
+            }
         } else if (key == "handoff_file") {
             cfg.handoff_path = value;
         } else if (key == "relay_idle") {
@@ -1604,7 +1625,8 @@ void OmegaServer::on_disconnect(std::uint32_t conn) {
         const std::uint64_t now = clock_ ? clock_() : 0;
         std::erase_if(resumable_, [&](const auto& kv) { return kv.second.until <= now; });
         resumable_[it->second.session_key] = {it->second.account_id, now + 120, it->second.banned_login,
-                                              it->second.ban_until, it->second.ban_reason, it->second.app_id};
+                                              it->second.ban_until, it->second.ban_reason, it->second.app_id,
+                                              it->second.kind};
     }
     if (!it->second.mgcl_key.empty()) {
         // 134on4 batch 3: the host's MGCL connection is the game's server side; without it the game cannot be joined.
@@ -1855,7 +1877,7 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     if (!resumable_.contains(key)) load_handoff_sessions(now);
     if (resumable_.empty()) return false;
     const auto it = resumable_.find(key);
-    if (it == resumable_.end() || it->second.until <= now) return false;
+    if (it == resumable_.end() || it->second.until <= now || it->second.kind != c.kind) return false;
     const Resumable res = it->second;
     const Account* a = accounts_.find(res.account);
     resumable_.erase(it);
@@ -2310,6 +2332,15 @@ std::uint16_t OmegaServer::sfos_region_worker_port(std::int32_t location_id) con
     return 0;
 }
 
+std::uint16_t OmegaServer::sfos_region_worker_port(std::int32_t location_id, ClientKind kind) const {
+    if (kind == ClientKind::Original) return sfos_region_worker_port(location_id);
+    const auto it = config_.sfos_region_port_ports.find(location_id);
+    const std::uint16_t self_port = config_.port_public ? config_.port_public : config_.port;
+    if (it != config_.sfos_region_port_ports.end() && it->second != 0 && it->second != self_port)
+        return it->second;
+    return 0;
+}
+
 std::pair<std::size_t, std::size_t> OmegaServer::sfos_region_worker_counts(std::int32_t location_id) const {
     if (config_.handoff_path.empty() || sfos_region_worker_port(location_id) == 0) return {0, 0};
     std::ifstream in(config_.handoff_path + ".region." + std::to_string(location_id), std::ios::binary);
@@ -2398,7 +2429,8 @@ void OmegaServer::write_handoff_file(std::uint64_t now) {
         for (const auto& [k, v] : handoff_logins_) {
             out << "L\t" << k << '\t' << v.account << '\t' << v.location_id << '\t' << v.app_id << '\t'
                 << v.until << '\t' << (v.banned_login ? 1 : 0) << '\t' << v.ban_until << '\t' << v.hw_os << '\t'
-                << v.ban_reason << '\t' << v.channel_id << '\t' << v.channel_name << '\n';
+                << v.ban_reason << '\t' << v.channel_id << '\t' << v.channel_name << '\t'
+                << (v.kind == ClientKind::Port ? 1 : 0) << '\n';
         }
         for (const auto& [k, v] : handoff_mgcl_) {
             out << "M\t" << k << '\t' << v.location << '\t' << v.app_id << '\t' << v.host_port << '\t'
@@ -2436,6 +2468,7 @@ void OmegaServer::save_handoff_login(const Conn& c) {
         c.ban_reason,
         ch_id,
         std::move(ch_name),
+        c.kind,
     };
     write_handoff_file(now);
 }
@@ -2483,8 +2516,11 @@ void OmegaServer::load_handoff_sessions(std::uint64_t now) {
             const auto ban_until = static_cast<std::uint64_t>(std::strtoull(cols[7].c_str(), nullptr, 10));
             const std::string& hw_os = cols[8];
             const std::string& ban_reason = cols[9];
+            const ClientKind res_kind =
+                (cols.size() >= 13 && std::strtol(cols[12].c_str(), nullptr, 10) == 1) ? ClientKind::Port
+                                                                                        : ClientKind::Original;
             if (!account || until <= now) continue;
-            resumable_[key] = Resumable{account, until, banned, ban_until, ban_reason, app_id};
+            resumable_[key] = Resumable{account, until, banned, ban_until, ban_reason, app_id, res_kind};
             if (loc >= kLocationUsa && loc <= kLocationExperimental) account_location_[account] = loc;
             if (!hw_os.empty()) account_hw_os_[account] = hw_os;
             if (cols.size() >= 12) {
@@ -2897,9 +2933,9 @@ void OmegaServer::on_join_channel(Conn& c, std::span<const std::uint8_t> req) {
             }
         }
         std::uint16_t ch_port = lobby_port(config_, c.kind);
-        if (c.kind == ClientKind::Original && c.game_id == "sfos") {
+        if (c.retail_flow() && c.game_id == "sfos") {
             const std::int32_t loc = c.location_id ? c.location_id : kLocationUsa;
-            if (const std::uint16_t worker_port = sfos_region_worker_port(loc); worker_port != 0) {
+            if (const std::uint16_t worker_port = sfos_region_worker_port(loc, c.kind); worker_port != 0) {
                 ch_port = worker_port;
                 consumed_handoffs_.erase(c.session_key);
                 save_handoff_login(c);
@@ -3462,9 +3498,9 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
         }
     }
     std::uint16_t mls_port = lobby_port(config_, c.kind);
-    if (c.kind == ClientKind::Original && conn_gid == "sfos") {
+    if (c.retail_flow() && conn_gid == "sfos") {
         const std::int32_t loc = c.location_id ? c.location_id : kLocationUsa;
-        if (const std::uint16_t worker_port = sfos_region_worker_port(loc); worker_port != 0) {
+        if (const std::uint16_t worker_port = sfos_region_worker_port(loc, c.kind); worker_port != 0) {
             mls_port = worker_port;
             save_handoff_login(c);
         }

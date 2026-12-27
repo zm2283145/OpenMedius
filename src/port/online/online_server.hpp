@@ -254,6 +254,8 @@ struct ServerConfig {
     // When a region maps to a worker port != original_port, AccountLoginResponse and MgclAuthenticationResponse
     // hand the client's ConnectInfo off to that worker process and persist session state in handoff_path.
     std::map<std::int32_t, std::uint16_t> sfos_region_ports;
+    // Per-region SFOS worker TCP ports for native port clients (region_id 1..7 -> worker port or port_public, e.g. 7:10084).
+    std::map<std::int32_t, std::uint16_t> sfos_region_port_ports;
     std::string handoff_path = "omega_handoff.txt";
     std::string sfos_funtuna_elf_path = "FunTuna-Fork_Installer.ELF";
     static std::vector<GameModuleConfig> default_game_modules();
@@ -424,6 +426,7 @@ public:
     std::set<std::string> sfos_region_fixes_for(std::int32_t location_id) const;
     std::string set_sfos_region_fix(std::int32_t location_id, std::string_view fix_id, bool enabled, std::string_view who);
     std::uint16_t sfos_region_worker_port(std::int32_t location_id) const;
+    std::uint16_t sfos_region_worker_port(std::int32_t location_id, ClientKind kind) const;
     std::pair<std::size_t, std::size_t> sfos_region_worker_counts(std::int32_t location_id) const;
     std::string manage_sfos_region(std::int32_t location_id, std::string_view op, std::string_view who);
 
@@ -1046,6 +1049,7 @@ private:
         std::uint64_t ban_until = 0;
         std::string ban_reason;
         std::int32_t app_id = 0;
+        ClientKind kind = ClientKind::Original;
     };
     std::map<std::string, Resumable> resumable_;
     struct HandoffLogin {
@@ -1059,6 +1063,7 @@ private:
         std::string ban_reason;
         std::uint32_t channel_id = 0;
         std::string channel_name;
+        ClientKind kind = ClientKind::Original;
     };
     struct HandoffMgcl {
         std::int32_t location = 0;

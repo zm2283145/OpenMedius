@@ -3512,6 +3512,75 @@ void test_port_retail_flow() {
     require(h.begin(30).size() == 16, "the older port client's 27 still starts a session");
 }
 
+void test_port_region_routing() {
+    const auto handoff = std::filesystem::temp_directory_path() / "openmedius_port_region_handoff.txt";
+    std::filesystem::remove(handoff);
+    ServerConfig main_cfg;
+    main_cfg.original_port = 10075;
+    main_cfg.port = 10080;
+    main_cfg.public_ip = "10.0.0.5";
+    main_cfg.handoff_path = handoff.string();
+    main_cfg.sfos_region_ports[7] = 10078;
+    main_cfg.sfos_region_port_ports[7] = 10084;
+
+    ServerConfig worker_cfg;
+    worker_cfg.original_port = 10078;
+    worker_cfg.port = 10084;
+    worker_cfg.public_ip = "10.0.0.5";
+    worker_cfg.handoff_path = handoff.string();
+    worker_cfg.sfos_region_ports[1] = 10075;
+    worker_cfg.sfos_region_port_ports[1] = 10080;
+
+    Harness main_h(main_cfg);
+    Harness worker_h(worker_cfg);
+
+    // Retail-flow port logs in with location 7 (EXPERIMENTAL): AccountLoginResponse hands it off to port 10084.
+    main_h.connect(1, Platform::Pc, 0);
+    main_h.inbox[1].clear();
+    std::vector<std::uint8_t> sb = original_request(0x1c, "1", "");
+    put_i32(sb, 0x18, 1);
+    main_h.send(1, mid::MediusSessionBegin, sb);
+    const std::string key = get_str(main_h.take_one(1, mid::MediusSessionBeginResponse).body, 0x1c, 17);
+    main_h.send(1, mid::GetPolicy, original_request(0x2c, "USAGE", key));
+    main_h.take(1, mid::GetPolicyResponse);
+    std::vector<std::uint8_t> reg = original_request(0x6c, "1", key), in = original_request(0x66, "1", key);
+    put_str(reg, 0x2c, 32, "PortExp");
+    put_str(reg, 0x4c, 32, "pw");
+    main_h.send(1, mid::AccountRegistration, reg);
+    main_h.take_one(1, mid::AccountRegistrationResponse);
+    std::vector<std::uint8_t> loc = original_request(0x2c, "1", key);
+    put_i32(loc, 0x28, 7);
+    main_h.send(1, mid::PickLocation, loc);
+    main_h.take_one(1, mid::PickLocationResponse);
+    put_str(in, 0x26, 32, "PortExp");
+    put_str(in, 0x46, 32, "pw");
+    main_h.send(1, mid::AccountLogin, in);
+    const Frame login_ans = main_h.take_one(1, mid::AccountLoginResponse);
+    require(get_i32(login_ans.body, 0x18) == 0 && get_i32(login_ans.body, 0x40) == 10084,
+            "port in region 7 is routed to the worker port 10084 on login");
+    main_h.server.on_disconnect(1);
+
+    // Sync accounts to worker so resume_original finds account_id, then ensure an Original conn cannot hijack a Port handoff.
+    worker_h.accounts = main_h.accounts;
+    worker_h.connect_original(2);
+    std::vector<std::uint8_t> state(0x18, 0);
+    put_str(state, 0, 17, key);
+    put_i32(state, 0x14, 1);
+    worker_h.send(2, mid::UpdateUserState, state);
+    require(worker_h.server.players().empty(), "an original PS2 connection cannot resume a Port handoff");
+
+    // A Port connection on the worker resumes the handoff cleanly as ClientKind::Port without PS2 patches.
+    worker_h.connect(3, Platform::Pc, 0);
+    worker_h.inbox[3].clear();
+    worker_h.send(3, mid::UpdateUserState, state);
+    const auto players = worker_h.server.players();
+    require(players.size() == 1 && players[0].name == "PortExp" && players[0].kind == ClientKind::Port &&
+                players[0].platform == Platform::Pc,
+            "port resumes on worker 10084 via handoff as ClientKind::Port");
+
+    std::filesystem::remove(handoff);
+}
+
 // Encrypted port logins: the listener behind a TLS front takes the player's address from the PROXY line, and nothing else.
 void test_port_behind_tls() {
     require(TcpServer::proxy_source("PROXY TCP4 203.0.113.7 127.0.0.1 5555 10080") == 0xCB007107u, "the PROXY line's source");
@@ -5473,6 +5542,7 @@ void test_online_server() {
     test_dns_responder();
     test_original_connect_flow();
     test_port_retail_flow();
+    test_port_region_routing();
     test_port_behind_tls();
     test_port_listener_default();
     test_original_channels();
