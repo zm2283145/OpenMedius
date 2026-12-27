@@ -3370,6 +3370,57 @@ void test_port_retail_flow() {
     const std::string original = original_login(h, 3, "RealPs2", &ps2);
     require(read_connect_info(ps2.body, 0x28).port == 10075 && logged("login: RealPs2 (id 3, ps2)"), "a PS2 stays a PS2");
     require(joined_port(3, original) == 10075, "a PS2 that joins it comes back to its own listener");
+    // A port hosts through MGCL, as the original does, on the port listener; another port and a PS2 join its game.
+    h.connect(13, Platform::Pc, 0);
+    h.inbox[13].clear();
+    std::vector<std::uint8_t> begin(0x38, 0);
+    put_str(begin, 0, 21, "1");
+    put_i32(begin, 0x20, 2);
+    h.send(13, mid::MgclSessionBeginRequest, begin);
+    const std::string mgcl = get_str(h.take_one(13, mid::MgclSessionBeginResponse).body, 0x90, 17);
+    std::vector<std::uint8_t> auth(0x4c, 0);
+    put_str(auth, 0, 21, "1");
+    put_i32(auth, 0x1c, 1);
+    put_str(auth, 0x20, 16, "127.0.0.1");
+    put_i32(auth, 0x30, 3658);
+    h.send(13, mid::MgclAuthenticationRequest, auth);
+    const Frame authenticated = h.take_one(13, mid::MgclAuthenticationResponse);
+    require(authenticated.body[0x15] == 0 && read_connect_info(authenticated.body, 0x18).port == 10080,
+            "a port's MGCL comes back to the port listener");
+    h.server.on_disconnect(13);
+    h.connect(14, Platform::Pc, 0);
+    h.inbox[14].clear();
+    std::vector<std::uint8_t> report(0x20, 0);
+    put_str(report, 0, 17, mgcl);
+    h.send(14, mid::MgclServerReport, report);
+    const auto create = [&](const std::string& name) {
+        std::vector<std::uint8_t> game(msize::MgclCreateGameOnMeRequest, 0);
+        put_str(game, 0, 21, "1");
+        put_str(game, 0x15, 64, name);
+        put_i32(game, 0x17c, 4);
+        h.send(14, mid::MgclCreateGameOnMeRequest, game);
+        return h.take_one(14, mid::MgclCreateGameOnMeResponse).body;
+    };
+    require(static_cast<std::int8_t>(create("PortPc\t4\t2\t0\t999")[0x15]) < 0, "a port hosts only for an account that is logged in");
+    require(static_cast<std::int8_t>(create("RealPs2\t4\t2\t0\t3")[0x15]) < 0, "a port does not host in a PS2's name");
+    const auto created = create("PortPc\t4\t2\t0\t1");
+    const std::int32_t world = get_i32(created, 0x18);
+    require(created[0x15] == 0 && world > 0, "a port's game is created on its host");
+    const auto join_game = [&](std::uint32_t c, const std::string& key) {
+        std::vector<std::uint8_t> join = original_request(msize::JoinGame, "1", key);
+        put_i32(join, 0x28, world);
+        put_i32(join, 0x50, 2);
+        h.send(c, mid::JoinGame, join);
+        const Frame ask = h.take_one(14, mid::MgclJoinGameRequest);
+        std::vector<std::uint8_t> yes(msize::MgclJoinGameResponse, 0);
+        put_str(yes, 0, 21, get_str(ask.body, 0, 21));
+        h.send(14, mid::MgclJoinGameResponse, yes);
+        const Frame answer = h.take_one(c, mid::JoinGameResponse);
+        return get_i32(answer.body, 0x18) == 0 && get_i32(answer.body, 0x20) == 2 && get_i32(answer.body, 0x24) == 1 &&
+               get_i32(answer.body, 0x3c) == 2 && get_i32(answer.body, 0x38) == 3658 && get_i32(answer.body, 0x50) == 3658;
+    };
+    require(join_game(12, vita) && join_game(3, original),
+            "a port and a PS2 both get a port host's two addresses (ConnectInfo type 2), after it said yes");
     // A port's key does not open a PS2's session, nor the other way round.
     h.server.on_disconnect(11);
     h.connect_original(20);

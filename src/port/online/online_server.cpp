@@ -1405,7 +1405,8 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     }
     // 134on4 batch 3: the MGCL messages (class 3) of an original game host (ONLINE.md §8.7).
     if (frame.type >= mid::kMgclBase && frame.type < mid::kMgclBase + mid::kMgclCount) {
-        if (c.kind == ClientKind::Original) on_mgcl(c, frame);
+        // A native port that runs the original flow hosts through MGCL as well, on its own listener.
+        if (c.kind == ClientKind::Original || c.helloed) on_mgcl(c, frame);
         return;
     }
     if (frame.type == rt::CheatQuery) {
@@ -2179,7 +2180,7 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
             std::to_string(b.size()) + " < " + std::to_string(need) + ")");
         return false;
     };
-    const std::uint16_t port = config_.original_port ? config_.original_port : config_.port;
+    const std::uint16_t port = lobby_port(config_, c.kind);
     MgclSession* session = nullptr;
     if (const auto it = mgcl_.find(c.mgcl_key); !c.mgcl_key.empty() && it != mgcl_.end()) session = &it->second;
     switch (frame.type) {
@@ -2271,7 +2272,15 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
         Conn* host = nullptr;
         const auto fields = parse_game_name(name);
         if (fields) host = conn_of_account(static_cast<std::uint32_t>(fields->d));
-        if (!host || host->kind != ClientKind::Original)
+        if (c.kind == ClientKind::Port) {
+            // A port's game belongs to the account that its name carries, in a session of the original flow.
+            if (host && (host->kind != ClientKind::Port || !host->retail_flow())) host = nullptr;
+            if (!host) {
+                r[0x15] = static_cast<std::uint8_t>(-1);
+                send(c.id, mid::MgclCreateGameOnMeResponse, r);
+                return;
+            }
+        } else if (!host || host->kind != ClientKind::Original)
             for (auto& [id, other] : conns_)
                 if (other.kind == ClientKind::Original && other.account_id && other.peer_ip == c.peer_ip && id != c.id) {
                     host = &other;
