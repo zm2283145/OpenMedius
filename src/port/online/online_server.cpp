@@ -77,9 +77,11 @@ std::string lower_name(std::string_view name) {
 std::string name_key(std::string_view name, std::uint32_t ip) { return lower_name(name) + "@" + ipv4_text(ip); }
 std::string address_key(std::uint32_t ip) { return "@" + ipv4_text(ip); }
 
-// The port of the lobby listener that a connection of this kind comes back to: a PS2 to the SCE-RT one, a port to its own.
+// The port of the lobby listener that a connection of this kind comes back to: a PS2 to the SCE-RT one, a port to its own
+// (or to the TLS front before it).
 std::uint16_t lobby_port(const ServerConfig& cfg, ClientKind kind) {
-    return kind == ClientKind::Original && cfg.original_port ? cfg.original_port : cfg.port;
+    if (kind == ClientKind::Original) return cfg.original_port ? cfg.original_port : cfg.port;
+    return cfg.port_public ? cfg.port_public : cfg.port;
 }
 
 // NetConnectionInfo as the login (+0x28) and join (+0x20) responses carry it: Type, two 24-byte addresses
@@ -819,6 +821,12 @@ std::map<std::string, std::string> parse_server_config(std::string_view text, Se
             const int p = std::atoi(value.c_str());
             if (p <= 0 || p > 65535) throw bad();
             cfg.port = static_cast<std::uint16_t>(p);
+        } else if (key == "port_behind_tls") {
+            if (!flag_word(value, cfg.port_behind_tls)) throw bad();
+        } else if (key == "port_public") {
+            const int p = std::atoi(value.c_str());
+            if (p <= 0 || p > 65535) throw bad();
+            cfg.port_public = static_cast<std::uint16_t>(p);
         } else if (key == "max_players") {
             const int n = std::atoi(value.c_str());
             if (n < 2 || n > 4) throw bad();

@@ -3383,6 +3383,94 @@ void test_port_retail_flow() {
     require(h.begin(30).size() == 16, "the older port client's 27 still starts a session");
 }
 
+// Encrypted port logins: the listener behind a TLS front takes the player's address from the PROXY line, and nothing else.
+void test_port_behind_tls() {
+    require(TcpServer::proxy_source("PROXY TCP4 203.0.113.7 127.0.0.1 5555 10080") == 0xCB007107u, "the PROXY line's source");
+    for (const char* bad : {"PROXY UNKNOWN", "PROXY TCP6 ::1 ::1 1 2", "PROXY TCP4 256.0.0.1 1.1.1.1 1 2", "PROXY TCP4 1.2.3", "GET / HTTP/1.1", ""})
+        require(!TcpServer::proxy_source(bad), std::string("refused: ") + bad);
+    ServerConfig cfg;
+    cfg.port = 10080;
+    cfg.port_public = 10443;
+    cfg.original_port = 10075;
+    Harness h(cfg);
+    h.connect(1, Platform::Vita);
+    const std::string key = h.begin(1);
+    h.create(1, key, "TlsPort", "pw");
+    h.send(1, mid::GetPolicy, request::policy(key, false));
+    h.send(1, mid::AccountLogin, request::login(key, "TlsPort", "pw"));
+    require(read_connect_info(h.take(1, mid::AccountLoginResponse).back().body, 0x28).port == 10443, "a port is sent to the front");
+    Frame ps2;
+    original_login(h, 2, "PlainPs2", &ps2);
+    require(read_connect_info(ps2.body, 0x28).port == 10075, "a PS2 is not");
+
+    TcpServer tcp;
+    std::string error;
+    tcp.expect_proxy_line(true);
+    if (!tcp.listen(0x7f000001u, 0, &error)) {
+        std::cout << "  (PROXY line over TCP skipped: " << error << ")\n";
+        return;
+    }
+    std::vector<std::uint32_t> from;
+    int frames = 0, gone = 0;
+    TcpServer::Events ev;
+    ev.connected = [&](std::uint32_t, std::uint32_t ip) { from.push_back(ip); };
+    ev.frame = [&](std::uint32_t, const Frame&) { ++frames; };
+    ev.disconnected = [&](std::uint32_t) { ++gone; };
+    const auto run = [&] {
+        for (int i = 0; i < 20; ++i) tcp.poll(5, ev);
+    };
+    const auto hello = encode_frame(ext::Hello, encode_hello(HelloInfo{}));
+    TcpClient good, clear;
+    require(good.connect(0x7f000001u, tcp.port(), 2000, &error) && clear.connect(0x7f000001u, tcp.port(), 2000, &error), "connect: " + error);
+    good.send(bytes("PROXY TCP4 203.0.1"));
+    run();
+    require(from.empty(), "half a line waits");
+    good.send(bytes("13.7 127.0.0.1 5555 10080\r\n"));
+    good.send(hello);
+    clear.send(hello);
+    run();
+    require(from == std::vector<std::uint32_t>{0xCB007107u} && frames == 1, "the player's own address, then the frames");
+    require(tcp.connection_count() == 1 && gone == 0, "a connection that did not come through the front ends unseen");
+    good.disconnect();
+    run();
+    require(gone == 1, "the named connection's end is reported");
+}
+
+// Without port_behind_tls (the default) the port listener is what it was: it reports a connection at once, with the
+// peer's own address, and passes on every byte as it came, also a PROXY line.
+void test_port_listener_default() {
+    const ServerConfig cfg;
+    require(!cfg.port_behind_tls && cfg.port_public == 0, "the encrypted port listener is off unless the settings name it");
+    TcpServer tcp;
+    std::string error;
+    if (!tcp.listen(0x7f000001u, 0, &error)) {
+        std::cout << "  (default listener skipped: " << error << ")\n";
+        return;
+    }
+    std::vector<std::uint32_t> from;
+    std::vector<std::uint8_t> seen;
+    int gone = 0;
+    TcpServer::Events ev;
+    ev.connected = [&](std::uint32_t, std::uint32_t ip) { from.push_back(ip); };
+    ev.raw = [&](std::uint32_t, std::span<const std::uint8_t> b) { seen.insert(seen.end(), b.begin(), b.end()); };
+    ev.disconnected = [&](std::uint32_t) { ++gone; };
+    const auto run = [&] {
+        for (int i = 0; i < 20; ++i) tcp.poll(5, ev);
+    };
+    TcpClient client;
+    require(client.connect(0x7f000001u, tcp.port(), 2000, &error), "connect: " + error);
+    run();
+    require(from == std::vector<std::uint32_t>{0x7f000001u} && seen.empty(), "a connection is reported before its first byte");
+    std::vector<std::uint8_t> sent = bytes("PROXY TCP4 203.0.113.7 127.0.0.1 5555 10080\r\n");
+    for (int i = 0; i < 256; ++i) sent.push_back(static_cast<std::uint8_t>(i));
+    client.send(sent);
+    run();
+    require(seen == sent && from.size() == 1, "every byte arrives as it was sent");
+    client.disconnect();
+    run();
+    require(gone == 1, "the connection's end is reported");
+}
+
 // 134on4 batch 2 (ONLINE.md §8.6): the lobby channels of the original client, every request as the decomp builds it.
 void test_original_channels() {
     ServerConfig cfg;
@@ -4713,6 +4801,8 @@ void test_online_server() {
     test_dns_responder();
     test_original_connect_flow();
     test_port_retail_flow();
+    test_port_behind_tls();
+    test_port_listener_default();
     test_original_channels();
     test_original_mgcl_host();
     test_original_wire_port_host();

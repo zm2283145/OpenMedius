@@ -96,6 +96,12 @@ public:
     // Closes after the queued bytes are written (or at once if the peer is gone); `disconnected` follows.
     void close(std::uint32_t conn);
     void abort(std::uint32_t conn);
+    // Every connection comes from a TLS front on this machine and starts with a PROXY protocol line (version 1), which
+    // gives the player's address: `connected` follows with that address once the line is whole. Any other start, and any
+    // peer that is not on 127.0.0.0/8, ends the connection with no event at all.
+    void expect_proxy_line(bool on) { proxy_line_ = on; }
+    // The source address of "PROXY TCP4 <source> <destination> <source port> <destination port>", without the line end.
+    static std::optional<std::uint32_t> proxy_source(std::string_view line);
     std::size_t connection_count() const { return conns_.size(); }
     // 132on2h: how long the last poll() waited for activity (microseconds); the rest of a loop iteration is work.
     std::uint64_t last_wait_us() const { return last_wait_us_; }
@@ -106,6 +112,7 @@ private:
     std::uint16_t port_ = 0;
     std::uint32_t next_id_ = 1;
     std::uint64_t last_wait_us_ = 0;
+    bool proxy_line_ = false;
     std::map<std::uint32_t, std::unique_ptr<Conn>> conns_;
 };
 

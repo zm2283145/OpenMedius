@@ -1277,7 +1277,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
     }
     TcpServer tcp;
     std::string error;
-    if (s.role != "web" && !tcp.listen(*bind_ip, s.cfg.port, &error)) {
+    tcp.expect_proxy_line(s.cfg.port_behind_tls);
+    if (s.role != "web" && !tcp.listen(s.cfg.port_behind_tls ? 0x7f000001u : *bind_ip, s.cfg.port, &error)) {
         std::cerr << "omega_server: listen on " << s.bind_text << ":" << s.cfg.port << " failed: " << error << "\n";
         log("omega_server: listen on " + s.bind_text + ":" + std::to_string(s.cfg.port) + " failed: " + error);
         return 1;
@@ -1714,6 +1715,9 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             s.accounts_path + " (" + std::to_string(accounts.accounts().size()) + "), policy " + s.policy_path +
             " (version " + std::to_string(server.config().policy_version) + "), allow_cheats=" +
             (server.config().allow_cheats ? "1" : "0") + (life > 1 ? " (restart " + std::to_string(life - 1) + ")" : ""));
+        if (s.cfg.port_behind_tls)
+            log("port clients: 127.0.0.1:" + std::to_string(tcp.port()) + " only, through the TLS front on port " +
+                std::to_string(s.cfg.port_public ? s.cfg.port_public : tcp.port()) + " (docs/SFOS_PORT_ENCRYPTION.md)");
         log(std::string("mod_policy=") + mod_policy_name(server.config().mod_policy));
         const std::string limits = server.admin_command("limits", "startup");
         log("stats " + s.stats_path + " (" + std::to_string(server.stats().records().size()) + " record(s), " +

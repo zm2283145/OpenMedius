@@ -438,6 +438,7 @@ struct TcpServer::Conn {
     bool closing = false;
     bool dead = false;
     bool guard = false;  // 134p5n1: see TcpClient::guard_
+    bool unnamed = false;  // expect_proxy_line: the line that names the player has not come yet
 };
 
 TcpServer::TcpServer() { ensure_sockets(); }
@@ -504,6 +505,25 @@ void TcpServer::abort(std::uint32_t conn) {
     if (it != conns_.end()) it->second->dead = true;
 }
 
+std::optional<std::uint32_t> TcpServer::proxy_source(std::string_view line) {
+    constexpr std::string_view start = "PROXY TCP4 ";
+    if (line.substr(0, start.size()) != start) return std::nullopt;
+    line.remove_prefix(start.size());
+    std::uint32_t ip = 0;
+    for (int part = 0; part < 4; ++part) {
+        int value = 0, digits = 0;
+        while (!line.empty() && line.front() >= '0' && line.front() <= '9' && digits < 3) {
+            value = value * 10 + (line.front() - '0');
+            line.remove_prefix(1);
+            ++digits;
+        }
+        if (!digits || value > 255 || line.empty() || line.front() != (part < 3 ? '.' : ' ')) return std::nullopt;
+        line.remove_prefix(1);
+        ip = ip << 8 | static_cast<std::uint32_t>(value);
+    }
+    return ip;
+}
+
 void TcpServer::poll(int timeout_ms, const Events& events, const UdpSocket* also_wait) {
     // 132on2h: poll() / WSAPoll() instead of select(): Winsock's fd_set holds at most FD_SETSIZE (64) sockets and
     // FD_SET silently skips the rest, so past ~62 clients some connections were never read (the load test's 128).
@@ -545,8 +565,11 @@ void TcpServer::poll(int timeout_ms, const Events& events, const UdpSocket* also
             set_nodelay(s);
             c->sock = s;
             const std::uint32_t id = next_id_++;
+            const std::uint32_t from = ntohl(peer.sin_addr.s_addr);
+            c->unnamed = proxy_line_;
+            if (proxy_line_ && (from >> 24) != 127) c->dead = true;
             conns_[id] = std::move(c);
-            if (events.connected) events.connected(id, ntohl(peer.sin_addr.s_addr));
+            if (events.connected && !proxy_line_) events.connected(id, from);
         }
     }
 
@@ -556,6 +579,29 @@ void TcpServer::poll(int timeout_ms, const Events& events, const UdpSocket* also
         auto it = conns_.find(id);
         if (it == conns_.end()) continue;
         Conn& c = *it->second;
+        if (c.unnamed) {
+            if (c.dead || !readable.count(id)) continue;
+            char line[108];  // the longest line of version 1, with its end
+            const auto n = ::recv(as_native(c.sock), line, sizeof line - 1, MSG_PEEK);
+            if (n <= 0) {
+                if (n == 0 || !would_block()) c.dead = true;
+                continue;
+            }
+            const std::string_view seen(line, static_cast<std::size_t>(n));
+            const auto end = seen.find("\r\n");
+            const auto from = end == seen.npos ? std::nullopt : proxy_source(seen.substr(0, end));
+            if (!from) {
+                if (end != seen.npos || seen.size() + 1 >= sizeof line || seen.substr(0, 6) != std::string_view("PROXY ").substr(0, seen.size())) c.dead = true;
+                continue;
+            }
+            if (::recv(as_native(c.sock), line, static_cast<int>(end + 2), 0) != static_cast<decltype(n)>(end + 2)) {
+                c.dead = true;
+                continue;
+            }
+            c.unnamed = false;
+            if (events.connected) events.connected(id, *from);
+            continue;  // what follows the line waits for the next poll
+        }
         if (!c.dead && readable.count(id) && events.raw) {
             std::vector<std::uint8_t> bytes;
             if (!drain(c.sock, c.reader, &bytes, c.guard)) c.dead = true;
@@ -578,8 +624,9 @@ void TcpServer::poll(int timeout_ms, const Events& events, const UdpSocket* also
         if (!c.dead && !flush(c.sock, c.out, c.guard)) c.dead = true;
         if (c.dead || (c.closing && c.out.empty())) {
             close_native(c.sock);
+            const bool named = !c.unnamed;
             conns_.erase(it);
-            if (events.disconnected) events.disconnected(id);
+            if (events.disconnected && named) events.disconnected(id);
         }
     }
 }
