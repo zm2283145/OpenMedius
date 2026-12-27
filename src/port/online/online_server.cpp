@@ -2664,7 +2664,8 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     // then sends the queued JoinGame (243) with that address list at +0x94 (MediusCheckRequestQueue 0x00468308). With
     // a type-1 address MediusJoinGame returned -2 before any JoinGame was sent: SFOLobby_SetError(1) ->
     // GuiMenuScreen_JoinGame 0x0033e5b0's default text 0x68, "Could not connect to game (a)" (PCSX2 run, 2026-11-01).
-    if (c.kind == ClientKind::Original && config_.nat_port) {
+    // So does a port that runs the original flow. The older port client reads this address as the server's own.
+    if (c.retail_flow() && config_.nat_port) {
         put_i32(r, 0x44, kNetAddressTypeNatService);
         put_str(r, 0x48, 16, config_.public_ip);
         put_i32(r, 0x58, config_.nat_port);

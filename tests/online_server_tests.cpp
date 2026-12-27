@@ -3324,8 +3324,9 @@ void test_port_retail_flow() {
         put_str(in, 0x46, 32, "pw");
         h.send(c, mid::AccountLogin, in);
         const Frame lr = h.take_one(c, mid::AccountLoginResponse);
-        require(get_i32(lr.body, 0x18) == 0 && read_connect_info(lr.body, 0x28).port == 10080,
+        require(get_i32(lr.body, 0x18) == 0 && get_i32(lr.body, 0x40) == 10080,
                 "a port logs in with the original's request and is sent to the port listener");
+
         return key;
     };
     const auto move = [&](std::uint32_t from, std::uint32_t to, Platform platform, const std::string& key) {
@@ -3429,6 +3430,41 @@ void test_port_retail_flow() {
     put_i32(state, 0x14, 1);
     h.send(20, mid::UpdateUserState, state);
     require(!logged("resumed on conn 20"), "an original connection does not take over a port's open login");
+    // With a NAT service, the login of a port in the original flow names it (type 3), as a PS2's does; the older client's does not.
+    ServerConfig with_nat = cfg;
+    with_nat.nat_port = 10076;
+    Harness n(with_nat);
+    const auto second_address = [&](std::uint32_t c, const std::string& name, bool original_flow) {
+        n.connect(c, Platform::Pc, 0);
+        n.inbox[c].clear();
+        std::string key;
+        if (original_flow) {
+            std::vector<std::uint8_t> sb = original_request(0x1c, "1", "");
+            put_i32(sb, 0x18, 1);
+            n.send(c, mid::MediusSessionBegin, sb);
+            key = get_str(n.take_one(c, mid::MediusSessionBeginResponse).body, 0x1c, 17);
+            n.send(c, mid::GetPolicy, original_request(0x2c, "USAGE", key));
+            n.take(c, mid::GetPolicyResponse);
+        } else {
+            key = n.begin(c);
+            n.send(c, mid::GetPolicy, request::policy(key, false));
+            n.take(c, mid::GetPolicyResponse);
+        }
+        std::vector<std::uint8_t> reg = original_request(0x6c, "1", key), in = original_request(0x66, "1", key);
+        put_str(reg, 0x2c, 32, name);
+        put_str(reg, 0x4c, 32, "pw");
+        n.send(c, mid::AccountRegistration, original_flow ? reg : request::registration(key, name, "pw"));
+        put_str(in, 0x26, 32, name);
+        put_str(in, 0x46, 32, "pw");
+        n.send(c, mid::AccountLogin, original_flow ? in : request::login(key, name, "pw"));
+        const Frame answer = n.take_one(c, mid::AccountLoginResponse);
+        require(get_i32(answer.body, 0x18) == 0 && get_i32(answer.body, 0x40) == 10080,
+                name + " logs in with a NAT service configured: status " + std::to_string(get_i32(answer.body, 0x18)) + ", port " +
+                    std::to_string(get_i32(answer.body, 0x40)));
+        return std::pair{get_i32(answer.body, 0x44), get_i32(answer.body, 0x58)};
+    };
+    require(second_address(1, "FlowPort", true) == std::pair{3, 10076}, "a port in the original flow is told of the NAT service");
+    require(second_address(2, "OlderPort", false) == std::pair{1, 10080}, "the older port client still reads the server's own address");
     // The older port client, which starts with 27 and never sends 3, keeps its own start.
     h.connect(30, Platform::Pc);
     require(h.begin(30).size() == 16, "the older port client's 27 still starts a session");
