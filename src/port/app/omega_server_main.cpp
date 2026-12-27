@@ -1820,11 +1820,13 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             unet_opts.f1_top_infor = server.config().outbreak_f1_motd;
             unet_opts.f2_top_infor = server.config().outbreak_f2_motd;
             unet_opts.dnas_ip = s.dns_dnas_ip;
+            unet_opts.snap_use_challenge = true;
             unet_opts.auto_register_on_login = true;
             unet_opts.verbose_wire_log = server.config().umbrellanet_verbose_wire_log;
             unet_opts.admin_token = !server.config().umbrellanet_admin_token.empty()
                 ? server.config().umbrellanet_admin_token
                 : (!server.config().admin_token.empty() ? server.config().admin_token : to_hex(random_bytes(32)));
+            // EmbeddedHost::start() + poll(0) runs synchronously on this main loop thread.
             unet_opts.account_db_callback = [&](std::string_view user, std::string_view pass, bool is_reg) {
                 bool ok = false;
                 update_player_data([&] {

@@ -5579,17 +5579,21 @@ bool OmegaServer::set_outbreak_motd(std::string_view game_id, std::string_view m
 }
 
 bool OmegaServer::register_or_verify_outbreak_account(std::string_view name, std::string_view password, bool is_register) {
-    const std::uint64_t now = static_cast<std::uint64_t>(std::time(nullptr));
-    const Account* existing = accounts_.find(name);
-    if (existing) {
-        if (existing->banned_at(now)) return false;
-        if (password.empty()) return true;  // SNAP auto-login for already-registered account
-        return accounts_.check(name, password, now) == CheckResult::Ok;
+    if (const std::size_t at = name.find('@'); at != std::string_view::npos) {
+        name = name.substr(0, at);
+    }
+    if (!AccountStore::valid_name(name)) return false;
+    const std::uint64_t now = clock_ ? clock_() : static_cast<std::uint64_t>(std::time(nullptr));
+    if (const Account* existing = accounts_.find(name)) {
+        // UmbrellaNet's WorldState enforces Outbreak's own salted SHA-256 / one-way SNAP challenge verifier;
+        // OpenMedius enforces account bans without altering another game module's separate credentials.
+        return !existing->banned_at(now);
     }
     if (!is_register) return false;
-    const std::string_view pw = password.empty() ? std::string_view("outbreak_auto") : password;
+    const std::string pw = password.empty() ? to_hex(random_bytes(12)) : std::string(password);
+    if (!AccountStore::valid_password(pw)) return false;
     if (accounts_.create(name, pw, now) != CreateResult::Created) return false;
-    accounts_.set_game_id(name, "all");
+    accounts_.set_game_id(name, "reobf1");
     accounts_.save();
     return true;
 }

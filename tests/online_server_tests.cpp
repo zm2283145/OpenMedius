@@ -2948,6 +2948,22 @@ void test_dns_responder() {
                     ob_cfg.umbrellanet_f1_patch_file == "/var/lib/omega_server/reobf1_v101.bin" &&
                     ob_cfg.umbrellanet_verbose_wire_log,
                 "parse_server_config parses all UmbrellaNet 61eebbe TLS/persistence/patch keys");
+
+        Harness ob_h;
+        require(ob_h.server.register_or_verify_outbreak_account("KevinRPD@cui-auth", "", true),
+                "SNAP auto-registration strips @cui-auth realm and succeeds");
+        const Account* kevin = ob_h.accounts.find("KevinRPD");
+        require(kevin && kevin->game_id == "reobf1" &&
+                    ob_h.accounts.check("KevinRPD", "outbreak_auto", ob_h.now) == CheckResult::WrongPassword &&
+                    !kevin->can_access_game("sfos", true),
+                "SNAP auto-registered Outbreak account is scoped to reobf1 and has no predictable placeholder password");
+        require(ob_h.server.register_or_verify_outbreak_account("KevinRPD", "jp-crs-pass", true),
+                "existing non-banned Outbreak account passes OpenMedius gate for WorldState verifier check");
+        require(ob_h.server.admin_command("ban KevinRPD 2h Outbreak griefing", "console").find("banned KevinRPD") != std::string::npos,
+                "ban Outbreak account in OpenMedius");
+        require(!ob_h.server.register_or_verify_outbreak_account("KevinRPD@cee-auth", "", true) &&
+                    !ob_h.server.register_or_verify_outbreak_account("KevinRPD", "jp-crs-pass", false),
+                "OpenMedius ban blocks Outbreak SNAP (@cee-auth) and CRS/regweb logins");
     }
     r = dns.handle(dns_query(2, "a.b.example.test"), false);
     require(dns_first_a(r.reply) == 0x0a010205u, "a wildcard entry");
