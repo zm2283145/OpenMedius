@@ -3056,7 +3056,7 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
         session->host_port = static_cast<std::uint16_t>(get_i32(b, 0x30));
         r[0x15] = 0;
         std::uint16_t mgcl_port = port;
-        if (const std::uint16_t worker_port = sfos_region_worker_port(session->location); worker_port != 0) {
+        if (const std::uint16_t worker_port = sfos_region_worker_port(session->location, c.kind); worker_port != 0) {
             mgcl_port = worker_port;
             save_handoff_mgcl(c.mgcl_key, *session);
         }

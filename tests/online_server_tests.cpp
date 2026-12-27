@@ -3578,6 +3578,25 @@ void test_port_region_routing() {
                 players[0].platform == Platform::Pc,
             "port resumes on worker 10084 via handoff as ClientKind::Port");
 
+    // Port hosting in region 7: MgclAuthenticationRequest hands off to the worker's port listener (10084), not 10078.
+    main_h.connect(4, Platform::Pc, 0);
+    main_h.inbox[4].clear();
+    std::vector<std::uint8_t> msb(msize::MgclSessionBeginRequest, 0);
+    put_i32(msb, 0x18, 7);
+    put_i32(msb, 0x1c, 10411);
+    put_i32(msb, 0x20, 1);
+    main_h.send(4, mid::MgclSessionBeginRequest, msb);
+    const std::string mkey = get_str(main_h.take_one(4, mid::MgclSessionBeginResponse).body, 0x90, 17);
+    std::vector<std::uint8_t> mauth(msize::MgclAuthenticationRequest, 0);
+    put_i32(mauth, 0x18, 1);
+    put_i32(mauth, 0x1c, 1);
+    put_str(mauth, 0x20, 16, "10.0.0.5");
+    put_i32(mauth, 0x30, 3658);
+    main_h.send(4, mid::MgclAuthenticationRequest, mauth);
+    const Frame mauth_ans = main_h.take_one(4, mid::MgclAuthenticationResponse);
+    require(mauth_ans.body[0x15] == 0 && get_i32(mauth_ans.body, 0x30) == 10084,
+            "port MGCL host in region 7 is routed to worker port 10084");
+
     std::filesystem::remove(handoff);
 }
 
