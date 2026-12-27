@@ -78,6 +78,13 @@ std::string lower_name(std::string_view name) {
 std::string name_key(std::string_view name, std::uint32_t ip) { return lower_name(name) + "@" + ipv4_text(ip); }
 std::string address_key(std::uint32_t ip) { return "@" + ipv4_text(ip); }
 
+// The port of the lobby listener that a connection of this kind comes back to: a PS2 to the SCE-RT one, a port to its own
+// (or to the TLS front before it).
+std::uint16_t lobby_port(const ServerConfig& cfg, ClientKind kind) {
+    if (kind == ClientKind::Original) return cfg.original_port ? cfg.original_port : cfg.port;
+    return cfg.port_public ? cfg.port_public : cfg.port;
+}
+
 // NetConnectionInfo as the login (+0x28) and join (+0x20) responses carry it: Type, two 24-byte addresses
 // {AddressType, Address[16], Port} (the login callback copies the second one, 0x00467d18), WorldID, ServerKey[64],
 // SessionKey[17], AccessKey[17].
@@ -891,6 +898,12 @@ std::map<std::string, std::string> parse_server_config(std::string_view text, Se
             const int p = std::atoi(value.c_str());
             if (p <= 0 || p > 65535) throw bad();
             cfg.port = static_cast<std::uint16_t>(p);
+        } else if (key == "port_behind_tls") {
+            if (!flag_word(value, cfg.port_behind_tls)) throw bad();
+        } else if (key == "port_public") {
+            const int p = std::atoi(value.c_str());
+            if (p <= 0 || p > 65535) throw bad();
+            cfg.port_public = static_cast<std::uint16_t>(p);
         } else if (key == "max_players") {
             const int n = std::atoi(value.c_str());
             if (n < 2 || n > 4) throw bad();
@@ -1587,7 +1600,7 @@ void OmegaServer::maintain(std::uint64_t now) {
 void OmegaServer::on_disconnect(std::uint32_t conn) {
     auto it = conns_.find(conn);
     if (it == conns_.end()) return;
-    if (it->second.kind == ClientKind::Original && it->second.account_id && !it->second.session_key.empty()) {
+    if (it->second.retail_flow() && it->second.account_id && !it->second.session_key.empty()) {
         const std::uint64_t now = clock_ ? clock_() : 0;
         std::erase_if(resumable_, [&](const auto& kv) { return kv.second.until <= now; });
         resumable_[it->second.session_key] = {it->second.account_id, now + 120, it->second.banned_login,
@@ -1618,7 +1631,8 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     }
     // 134on4 batch 3: the MGCL messages (class 3) of an original game host (ONLINE.md §8.7).
     if (frame.type >= mid::kMgclBase && frame.type < mid::kMgclBase + mid::kMgclCount) {
-        if (c.kind == ClientKind::Original) on_mgcl(c, frame);
+        // A native port that runs the original flow hosts through MGCL as well, on its own listener.
+        if (c.kind == ClientKind::Original || c.helloed) on_mgcl(c, frame);
         return;
     }
     if (frame.type == rt::CheatQuery) {
@@ -1627,6 +1641,9 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     }
     // 134on4: the MLS connection's first request is UpdateUserState (SFOLobby_MediusConnectMLS 0x0044ce60 ->
     // MediusUpdateClientState 0x00468f78), whose SessionKey sits at +0 rather than +0x15.
+    // A native port that runs the original flow makes the same move; its new connection has said Hello by then.
+    if (c.kind == ClientKind::Port && c.helloed && !c.account_id && !c.medius_session && frame.type == mid::UpdateUserState)
+        resume_original(c, b, 0);
     if (c.kind == ClientKind::Original && !c.account_id && frame.type != mid::SessionBegin &&
         frame.type != mid::MediusSessionBegin)
         resume_original(c, b, frame.type == mid::UpdateUserState ? 0 : kSessionKeyOffset);
@@ -1639,7 +1656,7 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     switch (frame.type) {
     case mid::SessionBegin:
         // 134on4: registration 27 is GetMyIP; an original session that ran the real SessionBegin (3) is answered so.
-        if (c.kind == ClientKind::Original && c.medius_session) {
+        if (c.medius_session) {
             if (sized(msize::GetMyIP)) on_get_my_ip(c, b);
         } else if (sized(msize::SessionBegin)) {
             on_session_begin(c, b);
@@ -1678,7 +1695,7 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
         // 253 is MediusCreateChannel (class 4 entry 0). The port's own client creates its game with it (PORT-ONLY,
         // §9.4); the original creates a lobby channel (134on4 batch 2, ONLINE.md §8.6).
         if (!sized(msize::CreateGame)) break;
-        if (c.kind == ClientKind::Original) on_create_channel(c, b);
+        if (c.retail_flow()) on_create_channel(c, b);
         else on_create_game(c, b);
         break;
     case mid::CreateChannelExt:
@@ -1699,13 +1716,13 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
         if (sized(0x28)) on_channel_list(c, b);
         break;
     case mid::FindWorldByName:
-        if (c.kind == ClientKind::Original && sized(msize::FindWorldByName)) on_find_world_by_name(c, b);
+        if (c.retail_flow() && sized(msize::FindWorldByName)) on_find_world_by_name(c, b);
         break;
     case mid::JoinChannel:
-        if (c.kind == ClientKind::Original && sized(msize::JoinChannel)) on_join_channel(c, b);
+        if (c.retail_flow() && sized(msize::JoinChannel)) on_join_channel(c, b);
         break;
     case mid::ChannelInfo:
-        if (c.kind == ClientKind::Original && sized(msize::ChannelInfo)) on_channel_info(c, b);
+        if (c.retail_flow() && sized(msize::ChannelInfo)) on_channel_info(c, b);
         break;
     case mid::SetGameListFilter: if (sized(msize::SetGameListFilter)) on_set_game_list_filter(c, b); break;
     case mid::ClearGameListFilter: if (sized(0x2c)) on_clear_game_list_filter(c, b); break;
@@ -1799,7 +1816,7 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     // 134on4: the MAS connection may still be open when the MLS connection speaks (the two sockets are separate);
     // its login moves over by the same SessionKey.
     for (auto& [id, other] : conns_) {
-        if (id == c.id || other.kind != ClientKind::Original || !other.account_id || other.session_key != key) continue;
+        if (id == c.id || !other.retail_flow() || other.kind != c.kind || !other.account_id || other.session_key != key) continue;
         c.account_id = other.account_id;
         c.name = other.name;
         c.admin = other.admin;
@@ -1849,6 +1866,7 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     c.admin = a->admin;
     c.moderator = a->moderator;
     c.session_key = key;
+    c.medius_session = true;
     c.in_channel = true;
     if (!c.app_id && res.app_id) c.app_id = res.app_id;
     if (const auto loc = account_location_.find(c.account_id); loc != account_location_.end())
@@ -2878,7 +2896,7 @@ void OmegaServer::on_join_channel(Conn& c, std::span<const std::uint8_t> req) {
                 }
             }
         }
-        std::uint16_t ch_port = config_.original_port ? config_.original_port : config_.port;
+        std::uint16_t ch_port = lobby_port(config_, c.kind);
         if (c.kind == ClientKind::Original && c.game_id == "sfos") {
             const std::int32_t loc = c.location_id ? c.location_id : kLocationUsa;
             if (const std::uint16_t worker_port = sfos_region_worker_port(loc); worker_port != 0) {
@@ -2950,7 +2968,7 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
             std::to_string(b.size()) + " < " + std::to_string(need) + ")");
         return false;
     };
-    const std::uint16_t port = config_.original_port ? config_.original_port : config_.port;
+    const std::uint16_t port = lobby_port(config_, c.kind);
     MgclSession* session = nullptr;
     if (!c.mgcl_key.empty() && !mgcl_.contains(c.mgcl_key))
         load_handoff_sessions(clock_ ? clock_() : 0);
@@ -3050,7 +3068,15 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
         Conn* host = nullptr;
         const auto fields = parse_game_name(name);
         if (fields) host = conn_of_account(static_cast<std::uint32_t>(fields->d));
-        if (!host || host->kind != ClientKind::Original)
+        if (c.kind == ClientKind::Port) {
+            // A port's game belongs to the account that its name carries, in a session of the original flow.
+            if (host && (host->kind != ClientKind::Port || !host->retail_flow())) host = nullptr;
+            if (!host) {
+                r[0x15] = static_cast<std::uint8_t>(-1);
+                send(c.id, mid::MgclCreateGameOnMeResponse, r);
+                return;
+            }
+        } else if (!host || host->kind != ClientKind::Original)
             for (auto& [id, other] : conns_)
                 if (other.kind == ClientKind::Original && other.account_id && other.peer_ip == c.peer_ip && id != c.id) {
                     host = &other;
@@ -3435,8 +3461,7 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
             mark_stats_dirty();
         }
     }
-    std::uint16_t mls_port =
-        c.kind == ClientKind::Original && config_.original_port ? config_.original_port : config_.port;
+    std::uint16_t mls_port = lobby_port(config_, c.kind);
     if (c.kind == ClientKind::Original && conn_gid == "sfos") {
         const std::int32_t loc = c.location_id ? c.location_id : kLocationUsa;
         if (const std::uint16_t worker_port = sfos_region_worker_port(loc); worker_port != 0) {
@@ -3457,7 +3482,8 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     // then sends the queued JoinGame (243) with that address list at +0x94 (MediusCheckRequestQueue 0x00468308). With
     // a type-1 address MediusJoinGame returned -2 before any JoinGame was sent: SFOLobby_SetError(1) ->
     // GuiMenuScreen_JoinGame 0x0033e5b0's default text 0x68, "Could not connect to game (a)" (PCSX2 run, 2026-11-01).
-    if (c.kind == ClientKind::Original && config_.nat_port) {
+    // So does a port that runs the original flow. The older port client reads this address as the server's own.
+    if (c.retail_flow() && config_.nat_port) {
         put_i32(r, 0x44, kNetAddressTypeNatService);
         put_str(r, 0x48, 16, config_.public_ip);
         put_i32(r, 0x58, config_.nat_port);
@@ -4244,7 +4270,7 @@ void OmegaServer::on_chat(Conn& c, std::span<const std::uint8_t> req) {
     // (PORT-ONLY mixing rule).
     const std::uint32_t room = channel_of(c);
     auto in_room = [&](const Conn& other) {
-        if (c.kind == ClientKind::Original && room && other.kind == ClientKind::Original) return channel_of(other) == room;
+        if (c.retail_flow() && room && other.retail_flow()) return channel_of(other) == room;
         return other.in_channel || other.world_id == c.world_id;
     };
     for (auto& [id, other] : conns_) {
@@ -4283,10 +4309,10 @@ void OmegaServer::on_player_list(Conn& c, std::span<const std::uint8_t> req) {
     std::vector<const Conn*> players;
     // 134on4 batch 2: an original client asks for its channel (+0x18 = lobby +0x1eac, set by SFOLobby_JoinChannel):
     // the players in that channel, plus the port sessions (the one lobby, PORT-ONLY mixing rule).
-    const std::uint32_t room = c.kind == ClientKind::Original ? static_cast<std::uint32_t>(get_i32(req, 0x18)) : 0;
+    const std::uint32_t room = c.retail_flow() ? static_cast<std::uint32_t>(get_i32(req, 0x18)) : 0;
     if (c.account_id)
         for (const auto& [id, other] : conns_)
-            if (other.account_id && (!room || other.kind == ClientKind::Port || channel_of(other) == room))
+            if (other.account_id && (!room || !other.retail_flow() || channel_of(other) == room))
                 players.push_back(&other);
     if (players.empty()) {
         auto r = response(req, msize::PlayerListResponse);

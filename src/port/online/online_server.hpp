@@ -58,6 +58,11 @@ struct ServerConfig {
     std::string admin_token;            // empty: only admin accounts can run admin commands
     std::string public_ip = "127.0.0.1";  // the address written into the login response's connect info
     std::uint16_t port = kDefaultServerPort;
+    // Encrypted port logins (docs/SFOS_PORT_ENCRYPTION.md). The port listener then binds 127.0.0.1 only and takes its
+    // connections from a TLS front on this machine (nginx, stunnel), which names each player's address in a PROXY line.
+    // The PS2's SCE-RT listener has no part in this.
+    bool port_behind_tls = false;
+    std::uint16_t port_public = 0;  // the front's own port, which the login response gives a port client (0: port)
     // 133on1 (ONLINE.md §8.4): the original clients' SCE-RT port (0: none); an original session's login ConnectInfo
     // names it, since the original moves from the MAS to the MLS address it is given (0044ce60).
     std::uint16_t original_port = 0;
@@ -836,6 +841,9 @@ private:
         std::uint32_t loaded_caves_mask = 0;
         std::uint32_t chat_kbd_init_world = 0;
         Platform platform() const { return kind == ClientKind::Original ? Platform::Ps2 : hello.platform; }
+        // The session speaks the original lobby flow: a PS2, or a native port that ran the real SessionBegin (3).
+        // The older port client starts with message 27 and keeps its own meanings of 27 and 253.
+        bool retail_flow() const { return kind == ClientKind::Original || medius_session; }
         bool has(std::uint32_t c) const { return kind == ClientKind::Port && helloed && (hello.caps & c) == c; }
     };
 

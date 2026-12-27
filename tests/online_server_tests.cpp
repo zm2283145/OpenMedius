@@ -3336,6 +3336,270 @@ void original_move(Harness& h, std::uint32_t from, std::uint32_t to, const std::
     h.send(to, mid::UpdateUserState, state);
 }
 
+// A native port that runs the original lobby code: it says Hello on the port listener and then sends the original's own
+// requests, in the original's order. It stays a port with its platform; the older port client keeps its meanings.
+void test_port_retail_flow() {
+    ServerConfig cfg;
+    cfg.original_port = 10075;
+    cfg.port = 10080;
+    Harness h(cfg);
+    const auto login = [&](std::uint32_t c, Platform platform, const std::string& name) {
+        h.connect(c, platform, 0);
+        h.inbox[c].clear();
+        std::vector<std::uint8_t> sb = original_request(0x1c, "1", "");
+        put_i32(sb, 0x18, 1);
+        h.send(c, mid::MediusSessionBegin, sb);
+        const std::string key = get_str(h.take_one(c, mid::MediusSessionBeginResponse).body, 0x1c, 17);
+        h.send(c, mid::SessionBegin, original_request(0x26, "1", key));
+        const Frame ip = h.take_one(c, mid::SessionBeginResponse);
+        require(get_str(ip.body, 0x15, 0x2c - 0x15) == "127.0.0.1" && get_i32(ip.body, 0x2c) == 0,
+                "after the original SessionBegin a port's 27 is GetMyIP");
+        h.send(c, mid::GetPolicy, original_request(0x2c, "USAGE", key));
+        h.take(c, mid::GetPolicyResponse);
+        std::vector<std::uint8_t> reg = original_request(0x6c, "1", key);
+        put_str(reg, 0x2c, 32, name);
+        put_str(reg, 0x4c, 32, "pw");
+        h.send(c, mid::AccountRegistration, reg);
+        h.take(c, mid::AccountRegistrationResponse);
+        std::vector<std::uint8_t> in = original_request(0x66, "1", key);
+        put_str(in, 0x26, 32, name);
+        put_str(in, 0x46, 32, "pw");
+        h.send(c, mid::AccountLogin, in);
+        const Frame lr = h.take_one(c, mid::AccountLoginResponse);
+        require(get_i32(lr.body, 0x18) == 0 && get_i32(lr.body, 0x40) == 10080,
+                "a port logs in with the original's request and is sent to the port listener");
+
+        return key;
+    };
+    const auto move = [&](std::uint32_t from, std::uint32_t to, Platform platform, const std::string& key) {
+        h.server.on_disconnect(from);
+        h.connect(to, platform, 0);
+        h.inbox[to].clear();
+        std::vector<std::uint8_t> state(0x18, 0);
+        put_str(state, 0, 17, key);
+        put_i32(state, 0x14, 1);
+        h.send(to, mid::UpdateUserState, state);
+    };
+    const auto logged = [&](const std::string& text) {
+        return std::any_of(h.logs.begin(), h.logs.end(), [&](const std::string& l) { return l.find(text) != std::string::npos; });
+    };
+    const std::string pc = login(1, Platform::Pc, "PortPc"), vita = login(2, Platform::Vita, "PortVita");
+    require(logged("login: PortPc (id 1, pc)") && logged("login: PortVita (id 2, vita)"), "the server records each port's platform");
+    move(1, 11, Platform::Pc, pc);
+    move(2, 12, Platform::Vita, vita);
+    require(logged("login: PortPc resumed on conn 11") && logged("login: PortVita resumed on conn 12"),
+            "a port takes its login to the lobby connection by the SessionKey");
+    // SFOLobby's channel: 37 looks for it, 253 makes it, 53 joins it, 55 asks about it.
+    std::vector<std::uint8_t> find = original_request(msize::FindWorldByName, "1", pc);
+    put_str(find, 0x26, 32, "PortChannel");
+    h.send(11, mid::FindWorldByName, find);
+    require(!h.take(11, mid::FindWorldByNameResponse).empty(), "a port's channel search is answered");
+    std::vector<std::uint8_t> make = original_request(0x94, "1", pc);
+    put_i32(make, 0x2c, 64);
+    put_str(make, 0x30, 64, "PortChannel");
+    h.send(11, mid::CreateGame, make);
+    const std::int32_t channel = get_i32(h.take_one(11, mid::CreateGameResponse).body, 0x1c);
+    const auto joined_port = [&](std::uint32_t c, const std::string& key) {
+        std::vector<std::uint8_t> join = original_request(0x4c, "1", key);
+        put_i32(join, 0x28, channel);
+        h.send(c, mid::JoinChannel, join);
+        const Frame answer = h.take_one(c, mid::JoinChannelResponse);
+        require(get_i32(answer.body, 0x18) == 0, "the channel is joined");
+        return read_connect_info(answer.body, 0x1c).port;
+    };
+    require(joined_port(11, pc) == 10080, "a port that joins a channel comes back to the port listener");
+    // The PS2 is not affected: its login still names its own port, and it is logged as a PS2.
+    Frame ps2;
+    const std::string original = original_login(h, 3, "RealPs2", &ps2);
+    require(read_connect_info(ps2.body, 0x28).port == 10075 && logged("login: RealPs2 (id 3, ps2)"), "a PS2 stays a PS2");
+    require(joined_port(3, original) == 10075, "a PS2 that joins it comes back to its own listener");
+    // A port hosts through MGCL, as the original does, on the port listener; another port and a PS2 join its game.
+    h.connect(13, Platform::Pc, 0);
+    h.inbox[13].clear();
+    std::vector<std::uint8_t> begin(0x38, 0);
+    put_str(begin, 0, 21, "1");
+    put_i32(begin, 0x20, 2);
+    h.send(13, mid::MgclSessionBeginRequest, begin);
+    const std::string mgcl = get_str(h.take_one(13, mid::MgclSessionBeginResponse).body, 0x90, 17);
+    std::vector<std::uint8_t> auth(0x4c, 0);
+    put_str(auth, 0, 21, "1");
+    put_i32(auth, 0x1c, 1);
+    put_str(auth, 0x20, 16, "127.0.0.1");
+    put_i32(auth, 0x30, 3658);
+    h.send(13, mid::MgclAuthenticationRequest, auth);
+    const Frame authenticated = h.take_one(13, mid::MgclAuthenticationResponse);
+    require(authenticated.body[0x15] == 0 && read_connect_info(authenticated.body, 0x18).port == 10080,
+            "a port's MGCL comes back to the port listener");
+    h.server.on_disconnect(13);
+    h.connect(14, Platform::Pc, 0);
+    h.inbox[14].clear();
+    std::vector<std::uint8_t> report(0x20, 0);
+    put_str(report, 0, 17, mgcl);
+    h.send(14, mid::MgclServerReport, report);
+    const auto create = [&](const std::string& name) {
+        std::vector<std::uint8_t> game(msize::MgclCreateGameOnMeRequest, 0);
+        put_str(game, 0, 21, "1");
+        put_str(game, 0x15, 64, name);
+        put_i32(game, 0x17c, 4);
+        h.send(14, mid::MgclCreateGameOnMeRequest, game);
+        return h.take_one(14, mid::MgclCreateGameOnMeResponse).body;
+    };
+    require(static_cast<std::int8_t>(create("PortPc\t4\t2\t0\t999")[0x15]) < 0, "a port hosts only for an account that is logged in");
+    require(static_cast<std::int8_t>(create("RealPs2\t4\t2\t0\t3")[0x15]) < 0, "a port does not host in a PS2's name");
+    const auto created = create("PortPc\t4\t2\t0\t1");
+    const std::int32_t world = get_i32(created, 0x18);
+    require(created[0x15] == 0 && world > 0, "a port's game is created on its host");
+    const auto join_game = [&](std::uint32_t c, const std::string& key) {
+        std::vector<std::uint8_t> join = original_request(msize::JoinGame, "1", key);
+        put_i32(join, 0x28, world);
+        put_i32(join, 0x50, 2);
+        h.send(c, mid::JoinGame, join);
+        const Frame ask = h.take_one(14, mid::MgclJoinGameRequest);
+        std::vector<std::uint8_t> yes(msize::MgclJoinGameResponse, 0);
+        put_str(yes, 0, 21, get_str(ask.body, 0, 21));
+        h.send(14, mid::MgclJoinGameResponse, yes);
+        const Frame answer = h.take_one(c, mid::JoinGameResponse);
+        return get_i32(answer.body, 0x18) == 0 && get_i32(answer.body, 0x20) == 2 && get_i32(answer.body, 0x24) == 1 &&
+               get_i32(answer.body, 0x3c) == 2 && get_i32(answer.body, 0x38) == 3658 && get_i32(answer.body, 0x50) == 3658;
+    };
+    require(join_game(12, vita) && join_game(3, original),
+            "a port and a PS2 both get a port host's two addresses (ConnectInfo type 2), after it said yes");
+    // A port's key does not open a PS2's session, nor the other way round.
+    h.server.on_disconnect(11);
+    h.connect_original(20);
+    std::vector<std::uint8_t> state(0x18, 0);
+    put_str(state, 0, 17, vita);
+    put_i32(state, 0x14, 1);
+    h.send(20, mid::UpdateUserState, state);
+    require(!logged("resumed on conn 20"), "an original connection does not take over a port's open login");
+    // With a NAT service, the login of a port in the original flow names it (type 3), as a PS2's does; the older client's does not.
+    ServerConfig with_nat = cfg;
+    with_nat.nat_port = 10076;
+    Harness n(with_nat);
+    const auto second_address = [&](std::uint32_t c, const std::string& name, bool original_flow) {
+        n.connect(c, Platform::Pc, 0);
+        n.inbox[c].clear();
+        std::string key;
+        if (original_flow) {
+            std::vector<std::uint8_t> sb = original_request(0x1c, "1", "");
+            put_i32(sb, 0x18, 1);
+            n.send(c, mid::MediusSessionBegin, sb);
+            key = get_str(n.take_one(c, mid::MediusSessionBeginResponse).body, 0x1c, 17);
+            n.send(c, mid::GetPolicy, original_request(0x2c, "USAGE", key));
+            n.take(c, mid::GetPolicyResponse);
+        } else {
+            key = n.begin(c);
+            n.send(c, mid::GetPolicy, request::policy(key, false));
+            n.take(c, mid::GetPolicyResponse);
+        }
+        std::vector<std::uint8_t> reg = original_request(0x6c, "1", key), in = original_request(0x66, "1", key);
+        put_str(reg, 0x2c, 32, name);
+        put_str(reg, 0x4c, 32, "pw");
+        n.send(c, mid::AccountRegistration, original_flow ? reg : request::registration(key, name, "pw"));
+        put_str(in, 0x26, 32, name);
+        put_str(in, 0x46, 32, "pw");
+        n.send(c, mid::AccountLogin, original_flow ? in : request::login(key, name, "pw"));
+        const Frame answer = n.take_one(c, mid::AccountLoginResponse);
+        require(get_i32(answer.body, 0x18) == 0 && get_i32(answer.body, 0x40) == 10080,
+                name + " logs in with a NAT service configured: status " + std::to_string(get_i32(answer.body, 0x18)) + ", port " +
+                    std::to_string(get_i32(answer.body, 0x40)));
+        return std::pair{get_i32(answer.body, 0x44), get_i32(answer.body, 0x58)};
+    };
+    require(second_address(1, "FlowPort", true) == std::pair{3, 10076}, "a port in the original flow is told of the NAT service");
+    require(second_address(2, "OlderPort", false) == std::pair{1, 10080}, "the older port client still reads the server's own address");
+    // The older port client, which starts with 27 and never sends 3, keeps its own start.
+    h.connect(30, Platform::Pc);
+    require(h.begin(30).size() == 16, "the older port client's 27 still starts a session");
+}
+
+// Encrypted port logins: the listener behind a TLS front takes the player's address from the PROXY line, and nothing else.
+void test_port_behind_tls() {
+    require(TcpServer::proxy_source("PROXY TCP4 203.0.113.7 127.0.0.1 5555 10080") == 0xCB007107u, "the PROXY line's source");
+    for (const char* bad : {"PROXY UNKNOWN", "PROXY TCP6 ::1 ::1 1 2", "PROXY TCP4 256.0.0.1 1.1.1.1 1 2", "PROXY TCP4 1.2.3", "GET / HTTP/1.1", ""})
+        require(!TcpServer::proxy_source(bad), std::string("refused: ") + bad);
+    ServerConfig cfg;
+    cfg.port = 10080;
+    cfg.port_public = 10443;
+    cfg.original_port = 10075;
+    Harness h(cfg);
+    h.connect(1, Platform::Vita);
+    const std::string key = h.begin(1);
+    h.create(1, key, "TlsPort", "pw");
+    h.send(1, mid::GetPolicy, request::policy(key, false));
+    h.send(1, mid::AccountLogin, request::login(key, "TlsPort", "pw"));
+    require(read_connect_info(h.take(1, mid::AccountLoginResponse).back().body, 0x28).port == 10443, "a port is sent to the front");
+    Frame ps2;
+    original_login(h, 2, "PlainPs2", &ps2);
+    require(read_connect_info(ps2.body, 0x28).port == 10075, "a PS2 is not");
+
+    TcpServer tcp;
+    std::string error;
+    tcp.expect_proxy_line(true);
+    if (!tcp.listen(0x7f000001u, 0, &error)) {
+        std::cout << "  (PROXY line over TCP skipped: " << error << ")\n";
+        return;
+    }
+    std::vector<std::uint32_t> from;
+    int frames = 0, gone = 0;
+    TcpServer::Events ev;
+    ev.connected = [&](std::uint32_t, std::uint32_t ip) { from.push_back(ip); };
+    ev.frame = [&](std::uint32_t, const Frame&) { ++frames; };
+    ev.disconnected = [&](std::uint32_t) { ++gone; };
+    const auto run = [&] {
+        for (int i = 0; i < 20; ++i) tcp.poll(5, ev);
+    };
+    const auto hello = encode_frame(ext::Hello, encode_hello(HelloInfo{}));
+    TcpClient good, clear;
+    require(good.connect(0x7f000001u, tcp.port(), 2000, &error) && clear.connect(0x7f000001u, tcp.port(), 2000, &error), "connect: " + error);
+    good.send(bytes("PROXY TCP4 203.0.1"));
+    run();
+    require(from.empty(), "half a line waits");
+    good.send(bytes("13.7 127.0.0.1 5555 10080\r\n"));
+    good.send(hello);
+    clear.send(hello);
+    run();
+    require(from == std::vector<std::uint32_t>{0xCB007107u} && frames == 1, "the player's own address, then the frames");
+    require(tcp.connection_count() == 1 && gone == 0, "a connection that did not come through the front ends unseen");
+    good.disconnect();
+    run();
+    require(gone == 1, "the named connection's end is reported");
+}
+
+// Without port_behind_tls (the default) the port listener is what it was: it reports a connection at once, with the
+// peer's own address, and passes on every byte as it came, also a PROXY line.
+void test_port_listener_default() {
+    const ServerConfig cfg;
+    require(!cfg.port_behind_tls && cfg.port_public == 0, "the encrypted port listener is off unless the settings name it");
+    TcpServer tcp;
+    std::string error;
+    if (!tcp.listen(0x7f000001u, 0, &error)) {
+        std::cout << "  (default listener skipped: " << error << ")\n";
+        return;
+    }
+    std::vector<std::uint32_t> from;
+    std::vector<std::uint8_t> seen;
+    int gone = 0;
+    TcpServer::Events ev;
+    ev.connected = [&](std::uint32_t, std::uint32_t ip) { from.push_back(ip); };
+    ev.raw = [&](std::uint32_t, std::span<const std::uint8_t> b) { seen.insert(seen.end(), b.begin(), b.end()); };
+    ev.disconnected = [&](std::uint32_t) { ++gone; };
+    const auto run = [&] {
+        for (int i = 0; i < 20; ++i) tcp.poll(5, ev);
+    };
+    TcpClient client;
+    require(client.connect(0x7f000001u, tcp.port(), 2000, &error), "connect: " + error);
+    run();
+    require(from == std::vector<std::uint32_t>{0x7f000001u} && seen.empty(), "a connection is reported before its first byte");
+    std::vector<std::uint8_t> sent = bytes("PROXY TCP4 203.0.113.7 127.0.0.1 5555 10080\r\n");
+    for (int i = 0; i < 256; ++i) sent.push_back(static_cast<std::uint8_t>(i));
+    client.send(sent);
+    run();
+    require(seen == sent && from.size() == 1, "every byte arrives as it was sent");
+    client.disconnect();
+    run();
+    require(gone == 1, "the connection's end is reported");
+}
+
 // 134on4 batch 2 (ONLINE.md §8.6): the lobby channels of the original client, every request as the decomp builds it.
 void test_original_channels() {
     ServerConfig cfg;
@@ -5208,6 +5472,9 @@ void test_online_server() {
     test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();
+    test_port_retail_flow();
+    test_port_behind_tls();
+    test_port_listener_default();
     test_original_channels();
     test_original_mgcl_host();
     test_original_wire_port_host();
