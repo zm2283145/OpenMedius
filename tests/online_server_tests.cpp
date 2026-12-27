@@ -3294,6 +3294,80 @@ void original_move(Harness& h, std::uint32_t from, std::uint32_t to, const std::
     h.send(to, mid::UpdateUserState, state);
 }
 
+// A native port that runs the original lobby code: it says Hello on the port listener and then sends the original's own
+// requests, in the original's order. It stays a port with its platform; the older port client keeps its meanings.
+void test_port_retail_flow() {
+    ServerConfig cfg;
+    cfg.original_port = 10075;
+    cfg.port = 10080;
+    Harness h(cfg);
+    const auto login = [&](std::uint32_t c, Platform platform, const std::string& name) {
+        h.connect(c, platform, 0);
+        h.inbox[c].clear();
+        std::vector<std::uint8_t> sb = original_request(0x1c, "1", "");
+        put_i32(sb, 0x18, 1);
+        h.send(c, mid::MediusSessionBegin, sb);
+        const std::string key = get_str(h.take_one(c, mid::MediusSessionBeginResponse).body, 0x1c, 17);
+        h.send(c, mid::SessionBegin, original_request(0x26, "1", key));
+        const Frame ip = h.take_one(c, mid::SessionBeginResponse);
+        require(get_str(ip.body, 0x15, 0x2c - 0x15) == "127.0.0.1" && get_i32(ip.body, 0x2c) == 0,
+                "after the original SessionBegin a port's 27 is GetMyIP");
+        h.send(c, mid::GetPolicy, original_request(0x2c, "USAGE", key));
+        h.take(c, mid::GetPolicyResponse);
+        std::vector<std::uint8_t> reg = original_request(0x6c, "1", key);
+        put_str(reg, 0x2c, 32, name);
+        put_str(reg, 0x4c, 32, "pw");
+        h.send(c, mid::AccountRegistration, reg);
+        h.take(c, mid::AccountRegistrationResponse);
+        std::vector<std::uint8_t> in = original_request(0x66, "1", key);
+        put_str(in, 0x26, 32, name);
+        put_str(in, 0x46, 32, "pw");
+        h.send(c, mid::AccountLogin, in);
+        const Frame lr = h.take_one(c, mid::AccountLoginResponse);
+        require(get_i32(lr.body, 0x18) == 0 && read_connect_info(lr.body, 0x28).port == 10080,
+                "a port logs in with the original's request and is sent to the port listener");
+        return key;
+    };
+    const auto move = [&](std::uint32_t from, std::uint32_t to, Platform platform, const std::string& key) {
+        h.server.on_disconnect(from);
+        h.connect(to, platform, 0);
+        h.inbox[to].clear();
+        std::vector<std::uint8_t> state(0x18, 0);
+        put_str(state, 0, 17, key);
+        put_i32(state, 0x14, 1);
+        h.send(to, mid::UpdateUserState, state);
+    };
+    const auto logged = [&](const std::string& text) {
+        return std::any_of(h.logs.begin(), h.logs.end(), [&](const std::string& l) { return l.find(text) != std::string::npos; });
+    };
+    const std::string pc = login(1, Platform::Pc, "PortPc"), vita = login(2, Platform::Vita, "PortVita");
+    require(logged("login: PortPc (id 1, pc)") && logged("login: PortVita (id 2, vita)"), "the server records each port's platform");
+    move(1, 11, Platform::Pc, pc);
+    move(2, 12, Platform::Vita, vita);
+    require(logged("login: PortPc resumed on conn 11") && logged("login: PortVita resumed on conn 12"),
+            "a port takes its login to the lobby connection by the SessionKey");
+    // SFOLobby's channel: 37 looks for it, 253 makes it, 53 joins it, 55 asks about it.
+    std::vector<std::uint8_t> find = original_request(msize::FindWorldByName, "1", pc);
+    put_str(find, 0x26, 32, "PortChannel");
+    h.send(11, mid::FindWorldByName, find);
+    require(!h.take(11, mid::FindWorldByNameResponse).empty(), "a port's channel search is answered");
+    // The PS2 is not affected: its login still names its own port, and it is logged as a PS2.
+    Frame ps2;
+    const std::string original = original_login(h, 3, "RealPs2", &ps2);
+    require(read_connect_info(ps2.body, 0x28).port == 10075 && logged("login: RealPs2 (id 3, ps2)"), "a PS2 stays a PS2");
+    // A port's key does not open a PS2's session, nor the other way round.
+    h.server.on_disconnect(11);
+    h.connect_original(20);
+    std::vector<std::uint8_t> state(0x18, 0);
+    put_str(state, 0, 17, vita);
+    put_i32(state, 0x14, 1);
+    h.send(20, mid::UpdateUserState, state);
+    require(!logged("resumed on conn 20"), "an original connection does not take over a port's open login");
+    // The older port client, which starts with 27 and never sends 3, keeps its own start.
+    h.connect(30, Platform::Pc);
+    require(h.begin(30).size() == 16, "the older port client's 27 still starts a session");
+}
+
 // 134on4 batch 2 (ONLINE.md §8.6): the lobby channels of the original client, every request as the decomp builds it.
 void test_original_channels() {
     ServerConfig cfg;
@@ -4623,6 +4697,7 @@ void test_online_server() {
     test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();
+    test_port_retail_flow();
     test_original_channels();
     test_original_mgcl_host();
     test_original_wire_port_host();

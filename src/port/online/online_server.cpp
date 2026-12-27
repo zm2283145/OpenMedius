@@ -1361,7 +1361,7 @@ void OmegaServer::maintain(std::uint64_t now) {
 void OmegaServer::on_disconnect(std::uint32_t conn) {
     auto it = conns_.find(conn);
     if (it == conns_.end()) return;
-    if (it->second.kind == ClientKind::Original && it->second.account_id && !it->second.session_key.empty()) {
+    if (it->second.retail_flow() && it->second.account_id && !it->second.session_key.empty()) {
         const std::uint64_t now = clock_ ? clock_() : 0;
         std::erase_if(resumable_, [&](const auto& kv) { return kv.second.until <= now; });
         resumable_[it->second.session_key] = {it->second.account_id, now + 120, it->second.banned_login,
@@ -1401,6 +1401,9 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     }
     // 134on4: the MLS connection's first request is UpdateUserState (SFOLobby_MediusConnectMLS 0x0044ce60 ->
     // MediusUpdateClientState 0x00468f78), whose SessionKey sits at +0 rather than +0x15.
+    // A native port that runs the original flow makes the same move; its new connection has said Hello by then.
+    if (c.kind == ClientKind::Port && c.helloed && !c.account_id && !c.medius_session && frame.type == mid::UpdateUserState)
+        resume_original(c, b, 0);
     if (c.kind == ClientKind::Original && !c.account_id && frame.type != mid::SessionBegin &&
         frame.type != mid::MediusSessionBegin)
         resume_original(c, b, frame.type == mid::UpdateUserState ? 0 : kSessionKeyOffset);
@@ -1413,7 +1416,7 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     switch (frame.type) {
     case mid::SessionBegin:
         // 134on4: registration 27 is GetMyIP; an original session that ran the real SessionBegin (3) is answered so.
-        if (c.kind == ClientKind::Original && c.medius_session) {
+        if (c.medius_session) {
             if (sized(msize::GetMyIP)) on_get_my_ip(c, b);
         } else if (sized(msize::SessionBegin)) {
             on_session_begin(c, b);
@@ -1452,7 +1455,7 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
         // 253 is MediusCreateChannel (class 4 entry 0). The port's own client creates its game with it (PORT-ONLY,
         // §9.4); the original creates a lobby channel (134on4 batch 2, ONLINE.md §8.6).
         if (!sized(msize::CreateGame)) break;
-        if (c.kind == ClientKind::Original) on_create_channel(c, b);
+        if (c.retail_flow()) on_create_channel(c, b);
         else on_create_game(c, b);
         break;
     case mid::CreateChannelExt:
@@ -1473,13 +1476,13 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
         if (sized(0x28)) on_channel_list(c, b);
         break;
     case mid::FindWorldByName:
-        if (c.kind == ClientKind::Original && sized(msize::FindWorldByName)) on_find_world_by_name(c, b);
+        if (c.retail_flow() && sized(msize::FindWorldByName)) on_find_world_by_name(c, b);
         break;
     case mid::JoinChannel:
-        if (c.kind == ClientKind::Original && sized(msize::JoinChannel)) on_join_channel(c, b);
+        if (c.retail_flow() && sized(msize::JoinChannel)) on_join_channel(c, b);
         break;
     case mid::ChannelInfo:
-        if (c.kind == ClientKind::Original && sized(msize::ChannelInfo)) on_channel_info(c, b);
+        if (c.retail_flow() && sized(msize::ChannelInfo)) on_channel_info(c, b);
         break;
     case mid::SetGameListFilter: if (sized(msize::SetGameListFilter)) on_set_game_list_filter(c, b); break;
     case mid::ClearGameListFilter: if (sized(0x2c)) on_clear_game_list_filter(c, b); break;
@@ -1573,7 +1576,7 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     // 134on4: the MAS connection may still be open when the MLS connection speaks (the two sockets are separate);
     // its login moves over by the same SessionKey.
     for (auto& [id, other] : conns_) {
-        if (id == c.id || other.kind != ClientKind::Original || !other.account_id || other.session_key != key) continue;
+        if (id == c.id || !other.retail_flow() || other.kind != c.kind || !other.account_id || other.session_key != key) continue;
         c.account_id = other.account_id;
         c.name = other.name;
         c.admin = other.admin;
@@ -1618,6 +1621,7 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     c.admin = a->admin;
     c.moderator = a->moderator;
     c.session_key = key;
+    c.medius_session = true;
     c.in_channel = true;
     if (const auto loc = account_location_.find(c.account_id); loc != account_location_.end())
         c.location_id = loc->second;
@@ -3347,7 +3351,7 @@ void OmegaServer::on_chat(Conn& c, std::span<const std::uint8_t> req) {
     // (PORT-ONLY mixing rule).
     const std::uint32_t room = channel_of(c);
     auto in_room = [&](const Conn& other) {
-        if (c.kind == ClientKind::Original && room && other.kind == ClientKind::Original) return channel_of(other) == room;
+        if (c.retail_flow() && room && other.retail_flow()) return channel_of(other) == room;
         return other.in_channel || other.world_id == c.world_id;
     };
     for (auto& [id, other] : conns_) {
@@ -3386,10 +3390,10 @@ void OmegaServer::on_player_list(Conn& c, std::span<const std::uint8_t> req) {
     std::vector<const Conn*> players;
     // 134on4 batch 2: an original client asks for its channel (+0x18 = lobby +0x1eac, set by SFOLobby_JoinChannel):
     // the players in that channel, plus the port sessions (the one lobby, PORT-ONLY mixing rule).
-    const std::uint32_t room = c.kind == ClientKind::Original ? static_cast<std::uint32_t>(get_i32(req, 0x18)) : 0;
+    const std::uint32_t room = c.retail_flow() ? static_cast<std::uint32_t>(get_i32(req, 0x18)) : 0;
     if (c.account_id)
         for (const auto& [id, other] : conns_)
-            if (other.account_id && (!room || other.kind == ClientKind::Port || channel_of(other) == room))
+            if (other.account_id && (!room || !other.retail_flow() || channel_of(other) == room))
                 players.push_back(&other);
     if (players.empty()) {
         auto r = response(req, msize::PlayerListResponse);

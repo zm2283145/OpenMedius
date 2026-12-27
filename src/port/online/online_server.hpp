@@ -631,6 +631,9 @@ private:
         bool hw_probed = false;
         bool hw_dcache_coherent = false;
         Platform platform() const { return kind == ClientKind::Original ? Platform::Ps2 : hello.platform; }
+        // The session speaks the original lobby flow: a PS2, or a native port that ran the real SessionBegin (3).
+        // The older port client starts with message 27 and keeps its own meanings of 27 and 253.
+        bool retail_flow() const { return kind == ClientKind::Original || medius_session; }
         bool has(std::uint32_t c) const { return kind == ClientKind::Port && helloed && (hello.caps & c) == c; }
     };
 
