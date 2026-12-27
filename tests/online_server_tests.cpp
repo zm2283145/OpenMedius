@@ -21,6 +21,7 @@
 #include "online_server.hpp"
 #include "online_tcp.hpp"
 #include "online_upnp.hpp"
+#include "online_web_uya.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2900,6 +2901,7 @@ void test_dns_responder() {
     DnsResponder dns;
     dns.add(kMasHostName, 0x0a010203u);
     for (const char* n : kDnasHostNames) dns.add(n, 0x0a010204u);
+    for (const char* n : kOutbreakHostNames) dns.add(n, 0x0a010203u);
     dns.add("*.example.test", 0x0a010205u);
     auto r = dns.handle(dns_query(0x1234, "syphonfilter-prod.pdonline.scea.com"), false);
     int rcode = -1;
@@ -2908,6 +2910,45 @@ void test_dns_responder() {
             "the MAS name answers with the server's address");
     r = dns.handle(dns_query(1, "GATE1.US.DNAS.PLAYSTATION.ORG."), false);
     require(r.kind == DnsResponder::Kind::Answer && dns_first_a(r.reply) == 0x0a010204u, "a DNAS name, any case");
+    for (const char* ob_host : {
+             "app01.reo.capcom.sf.yav4.com",
+             "snap01.reo.capcom.sf.yav4.com",
+             "snap01.capcom.client.sf.yav4.com",
+             "regweb.reo.capcom.sf.yav4.com",
+             "www01.kddi-mmbb.jp",
+             "kddi-mmbb.jp",
+         }) {
+        const auto obr = dns.handle(dns_query(0x22, ob_host), false);
+        require(obr.kind == DnsResponder::Kind::Answer && dns_first_a(obr.reply, &rcode) == 0x0a010203u && rcode == 0,
+                std::string("Outbreak DNS host answers with public IP: ") + ob_host);
+    }
+    {
+        ServerConfig ob_cfg;
+        require(ob_cfg.umbrellanet_state_file == "umbrellanet_state.json" &&
+                    ob_cfg.umbrellanet_rankings_file == "umbrellanet_rankings.json" &&
+                    !ob_cfg.umbrellanet_verbose_wire_log &&
+                    ob_cfg.umbrellanet_https_port == 0,
+                "UmbrellaNet defaults enable persistent state/rankings files and quiet wire logs");
+        parse_server_config(
+            "umbrellanet_http_port=10088\n"
+            "umbrellanet_https_port=8445\n"
+            "umbrellanet_tls_cert=/etc/omega/unet.crt\n"
+            "umbrellanet_tls_key=/etc/omega/unet.key\n"
+            "umbrellanet_state_file=/var/lib/omega_server/umbrellanet_state.json\n"
+            "umbrellanet_rankings_file=/var/lib/omega_server/umbrellanet_rankings.json\n"
+            "umbrellanet_f1_patch_file=/var/lib/omega_server/reobf1_v101.bin\n"
+            "umbrellanet_verbose_wire_log=1\n",
+            ob_cfg);
+        require(ob_cfg.umbrellanet_http_port == 10088 &&
+                    ob_cfg.umbrellanet_https_port == 8445 &&
+                    ob_cfg.umbrellanet_tls_cert == "/etc/omega/unet.crt" &&
+                    ob_cfg.umbrellanet_tls_key == "/etc/omega/unet.key" &&
+                    ob_cfg.umbrellanet_state_file == "/var/lib/omega_server/umbrellanet_state.json" &&
+                    ob_cfg.umbrellanet_rankings_file == "/var/lib/omega_server/umbrellanet_rankings.json" &&
+                    ob_cfg.umbrellanet_f1_patch_file == "/var/lib/omega_server/reobf1_v101.bin" &&
+                    ob_cfg.umbrellanet_verbose_wire_log,
+                "parse_server_config parses all UmbrellaNet 61eebbe TLS/persistence/patch keys");
+    }
     r = dns.handle(dns_query(2, "a.b.example.test"), false);
     require(dns_first_a(r.reply) == 0x0a010205u, "a wildcard entry");
     require(dns.handle(dns_query(2, "example.test"), false).kind == DnsResponder::Kind::Refuse, "the wildcard is below its suffix");
@@ -3157,7 +3198,7 @@ void test_original_connect_flow() {
     require(get_i32(h.take_one(1, mid::SetLocalizationParamsResponse).body, 0x18) == 0, "SetLocalizationParams (163 -> 164)");
     h.send(1, mid::GetLocations, mk(0x26, "1", key));  // SFOLobby_ServerMuisGetRegionList 0x00442d80
     const auto regions = h.take(1, mid::GetLocationsResponse);
-    static constexpr const char* kExpectedRegions[7] = {
+    static constexpr const char* kExpectedRegions[8] = {
         "USA",
         "EUROPE",
         "ASIA",
@@ -3165,14 +3206,15 @@ void test_original_connect_flow() {
         "EUROPE (CHEATS ALLOWED)",
         "ASIA (CHEATS ALLOWED)",
         "EXPERIMENTAL",
+        "FUNTUNA / OPENTUNA",
     };
-    require(regions.size() == 7, "the region list (141): 7 rows (USA, EUROPE, ASIA + CHEATS ALLOWED variants + EXPERIMENTAL)");
-    for (std::size_t i = 0; i < 7; ++i) {
+    require(regions.size() == 8, "the region list (141): 8 rows (USA, EUROPE, ASIA + CHEATS ALLOWED variants + EXPERIMENTAL + FUNTUNA)");
+    for (std::size_t i = 0; i < 8; ++i) {
         require(regions[i].body.size() == 0x64 &&
                     get_i32(regions[i].body, 0x18) == static_cast<std::int32_t>(i + 1) &&
                     get_str(regions[i].body, 0x1c, 64) == kExpectedRegions[i] &&
                     get_i32(regions[i].body, 0x5c) == 0 &&
-                    regions[i].body[0x60] == (i + 1 == 7 ? 1 : 0),
+                    regions[i].body[0x60] == (i + 1 == 8 ? 1 : 0),
                 "GetLocations row " + std::to_string(i + 1) + ": LocationID +18, name +1c, status +5c 0, EndOfList +60 (0x00446ea0)");
         require(std::string_view(OmegaServer::location_name(static_cast<std::int32_t>(i + 1))) == kExpectedRegions[i],
                 "OmegaServer::location_name matches region " + std::to_string(i + 1));
@@ -3180,8 +3222,8 @@ void test_original_connect_flow() {
     h.server.manage_sfos_region(7, "disable", "test");
     h.send(1, mid::GetLocations, mk(0x26, "1", key));
     const auto regions_disabled = h.take(1, mid::GetLocationsResponse);
-    require(regions_disabled.size() == 6 && regions_disabled.back().body[0x60] == 1,
-            "disabling EXPERIMENTAL hides region 7 from GetLocations and marks row 6 EndOfList");
+    require(regions_disabled.size() == 7 && regions_disabled.back().body[0x60] == 1,
+            "disabling EXPERIMENTAL hides region 7 from GetLocations and marks last row EndOfList");
     h.server.manage_sfos_region(7, "enable", "test");
     require(std::string_view(OmegaServer::location_name(99)) == "USA", "unknown location_id defaults to USA");
     for (std::int32_t loc_id : {99, 2, 3, 4, 5, 6, 7, 1}) {
@@ -3914,6 +3956,320 @@ void test_original_two_clients() {
     require(std::find(g.players.begin(), g.players.end(), id_b) == g.players.end() && g.players.size() == 1,
             "UpdateUserState(2) removes B from A's game so no ghost player remains");
     require(players(3).count("AgentA"), "A's lobby connection still answers the player list");
+
+    // Server-side CGNAT UDP relay: a remote joiner behind CGNAT (100.64.0.0/10 / Symmetric NAT port rotation)
+    // triggers ephemeral relay allocation, endpoint rewriting in MgclJoinGameRequest + JoinGameResponse, and
+    // source-learned cross-socket UDP forwarding.
+    {
+        ServerConfig rcfg;
+        rcfg.original_port = 10075;
+        rcfg.port = 10080;
+        rcfg.public_ip = "127.0.0.1";
+        Harness rh(rcfg);
+        rh.server.set_p2p_relay_bind_ip(0x7f000001u);
+
+        UdpSocket host_udp, joiner_udp;
+        std::string uerr;
+        require(host_udp.open(0x7f000001u, 0, &uerr) && joiner_udp.open(0x7f000002u, 0, &uerr),
+                "open local UDP sockets simulating PS2 host and CGNAT joiner");
+
+        const std::string rka = original_login(rh, 1, "HostR");
+        original_move(rh, 1, 2, rka);
+        rh.connect_original(31, 0x7f000002u);  // distinct remote public IP
+        std::vector<std::uint8_t> sb_b(msize::SessionBegin, 0);
+        put_str(sb_b, 0, 21, "1");
+        put_i32(sb_b, 0x28, 1);
+        rh.send(31, mid::SessionBegin, sb_b);
+        const std::string rkb = get_str(rh.take_one(31, mid::SessionBeginResponse).body, 0x30, 17);
+        rh.send(31, mid::GetPolicy, request::policy(rkb, false));
+        rh.take(31, mid::GetPolicyResponse);
+        rh.send(31, mid::AccountRegistration, request::registration(rkb, "JoinerCG", "pw"));
+        rh.take_one(31, mid::AccountRegistrationResponse);
+        rh.send(31, mid::AccountLogin, request::login(rkb, "JoinerCG", "pw"));
+        require(get_i32(rh.take_one(31, mid::AccountLoginResponse).body, 0x18) == 0, "JoinerCG login");
+
+        std::uint32_t rid_a = 0, rid_b = 0;
+        for (const auto& p : rh.server.players()) {
+            if (p.name == "HostR") rid_a = p.account_id;
+            if (p.name == "JoinerCG") rid_b = p.account_id;
+        }
+        require(rid_a && rid_b, "HostR and JoinerCG logged in");
+
+        // In Region 1 (USA), default p2p_relay_mode="experimental" preserves direct P2P even for CGNAT joiners:
+        rh.connect_original(4);
+        std::vector<std::uint8_t> rsb(0x38, 0);
+        put_str(rsb, 0, 21, "1");
+        put_i32(rsb, 0x18, 1);
+        put_i32(rsb, 0x1c, 10411);
+        put_i32(rsb, 0x20, 2);
+        rh.send(4, mid::MgclSessionBeginRequest, rsb);
+        const std::string rmkey_usa = get_str(rh.take_one(4, mid::MgclSessionBeginResponse).body, 0x90, 17);
+        std::vector<std::uint8_t> rauth(0x4c, 0);
+        put_str(rauth, 0, 21, "1");
+        put_i32(rauth, 0x18, 1);
+        put_i32(rauth, 0x1c, 1);
+        put_str(rauth, 0x20, 16, "127.0.0.1");
+        put_i32(rauth, 0x30, host_udp.port());
+        rh.send(4, mid::MgclAuthenticationRequest, rauth);
+        rh.take_one(4, mid::MgclAuthenticationResponse);
+        rh.server.on_disconnect(4);
+        rh.connect_original(5);
+        std::vector<std::uint8_t> rrep(0x20, 0);
+        put_str(rrep, 0, 17, rmkey_usa);
+        rh.send(5, mid::MgclServerReport, rrep);
+        std::vector<std::uint8_t> rcg(0x1d4, 0);
+        put_str(rcg, 0, 21, "1");
+        put_str(rcg, 0x15, 64, "HostR\t4\t0\t0\t" + std::to_string(rid_a));
+        put_i32(rcg, 0x55, static_cast<std::int32_t>(rid_a));
+        put_i32(rcg, 0x178, 10411);
+        put_i32(rcg, 0x17c, 4);
+        put_i32(rcg, 0x180, 1);
+        put_i32(rcg, 0x1b8, 2);
+        put_str(rcg, 0x1bc, 16, "192.168.1.10");
+        put_i32(rcg, 0x1cc, host_udp.port());
+        put_i32(rcg, 0x1d0, 1);
+        rh.send(5, mid::MgclCreateGameOnMeRequest, rcg);
+        const std::uint32_t usa_world = static_cast<std::uint32_t>(get_i32(rh.take_one(5, mid::MgclCreateGameOnMeResponse).body, 0x18));
+
+        std::vector<std::uint8_t> rj_usa = original_request(0xc4, "1", rkb);
+        put_i32(rj_usa, 0x28, static_cast<std::int32_t>(usa_world));
+        put_i32(rj_usa, 0x50, 2);
+        put_i32(rj_usa, 0x94, 1);
+        put_str(rj_usa, 0x98, 16, "127.0.0.2");
+        put_i32(rj_usa, 0xa8, 38346);
+        put_i32(rj_usa, 0xac, 2);
+        put_str(rj_usa, 0xb0, 16, "100.64.1.25");
+        put_i32(rj_usa, 0xc0, 6387);
+        rh.send(31, mid::JoinGameRequest, rj_usa);
+        const Frame rask_usa = rh.take_one(5, mid::MgclJoinGameRequest);
+        require(static_cast<std::uint16_t>(get_i32(rask_usa.body, 0x30)) == 38346 &&
+                    rh.server.p2p_relay().active_world_count() == 0,
+                "Region 1 (USA) stays on direct P2P when p2p_relay_mode is experimental");
+        rh.server.on_disconnect(5);
+
+        // Now HostR selects Region 7 (EXPERIMENTAL) and hosts a game there:
+        std::vector<std::uint8_t> pick_exp(msize::PickLocation, 0);
+        put_str(pick_exp, 0, 21, "1");
+        put_str(pick_exp, 0x15, 17, rka);
+        put_i32(pick_exp, 0x28, kLocationExperimental);
+        rh.send(2, mid::PickLocation, pick_exp);
+        rh.take_one(2, mid::PickLocationResponse);
+
+        rh.connect_original(6);
+        put_i32(rsb, 0x18, kLocationExperimental);
+        rh.send(6, mid::MgclSessionBeginRequest, rsb);
+        const std::string rmkey = get_str(rh.take_one(6, mid::MgclSessionBeginResponse).body, 0x90, 17);
+        rh.send(6, mid::MgclAuthenticationRequest, rauth);
+        rh.take_one(6, mid::MgclAuthenticationResponse);
+        rh.server.on_disconnect(6);
+        rh.connect_original(5);
+        put_str(rrep, 0, 17, rmkey);
+        rh.send(5, mid::MgclServerReport, rrep);
+        rh.send(5, mid::MgclCreateGameOnMeRequest, rcg);
+        const std::uint32_t rworld = static_cast<std::uint32_t>(get_i32(rh.take_one(5, mid::MgclCreateGameOnMeResponse).body, 0x18));
+
+        // JoinerCG reports CGNAT internal address 100.64.1.25 and a NAT-translated port (38346 != 6387),
+        // while its actual outbound UDP socket uses joiner_udp.port() (simulating Symmetric NAT port rotation):
+        std::vector<std::uint8_t> rj = original_request(0xc4, "1", rkb);
+        put_i32(rj, 0x28, static_cast<std::int32_t>(rworld));
+        put_i32(rj, 0x50, 2);
+        put_i32(rj, 0x94, 1);
+        put_str(rj, 0x98, 16, "127.0.0.2");
+        put_i32(rj, 0xa8, 38346);
+        put_i32(rj, 0xac, 2);
+        put_str(rj, 0xb0, 16, "100.64.1.25");
+        put_i32(rj, 0xc0, 6387);
+        rh.send(31, mid::JoinGameRequest, rj);
+
+        const Frame rask = rh.take_one(5, mid::MgclJoinGameRequest);
+        const std::uint16_t joiner_relay_port = static_cast<std::uint16_t>(get_i32(rask.body, 0x30));
+        require(rh.server.is_account_cgnat(rid_b) &&
+                    joiner_relay_port != 0 && joiner_relay_port != 38346 && joiner_relay_port != 6387 &&
+                    get_str(rask.body, 0x20, 16) == "127.0.0.1" &&
+                    get_str(rask.body, 0x38, 16) == "127.0.0.1" &&
+                    static_cast<std::uint16_t>(get_i32(rask.body, 0x48)) == joiner_relay_port,
+                "MgclJoinGameRequest rewrites both External and Internal NetAddress to the server relay endpoint");
+
+        std::vector<std::uint8_t> ryes(0x68, 0);
+        put_str(ryes, 0, 21, get_str(rask.body, 0, 21));
+        rh.send(5, mid::MgclJoinGameResponse, ryes);
+        const Frame rjr = rh.take_one(31, mid::JoinGameResponse);
+        const std::uint16_t host_relay_port = static_cast<std::uint16_t>(get_i32(rjr.body, 0x38));
+        require(host_relay_port != 0 && host_relay_port != host_udp.port() &&
+                    host_relay_port != joiner_relay_port &&
+                    get_str(rjr.body, 0x28, 16) == "127.0.0.1" &&
+                    get_str(rjr.body, 0x40, 16) == "127.0.0.1" &&
+                    static_cast<std::uint16_t>(get_i32(rjr.body, 0x50)) == host_relay_port,
+                "JoinGameResponse rewrites both External and Internal NetAddress to the host's relay endpoint");
+
+        // Host sends its initial rt_udp pre-accept packet to joiner_relay_port BEFORE JoinerCG has sent its first packet
+        // (JoinerCG's actual socket is on 127.0.0.1:joiner_udp.port(), not 127.0.0.2:38346):
+        const std::vector<std::uint8_t> host_pkt = {0x40, 0x00, 0x04, 0x00, 0x11, 0x22, 0x33, 0x44, 0x01, 0x00, 0x00, 0x00, 'H', 'O', 'S', 'T'};
+        const std::vector<std::uint8_t> joiner_pkt = {0x40, 0x00, 0x04, 0x00, 0x55, 0x66, 0x77, 0x88, 0x01, 0x00, 0x00, 0x00, 'J', 'O', 'I', 'N'};
+        require(host_udp.send_to(0x7f000001u, joiner_relay_port, host_pkt), "host sends to joiner relay port");
+        for (int tries = 0; tries < 20 && rh.server.poll_p2p_relay() == 0; ++tries) {}
+        // Now JoinerCG sends its rt_udp connect packet from its Symmetric-NAT port (joiner_udp.port()) to host_relay_port:
+        require(joiner_udp.send_to(0x7f000001u, host_relay_port, joiner_pkt), "joiner sends to host relay port");
+        for (int tries = 0; tries < 20 && rh.server.poll_p2p_relay() == 0; ++tries) {}
+
+        std::optional<UdpSocket::Datagram> rx_host, rx_joiner;
+        for (int tries = 0; tries < 20 && (!rx_host || !rx_joiner); ++tries) {
+            rh.server.poll_p2p_relay();
+            if (!rx_host) rx_host = host_udp.receive();
+            if (!rx_joiner) rx_joiner = joiner_udp.receive();
+        }
+        require(rx_host && rx_host->port == joiner_relay_port && rx_host->bytes == joiner_pkt,
+                "host receives joiner's packet from joiner_relay_port");
+        require(rx_joiner && rx_joiner->port == host_relay_port && rx_joiner->bytes == host_pkt,
+                "joiner receives host's replayed handshake packet from host_relay_port at its Symmetric-NAT port");
+
+        rh.server.on_disconnect(5);
+        require(rh.server.p2p_relay().active_world_count() == 0, "closing the world cleans up all CGNAT relay sockets");
+
+        // Cross-process EXPERIMENTAL region worker handoff (front-door 10075 -> worker 10078 via handoff_path):
+        const std::string handoff_file = "test_omega_handoff_exp.txt";
+        std::error_code ec;
+        std::filesystem::remove(handoff_file, ec);
+        ServerConfig mas_cfg;
+        mas_cfg.public_ip = "127.0.0.1";
+        mas_cfg.original_port = 10075;
+        mas_cfg.nat_port = 10075;
+        mas_cfg.sfos_region_ports[OmegaServer::kLocationExperimental] = 10078;
+        mas_cfg.handoff_path = handoff_file;
+        Harness mas_h(mas_cfg);
+
+        ServerConfig exp_cfg;
+        exp_cfg.public_ip = "127.0.0.1";
+        exp_cfg.original_port = 10078;
+        exp_cfg.nat_port = 10078;
+        exp_cfg.sfos_region_ports[OmegaServer::kLocationExperimental] = 10078;
+        exp_cfg.handoff_path = handoff_file;
+        Harness exp_h(exp_cfg);
+        // Share the same account for handoff login:
+        mas_h.connect_original(10);
+        const std::string exp_key = mas_h.begin(10);
+        mas_h.send(10, mid::GetPolicy, request::policy(exp_key, false));
+        mas_h.take(10, mid::GetPolicyResponse);
+        mas_h.create(10, exp_key, "ExpWorkerUser", "pw");
+        exp_h.accounts.create("ExpWorkerUser", "pw", 1000);
+        std::vector<std::uint8_t> pick7(msize::PickLocation, 0);
+        put_str(pick7, kSessionKeyOffset, kSessionKeyLength, exp_key);
+        put_i32(pick7, 0x28, OmegaServer::kLocationExperimental);
+        mas_h.send(10, mid::PickLocation, pick7);
+        (void)mas_h.take_one(10, mid::PickLocationResponse);
+
+        mas_h.send(10, mid::AccountLogin, request::login(exp_key, "ExpWorkerUser", "pw"));
+        const Frame login_resp = mas_h.take_one(10, mid::AccountLoginResponse);
+        require(get_i32(login_resp.body, kStatusOffset) == status::Success &&
+                    static_cast<std::uint16_t>(get_i32(login_resp.body, 0x40)) == 10078,
+                "AccountLoginResponse in EXPERIMENTAL region hands off ConnectInfo port to worker 10078");
+        mas_h.server.on_disconnect(10);
+
+        // Client connects to worker (10078) and resumes its session via handoff_path:
+        exp_h.connect_original(20);
+        std::vector<std::uint8_t> st20(msize::UpdateUserState, 0);
+        put_str(st20, 0, kSessionKeyLength, exp_key);
+        put_i32(st20, 0x14, 1);
+        exp_h.send(20, mid::UpdateUserState, st20);
+        require(exp_h.server.players().size() == 1 && exp_h.server.players()[0].name == "ExpWorkerUser",
+                "worker 10078 resumes the handed-off EXPERIMENTAL login session");
+        {
+            // Verify default EXPERIMENTAL region game fixes (tokyo_hazmat, carthage3_swat, ukraine_ivankov, audio_dialogue):
+            require(exp_h.server.sfos_region_fix_enabled(OmegaServer::kLocationExperimental, "tokyo_hazmat") &&
+                        exp_h.server.sfos_region_fix_enabled(OmegaServer::kLocationExperimental, "carthage3_swat") &&
+                        exp_h.server.sfos_region_fix_enabled(OmegaServer::kLocationExperimental, "ukraine_ivankov") &&
+                        exp_h.server.sfos_region_fix_enabled(OmegaServer::kLocationExperimental, "audio_dialogue") &&
+                        !exp_h.server.sfos_region_fix_enabled(OmegaServer::kLocationUsa, "ukraine_ivankov"),
+                    "default SFOS region fixes enabled only in EXPERIMENTAL");
+            const auto pokes = exp_h.take(20, rt::MemoryPoke);
+            std::map<std::uint32_t, std::uint32_t> poked_words;
+            for (const auto& pk : pokes) {
+                if (pk.body.size() >= 12) {
+                    const auto addr = static_cast<std::uint32_t>(get_i32(pk.body, 0));
+                    const auto len = static_cast<std::uint32_t>(get_i32(pk.body, 4));
+                    if (len == 4 && pk.body.size() == 12)
+                        poked_words[addr] = static_cast<std::uint32_t>(get_i32(pk.body, 8));
+                    else if (len >= 4 && pk.body.size() == 8 + len)
+                        poked_words[addr] = static_cast<std::uint32_t>(get_i32(pk.body, 8));
+                }
+            }
+            require(poked_words[0x000D0000u] == 0x0C03414Fu &&
+                        poked_words[0x001C8870u] == 0x08034000u &&
+                        poked_words[0x001C93C0u] == 0x0C034040u &&
+                        !poked_words.contains(0x003DE33Cu) &&
+                        !poked_words.contains(0x00133DE0u) &&
+                        !poked_words.contains(0x00133DE8u),
+                    "EXPERIMENTAL worker pokes global Audio Dialogue Manager in lobby and holds mission-scoped fixes until mission entry");
+
+            // Disabling audio_dialogue live via admin command unhooks 0x001C8870 back to vanilla 0x24080001:
+            exp_h.server.admin_command("region 7 fix audio_dialogue 0", "test");
+            const auto unhook_pokes = exp_h.take(20, rt::MemoryPoke);
+            bool restored_vanilla = false;
+            for (const auto& pk : unhook_pokes) {
+                if (pk.body.size() == 12 && static_cast<std::uint32_t>(get_i32(pk.body, 0)) == 0x001C8870u &&
+                    static_cast<std::uint32_t>(get_i32(pk.body, 8)) == 0x24080001u)
+                    restored_vanilla = true;
+            }
+            require(!exp_h.server.sfos_region_fix_enabled(OmegaServer::kLocationExperimental, "audio_dialogue") &&
+                        restored_vanilla,
+                    "disabling audio_dialogue restores vanilla instruction at 0x001C8870");
+            exp_h.server.admin_command("region 7 fix audio_dialogue 1", "test");
+            (void)exp_h.take(20, rt::MemoryPoke);
+        }
+
+        // Host starts MGCL session on front-door MAS (10075) for EXPERIMENTAL (location 7) and is handed off to 10078:
+        mas_h.connect_original(11);
+        std::vector<std::uint8_t> msb7(msize::MgclSessionBeginRequest, 0);
+        put_str(msb7, 0, kMessageIdLength, "M7");
+        put_i32(msb7, 0x18, OmegaServer::kLocationExperimental);
+        put_i32(msb7, 0x1c, 10411);
+        put_i32(msb7, 0x20, 2);
+        mas_h.send(11, mid::MgclSessionBeginRequest, msb7);
+        const Frame msbr7 = mas_h.take_one(11, mid::MgclSessionBeginResponse);
+        const std::string mkey7 = get_str(msbr7.body, 0x90, 17);
+        std::vector<std::uint8_t> ma7(msize::MgclAuthenticationRequest, 0);
+        put_str(ma7, 0, kMessageIdLength, "A7");
+        put_i32(ma7, 0x18, 1);
+        put_i32(ma7, 0x1c, 1);
+        put_str(ma7, 0x20, 16, "127.0.0.1");
+        put_i32(ma7, 0x30, 3658);
+        mas_h.send(11, mid::MgclAuthenticationRequest, ma7);
+        const Frame mar7 = mas_h.take_one(11, mid::MgclAuthenticationResponse);
+        require(mar7.body[0x15] == 0 && static_cast<std::uint16_t>(get_i32(mar7.body, 0x30)) == 10078,
+                "MgclAuthenticationResponse for EXPERIMENTAL hands off ConnectInfo port to worker 10078");
+        mas_h.server.on_disconnect(11);
+
+        // Host connects MGCL socket to worker (10078) and creates Carthage 3 (mission 2) game on worker:
+        exp_h.connect_original(21);
+        std::vector<std::uint8_t> mrep7(msize::MgclServerReport, 0);
+        put_str(mrep7, 0, 17, mkey7);
+        exp_h.send(21, mid::MgclServerReport, mrep7);
+        std::vector<std::uint8_t> mcg7(msize::MgclCreateGameOnMeRequest, 0);
+        put_str(mcg7, 0, kMessageIdLength, "C7");
+        put_str(mcg7, 0x15, 64, "ExpWorkerUser\t4\t2\t0\t1");
+        put_i32(mcg7, 0x178, 10411);
+        put_i32(mcg7, 0x17c, 4);
+        put_i32(mcg7, 0x180, 1);
+        exp_h.send(21, mid::MgclCreateGameOnMeRequest, mcg7);
+        const Frame mcgr7 = exp_h.take_one(21, mid::MgclCreateGameOnMeResponse);
+        require(mcgr7.body[0x15] == 0 && exp_h.server.games().size() == 1 && mas_h.server.games().empty(),
+                "MGCL game in EXPERIMENTAL region is created on worker 10078 and isolated from MAS 10075");
+        {
+            const auto host_pokes = exp_h.take(20, rt::MemoryPoke);
+            std::map<std::uint32_t, std::uint32_t> host_words;
+            for (const auto& pk : host_pokes) {
+                if (pk.body.size() >= 12)
+                    host_words[static_cast<std::uint32_t>(get_i32(pk.body, 0))] =
+                        static_cast<std::uint32_t>(get_i32(pk.body, 8));
+            }
+            require(host_words[0x00365600u] == 0xDFBF0030u &&
+                        host_words[0x00133DE0u] == 0x080D9580u &&
+                        !host_words.contains(0x003DE33Cu) &&
+                        !host_words.contains(0x00133DE8u),
+                    "hosting Carthage 3 pokes host-only Carthage 3 cave/hook without hooking Tokyo or Ukraine");
+        }
+        std::filesystem::remove(handoff_file, ec);
+    }
 }
 
 // PORT-ONLY (132on2g, ONLINE.md §6.15): the recent players (cap::Social, ext 0xF080 -> 0xF081) and the chat filter
@@ -4335,15 +4691,20 @@ void test_discord_and_mission_decode() {
             "online_filter_name maps 0..4");
     require(format_game_display("Gabe\t4\t3\t2\t100") == "Gabe - Belarus 1 (Cell Only)",
             "format_game_display decodes PS2 tab-delimited game name with regular dash");
-    require(OmegaServer::location_name(1) == "USA" && OmegaServer::location_name(2) == "EUROPE" &&
-                OmegaServer::location_name(3) == "ASIA" &&
-                OmegaServer::location_name(4) == "USA (CHEATS ALLOWED)" &&
-                OmegaServer::location_name(5) == "EUROPE (CHEATS ALLOWED)" &&
-                OmegaServer::location_name(6) == "ASIA (CHEATS ALLOWED)" &&
-                OmegaServer::location_name(7) == "EXPERIMENTAL",
-            "location_name maps all 7 regions");
+    require(std::string_view(OmegaServer::location_name(1)) == "USA" &&
+                std::string_view(OmegaServer::location_name(2)) == "EUROPE" &&
+                std::string_view(OmegaServer::location_name(3)) == "ASIA" &&
+                std::string_view(OmegaServer::location_name(4)) == "USA (CHEATS ALLOWED)" &&
+                std::string_view(OmegaServer::location_name(5)) == "EUROPE (CHEATS ALLOWED)" &&
+                std::string_view(OmegaServer::location_name(6)) == "ASIA (CHEATS ALLOWED)" &&
+                std::string_view(OmegaServer::location_name(7)) == "EXPERIMENTAL" &&
+                std::string_view(OmegaServer::location_name(8)) == "FUNTUNA / OPENTUNA",
+            "location_name maps all 8 regions");
 
-    Harness h;
+    ServerConfig cfg;
+    cfg.public_ip = "192.0.2.42";
+    cfg.discord_card.show_top_logo = true;  // Previously saved SFOS layouts may still request a logo.
+    Harness h(cfg);
     struct Event {
         std::uint32_t world_id = 0;
         OmegaServer::DiscordAction action{};
@@ -4383,23 +4744,78 @@ void test_discord_and_mission_decode() {
                 events.size() == 1 && events[0].action == OmegaServer::DiscordAction::Test && events[0].world_id == 0 &&
                 events[0].payload.find("\"username\":\"Omega Server\"") != std::string::npos &&
                 events[0].payload.find("\xF0\x9F\x9F\xA2 Syphon Filter: The Omega Strain (NTSC-U/C) (Test)") != std::string::npos &&
-                events[0].payload.find("\"description\":\"Mission: Carthage 3\"") != std::string::npos &&
+                events[0].payload.find("\"description\":\"**Mission:** Carthage 3\"") != std::string::npos &&
                 events[0].payload.find("Server Region") != std::string::npos &&
                 events[0].payload.find("Join Filter") != std::string::npos &&
                 events[0].payload.find("Max Agents") != std::string::npos &&
                 events[0].payload.find("PS2 / PCSX2 / PS3") != std::string::npos &&
-                events[0].payload.find("Cobra: **Daniel** - T4") != std::string::npos &&
+                events[0].payload.find("**Cobra:** Daniel\"") != std::string::npos &&
                 events[0].payload.find("Agency Cell") == std::string::npos &&
                 events[0].payload.find("web:Daniel") == std::string::npos &&
                 events[0].payload.find("\xE2\x80\x94") == std::string::npos,
-            "discord test queues a test payload with Cobra codename, T4 rank, and no em-dash");
+            "discord test queues a test payload with bold Cobra codename, non-bold name, and no rank");
+    const auto& card = events[0].payload;
+    for (bool edit : {false, true}) {
+        const auto dns = discord_dns_content(cfg.public_ip, false);
+        const auto image = discord_sfos_image_payload(dns, "Omega \"Server\"", edit);
+        const auto root = web_uya::JsonReader(image).parse().object;
+        require(root.at("flags").raw == "32768" && !root.contains("content") && !root.contains("embeds") &&
+                    (edit ? !root.contains("username") : root.at("username").text == "Omega \"Server\""),
+                "rendered SFOS cards use Components V2, with username only on creation");
+        const auto& containers = root.at("components").array;
+        require(containers.size() == 1 && containers.front().object.at("type").raw == "17",
+                "one shared container for the DNS block and image");
+        const auto& items = containers.front().object.at("components").array;
+        require(items.size() == 2 && items[0].object.at("type").raw == "10" &&
+                    items[0].object.at("content").text == "**DNS:**\n```\n192.0.2.42\n```" &&
+                    items[1].object.at("type").raw == "12" &&
+                    items[1].object.at("items").array.at(0).object.at("media").object.at("url").text == "attachment://card.png",
+                "copyable IP above the attached image on creation and edits");
+        const auto& attachments = root.at("attachments").array;
+        require(attachments.size() == 1 && attachments.front().object.at("id").raw == "0" &&
+                    attachments.front().object.at("filename").text == "card.png",
+                "only the current card is retained when replacing the attachment");
+    }
+    require(card.find("\"content\":\"**DNS:**\\n```\\n192.0.2.42\\n```\"") != std::string::npos &&
+                card.find("DNS:") == card.rfind("DNS:") &&
+                card.find("\"thumbnail\"") == std::string::npos &&
+                card.find("attachment://right_us.png") != std::string::npos,
+            "SFOS sends only the IP in a copyable block above the cover-only embed");
+    require(h.server.social().create_clan(900002, "Guest Cell").first == 0, "give the sample guest a cell");
+    // Live 2/2 PS2 MGCL room: Playing (yellow #fdcb58 = 16632664) -> Ended (red)
+    require(h.server.admin_command("discord test progress pal 4 0", "web:Daniel").find("sent") != std::string::npos &&
+                events.back().payload.find("\"color\":16632664") != std::string::npos,
+            "Playing state uses yellow border");
+    events.clear();
     require(h.server.admin_command("discord test full pal 4 2", "web:Daniel").find("sent") != std::string::npos &&
-                events.size() == 2 &&
-                events[1].payload.find("Syphon Filter: The Omega Strain (PAL) (Test)") != std::string::npos &&
-                events[1].payload.find("Mission: Belarus 2") != std::string::npos &&
-                events[1].payload.find("\"name\":\"Agency Cell\",\"value\":\"IPCA\"") != std::string::npos &&
-                events[1].payload.find("Cobra: **Daniel** - T4\\nPython: **Lian** - O3\\nViper: **Gabe** - C6\\nDragon: **Teresa** - R3") != std::string::npos,
-            "discord test with Cell Only filter includes Agency Cell and all 4 slot codenames");
+                events.size() == 1 &&
+                events[0].payload.find("\"color\":5614830") != std::string::npos &&
+                events[0].payload.find("Syphon Filter: The Omega Strain (PAL) (Test)") != std::string::npos &&
+                events[0].payload.find("**Mission:** Belarus 2") != std::string::npos &&
+                events[0].payload.find("\"name\":\"Agency Cell\",\"value\":\"\xE2\x88\x85 No cell\"") != std::string::npos &&
+                events[0].payload.find("Cell Only") != std::string::npos &&
+                events[0].payload.find("**Cobra:** Daniel\\n**Python:** Lian\\n**Viper:** Gabe\\n**Dragon:** Teresa") != std::string::npos,
+            "Cell Only does not borrow a guest's cell when the host has none");
+    require(h.server.social().create_clan(900001, "Host Cell").first == 0 &&
+                h.server.admin_command("discord test full pal 4 2", "web:Daniel").find("sent") != std::string::npos &&
+                events.back().payload.find("\"name\":\"Agency Cell\",\"value\":\"Host Cell\"") != std::string::npos,
+            "Cell Only uses the host's actual cell");
+    auto with_icons = h.server.config().discord_card;
+    with_icons.player_show_platform = true;
+    with_icons.icon_ps2 = "<:ps2:123456789012345678>";
+    with_icons.always_green_border = true;
+    require(h.server.admin_command("discord card " + format_discord_card_config(with_icons), "console").find("saved") != std::string::npos &&
+                h.server.admin_command("discord test full", "web:Daniel").find("sent") != std::string::npos &&
+                events.back().payload.find("**Cobra:** Daniel <:ps2:123456789012345678>\\n**Python:** Lian <:ps2:123456789012345678>") != std::string::npos,
+            "SFOS appends each platform emoji after the agent's name with a space");
+    require(events.back().payload.find("\"color\":7909721") != std::string::npos &&
+                h.server.admin_command("discord test ended", "web:Daniel").find("sent") != std::string::npos &&
+                events.back().payload.find("\"color\":7909721") != std::string::npos &&
+                events.back().payload.find("Ended") != std::string::npos &&
+                events.back().payload.find("\xF0\x9F\x94\xB4") != std::string::npos,
+            "fixed green applies to full and ended cards without changing the ended badge or red circle");
+    require(h.server.admin_command("discord card player_show_platform=1;icon_pc=%5BPC%5D;", "console").find("saved") != std::string::npos,
+            "a saved layout without a border setting restores status colors for live updates");
     events.clear();
 
     h.connect(1, Platform::Pc);
@@ -4418,7 +4834,8 @@ void test_discord_and_mission_decode() {
     const std::uint32_t wid = h.host(1, "Gabe\t2\t5\t0\t1");
     require(events.size() == 1 && events[0].world_id == wid &&
                 events[0].action == OmegaServer::DiscordAction::Create &&
-                events[0].payload.find("Mission: Yemen 2") != std::string::npos &&
+                events[0].payload.find("\"color\":7909721") != std::string::npos &&
+                events[0].payload.find("**Mission:** Yemen 2") != std::string::npos &&
                 events[0].payload.find("EUROPE (CHEATS ALLOWED)") != std::string::npos &&
                 events[0].payload.find("Open to join") != std::string::npos &&
                 events[0].payload.find("\"name\":\"Max Agents\",\"value\":\"2\"") != std::string::npos,
@@ -4426,11 +4843,12 @@ void test_discord_and_mission_decode() {
     require(get_i32(h.join(2, wid).body, kStatusOffset) == status::Success, "Lian joins 2-player game");
     require(events.size() == 2 && events[1].world_id == wid &&
                 events[1].action == OmegaServer::DiscordAction::Update &&
+                events[1].payload.find("\"color\":5614830") != std::string::npos &&
                 events[1].payload.find("Full") != std::string::npos &&
-                events[1].payload.find("In Progress") == std::string::npos &&
+                events[1].payload.find("Playing") == std::string::npos &&
                 events[1].payload.find("Players (2/2)") != std::string::npos &&
-                events[1].payload.find("Cobra: **Gabe** - R1\\nPython: **Lian** - R1") != std::string::npos,
-            "Filling the room in loadout emits Full (not In Progress) and groups Cobra + Python slots");
+                events[1].payload.find("**Cobra:** Gabe [PC]\\n**Python:** Lian [PC]") != std::string::npos,
+            "Filling the room in loadout emits Full (not Playing) and groups Cobra + Python slots");
     // Host starts the mission and reports WorldStatus = kWorldClosed:
     WorldReportFields wr;
     wr.world = static_cast<std::int32_t>(wid);
@@ -4439,15 +4857,17 @@ void test_discord_and_mission_decode() {
     h.send(1, mid::WorldReport, request::world_report("", wr));
     require(events.size() == 3 && events[2].world_id == wid &&
                 events[2].action == OmegaServer::DiscordAction::Update &&
-                events[2].payload.find("In Progress") != std::string::npos,
-            "WorldReport transitions the full loadout room to In Progress");
+                events[2].payload.find("\"color\":16632664") != std::string::npos &&
+                events[2].payload.find("Playing") != std::string::npos,
+            "WorldReport transitions the full loadout room to Playing");
     h.send(1, ext::LeaveGame, {});
     h.send(2, ext::LeaveGame, {});
     require(events.size() >= 4 && events.back().world_id == wid &&
                 events.back().action == OmegaServer::DiscordAction::End &&
+                events.back().payload.find("\"color\":14495300") != std::string::npos &&
                 events.back().payload.find("Ended") != std::string::npos &&
-                events.back().payload.find("Session Time") != std::string::npos,
-            "Closing the game emits DiscordAction::End with Ended badge and Session Time");
+                events.back().payload.find("Session Duration") != std::string::npos,
+            "Closing the game emits DiscordAction::End with Ended badge and Session Duration");
     events.clear();
     h.server.on_disconnect(1);
     h.server.on_disconnect(2);
@@ -4492,7 +4912,7 @@ void test_discord_and_mission_decode() {
     h.send(12, mid::MgclJoinGameResponse, jresp);
     h.take_one(11, mid::JoinGameResponse);
     require(events.size() == 2 && events[1].payload.find("Full") != std::string::npos &&
-                events[1].payload.find("In Progress") == std::string::npos,
+                events[1].payload.find("Playing") == std::string::npos,
             "2/2 PS2 MGCL room in loadout shows Full");
     WorldReportFields wr_ps2;
     wr_ps2.world = static_cast<std::int32_t>(wid_ps2);
@@ -4508,23 +4928,38 @@ void test_discord_and_mission_decode() {
     put_i32(probe_reply, 9, 9);
     h.send(10, rt::CheatQuery, probe_reply);
     require(!h.server.games().at(wid_ps2).in_progress, "zero admission flags keep PS2 room in Full Loadout state");
+    probe_reply[13] = 1;  // D_005723F8 = 1 (host pressed Ready in Loadout, still waiting)
+    h.send(10, rt::CheatQuery, probe_reply);
+    require(!h.server.games().at(wid_ps2).in_progress, "D_005723F8 Ready flag keeps PS2 room in Full Loadout state");
     probe_reply[13 + 8] = 1;  // D_00572400 = 1 (mission launched)
     h.send(10, rt::CheatQuery, probe_reply);
     require(h.server.games().at(wid_ps2).in_progress &&
-                events.back().payload.find("In Progress") != std::string::npos,
-            "non-zero admission flag transitions PS2 room to In Progress");
+                events.back().payload.find("Playing") != std::string::npos,
+            "non-zero admission flag transitions PS2 room to Playing");
+
+    // Match creation & join install the USB keyboard chat handler (0x000D1600 prompt + 0x000D1800 kbd_stub +
+    // PAL cMachine_KeyboardHandler hook at 0x00175CE4):
+    const auto init_pokes = h.take(10, rt::MemoryPoke);
+    require(init_pokes.size() == 12 &&
+                static_cast<std::uint32_t>(get_i32(init_pokes[9].body, 0)) == 0x000D1600u &&
+                static_cast<std::uint32_t>(get_i32(init_pokes[10].body, 0)) == 0x000D1800u &&
+                static_cast<std::uint32_t>(get_i32(init_pokes[11].body, 0)) == 0x00175CE4u,
+            "match entry installs PS2 USB keyboard chat handler (Y to open, Enter to send)");
+    h.take(11, rt::MemoryPoke);
 
     // In-match & Loadout HUD chat injection: send_match_chat immediately pokes the bottom-left scrolling colored
-    // overlay (0x01FF8000 code + 0x01FF8300..0x01FF8540 slots + PAL vtables 0x004E95CC/0x004E963C) via RT MemoryPoke
-    // (0x1e), and also queries PAL g_Hud (0x004F1CA4) via RT CheatQuery (0x1d) for cInfoBar fallback.
+    // overlay (0x000D1000 code + 0x000D1300..0x000D1540 slots + PAL vtables 0x004E95CC/0x004E963C) via RT MemoryPoke
+    // (0x1e) without overwriting 0x000D1600, and queries PAL g_Hud (0x004F1CA4) via RT CheatQuery (0x1d).
     require(h.server.send_match_chat(wid_ps2, "Lian", "Cover me at the vault"), "send_match_chat succeeds");
     const auto overlay_pokes = h.take(10, rt::MemoryPoke);
     require(overlay_pokes.size() == 9 &&
-                static_cast<std::uint32_t>(get_i32(overlay_pokes[0].body, 0)) == 0x01FF8000u &&
-                static_cast<std::uint32_t>(get_i32(overlay_pokes[1].body, 0)) == 0x01FF8300u &&
+                static_cast<std::uint32_t>(get_i32(overlay_pokes[0].body, 0)) == 0x000D1000u &&
+                static_cast<std::uint32_t>(get_i32(overlay_pokes[1].body, 0)) == 0x000D1300u &&
                 get_str(overlay_pokes[1].body, 8 + 0x30, 0x90) == "Lian : \x12" "Cover me at the vault" &&
                 static_cast<std::uint32_t>(get_i32(overlay_pokes[6].body, 0)) == 0x004E95CCu,
             "send_match_chat immediately pokes PS2 bottom-left scrolling colored chat overlay");
+    h.take(11, rt::MemoryPoke);
+    h.take(11, rt::CheatQuery);
     const auto hud_q = h.take_one(10, rt::CheatQuery);
     require(hud_q.body.size() == 13 && static_cast<std::uint32_t>(get_i32(hud_q.body, 1)) == 0x48554400u &&
                 static_cast<std::uint32_t>(get_i32(hud_q.body, 5)) == 0x004F1CA4u,
@@ -4543,17 +4978,33 @@ void test_discord_and_mission_decode() {
                 hud_poke.body[8 + 0x90] == 10 && hud_poke.body[8 + 0x91] == 1,
             "valid g_Hud pointer triggers RT MemoryPoke (0x1e) into cInfoBar slot 0");
 
-    // Hardware probe (0x48575031 D-Cache coherency + 0x48575032 ROMVER): distinguishes Real PS2, PCSX2, and PS3.
-    auto send_hw_probe_reply = [&](std::uint32_t conn_id, std::uint32_t cached_read_val, const char* romver14) {
+    // In-match USB keyboard Enter sends MediusSendChatMessage with type = 2 -> broadcast to match overlay & chat_log:
+    std::vector<std::uint8_t> kbd_chat(msize::ChatMessage, 0);
+    put_str(kbd_chat, 0, kMessageIdLength, "1");
+    put_i32(kbd_chat, 0x28, 2);  // type = 2 (in-match USB keyboard chat)
+    put_str(kbd_chat, 0x30, 64, "On my way");
+    h.send(11, mid::ChatMessage, kbd_chat);
+    const auto kbd_overlay_pokes = h.take(10, rt::MemoryPoke);
+    require(kbd_overlay_pokes.size() == 9 &&
+                get_str(kbd_overlay_pokes[1].body, 8 + 0x30, 0x90).find("On my way") != std::string::npos &&
+                h.server.games().at(wid_ps2).chat_log.size() == 2,
+            "PS2 USB keyboard MediusSendChatMessage (type=2) broadcasts to match overlay and web portal chat log");
+    h.take(10, rt::CheatQuery);
+    h.take(11, rt::MemoryPoke);
+    h.take(11, rt::CheatQuery);
+
+    // Hardware probe (0x48575031 VIF0_MARK 32-bit latch + 0x48575033 ROMDIR -> 0x48575032 ROMVER):
+    // distinguishes Real PS2, PCSX2, and PS3.
+    auto send_hw_probe_reply = [&](std::uint32_t conn_id, std::uint32_t mark_read_val, const char* romver14) {
         std::vector<std::uint8_t> r1(13 + 4, 0);
         put_i32(r1, 1, static_cast<std::int32_t>(0x48575031u));
-        put_i32(r1, 5, static_cast<std::int32_t>(0x01FF82E0u));
+        put_i32(r1, 5, static_cast<std::int32_t>(0x10003830u));
         put_i32(r1, 9, 4);
-        put_i32(r1, 13, static_cast<std::int32_t>(cached_read_val));
+        put_i32(r1, 13, static_cast<std::int32_t>(mark_read_val));
         h.send(conn_id, rt::CheatQuery, r1);
         std::vector<std::uint8_t> r2(13 + 14, 0);
         put_i32(r2, 1, static_cast<std::int32_t>(0x48575032u));
-        put_i32(r2, 5, static_cast<std::int32_t>(0x1FC7FF52u));
+        put_i32(r2, 5, static_cast<std::int32_t>(0x1FC03490u));
         put_i32(r2, 9, 14);
         std::memcpy(r2.data() + 13, romver14, 14);
         h.send(conn_id, rt::CheatQuery, r2);
@@ -4563,12 +5014,57 @@ void test_discord_and_mission_decode() {
             if (p.conn == cid) return p.os;
         return std::string{};
     };
-    send_hw_probe_reply(10, 0x50435358u, "0160AC20020207");
-    require(os_of_conn(10) == "pcsx2", "coherent D-Cache + 0160 ROMVER detected as pcsx2");
+    // Verify ROMDIR (0x48575033) parsing resolves the exact ROMVER address (0x1FC03490):
+    {
+        std::vector<std::uint8_t> romdir_reply(13 + 256, 0);
+        put_i32(romdir_reply, 1, static_cast<std::int32_t>(0x48575033u));
+        put_i32(romdir_reply, 5, static_cast<std::int32_t>(0x1FC02700u));
+        put_i32(romdir_reply, 9, 256);
+        const std::size_t base = 13 + 0x40;
+        std::memcpy(romdir_reply.data() + base + 0, "RESET\0\0\0\0\0", 10);
+        put_i32(romdir_reply, base + 12, 0x2740);
+        std::memcpy(romdir_reply.data() + base + 16, "ROMDIR\0\0\0\0", 10);
+        put_i32(romdir_reply, base + 28, 0x0610);
+        std::memcpy(romdir_reply.data() + base + 32, "EXTINFO\0\0\0", 10);
+        put_i32(romdir_reply, base + 44, 0x0740);
+        std::memcpy(romdir_reply.data() + base + 48, "ROMVER\0\0\0\0", 10);
+        put_i32(romdir_reply, base + 60, 0x0010);
+        h.send(10, rt::CheatQuery, romdir_reply);
+        const auto romver_q = h.take_one(10, rt::CheatQuery);
+        require(romver_q.body.size() == 13 &&
+                    static_cast<std::uint32_t>(get_i32(romver_q.body, 1)) == 0x48575032u &&
+                    static_cast<std::uint32_t>(get_i32(romver_q.body, 5)) == 0x1FC03490u &&
+                    get_i32(romver_q.body, 9) == 14,
+                "ROMDIR parser locates ROMVER at 0x1FC03490 inside rom0:");
+    }
+    send_hw_probe_reply(10, 0x50430000u, "0160AC20020207");
+    require(os_of_conn(10) == "pcsx2", "32-bit VIF0_MARK latch + 0160 ROMVER detected as pcsx2");
+    send_hw_probe_reply(11, 0x50430000u, "0160AC20020207");
+    require(events.back().payload.find("**Python:** Lian [PCSX2]") != std::string::npos,
+            "a recognized emulator gets its own roster icon");
+    send_hw_probe_reply(11, 0x00000000u, "0160AC20020207");
+    require(os_of_conn(11) == "ps2" &&
+                events.back().payload.find("**Python:** Lian [PS2]") != std::string::npos &&
+                events.back().payload.find("**Cobra:** Gabe [PCSX2]") != std::string::npos,
+            "16-bit VIF0_MARK hardware readback switches the guest to real PS2 without changing the host");
     send_hw_probe_reply(10, 0x00000000u, "0160AC20020207");
-    require(os_of_conn(10) == "ps2", "non-coherent D-Cache + 0160 ROMVER detected as real ps2");
+    require(os_of_conn(10) == "ps2", "16-bit VIF0_MARK + 0160 ROMVER detected as real ps2");
     send_hw_probe_reply(10, 0x00000000u, "0210AC20060901");
     require(os_of_conn(10) == "ps3", "0210 ROMVER detected as ps3");
+    send_hw_probe_reply(11, 0x50430000u, "0160AC20020207");
+    h.server.on_disconnect(11);
+    h.connect_original(13);
+    require(h.sign_in(13, "Lian", "pw") == status::Success && os_of_conn(13).empty(),
+            "a fresh login on another device does not inherit the previous PCSX2 result");
+    // Verify a port client (even without an os string) is never sent RT hardware probe packets:
+    h.server.on_disconnect(13);
+    h.connect(14, Platform::Pc);
+    require(h.sign_in(14, "Lian", "pw") == status::Success, "port login");
+    h.send(14, mid::PickLocation, pick);
+    h.take_one(14, mid::PickLocationResponse);
+    require(h.take(14, rt::MemoryPoke).empty() && h.take(14, rt::CheatQuery).empty(),
+            "port clients never receive PS2 RT hardware probes");
+    h.server.on_disconnect(14);
 
     // Multi-game module isolation, per-game maintenance/drain, and per-game moderators:
     require(h.server.game_id_for_app(10684) == "rcuya" && h.server.game_id_for_app(10683) == "rcuya" &&
@@ -4584,6 +5080,95 @@ void test_discord_and_mission_decode() {
             "per-game moderator scoped to socom2 only");
     require(h.server.admin_command("gamemodule drain sfos", "console").find("closed 1") != std::string::npos,
             "draining sfos closes active sfos room");
+
+    // Outbreak (reobf1 / reobf2) Discord live timestamps (<t:EPOCH:R>), survivor telemetry cards, and 20s throttling:
+    events.clear();
+    const std::string ob_hook = "https://discord.com/api/webhooks/523456789012345678/outbreakwebhooktoken11111111111111";
+    require(h.server.admin_command("discord mod reobf1 set " + ob_hook, "console").find("saved") != std::string::npos,
+            "configure reobf1 Discord webhook");
+    require(h.server.discord_card_for_module("reobf1").title_us.find("Resident Evil Outbreak") != std::string::npos,
+            "default reobf1 card uses Outbreak title rather than SFOS");
+    require(h.server.admin_command("discord mod reobf1 test progress us 0 2", "web:Leon").find("sent") != std::string::npos &&
+                events.size() == 1 &&
+                events[0].payload.find("<t:") != std::string::npos &&
+                events[0].payload.find(":R>") != std::string::npos &&
+                events[0].payload.find("\"name\":\"Session Time\"") != std::string::npos &&
+                events[0].payload.find("\"outbreak_card\":{\"game_id\":\"reobf1\"") != std::string::npos &&
+                events[0].payload.find("\"J's BAR\"") != std::string::npos &&
+                events[0].payload.find("\"depart_reason\":\"died\"") != std::string::npos,
+            "Outbreak Discord test emits native live <t:...:R> timer, Session Time field, and structured survivor telemetry");
+
+    events.clear();
+    OmegaServer::OutbreakSnapshot ob;
+    ob.running = true;
+    ob.reobf1.enabled = true;
+    OmegaServer::OutbreakRoomView rm;
+    rm.room_oid = 42;
+    rm.game_id = "reobf1";
+    rm.name = "RPD Squad";
+    rm.town_name = "Down Town";
+    rm.area_name = "Area 1";
+    rm.scenario_id = 1;
+    rm.scenario_name = "Outbreak";
+    rm.difficulty = 2;
+    rm.host_region = "NTSC-U/C";
+    rm.cur_players = 1;
+    rm.launched_players = 1;
+    rm.max_players = 4;
+    rm.in_game = true;
+    rm.age_s = 30;
+    rm.match_elapsed_s = 10;
+    OmegaServer::OutbreakRoomMemberView mem;
+    mem.user_id = 7001;
+    mem.slot_index = 0;
+    mem.username = "KevinP1";
+    mem.nickname = "KevinP1";
+    mem.character_id = 0;
+    mem.is_host = true;
+    mem.in_game_connected = true;
+    mem.telemetry.active = true;
+    mem.telemetry.character_id = 0;
+    mem.telemetry.character_name = "Kevin Ryman";
+    mem.telemetry.room_name = "J's BAR";
+    mem.telemetry.hp = 2300;
+    mem.telemetry.max_hp = 2300;
+    mem.telemetry.condition = "Fine";
+    rm.members.push_back(mem);
+    ob.reobf1.rooms.push_back(rm);
+
+    h.now += 5;
+    h.server.set_outbreak_snapshot(ob);
+    h.server.tick();
+    require(events.size() == 1 && events[0].action == OmegaServer::DiscordAction::Create &&
+                events[0].payload.find("<t:" + std::to_string(h.now - 10) + ":R>") != std::string::npos,
+            "Outbreak room creation posts Create with live <t:ANCHOR:R> timer");
+
+    // Minor HP change within <20s throttle window should NOT spam Discord Update:
+    ob.reobf1.rooms[0].members[0].telemetry.hp = 2100;
+    ob.reobf1.rooms[0].match_elapsed_s = 15;
+    h.now += 5;
+    h.server.set_outbreak_snapshot(ob);
+    h.server.tick();
+    require(events.size() == 1, "minor in-game HP update within 20s throttle window is coalesced");
+
+    // After 20s elapsed, throttled telemetry refresh fires Update:
+    ob.reobf1.rooms[0].match_elapsed_s = 32;
+    h.now += 17;
+    h.server.set_outbreak_snapshot(ob);
+    h.server.tick();
+    require(events.size() == 2 && events[1].action == OmegaServer::DiscordAction::Update &&
+                events[1].payload.find("\"hp\":2100") != std::string::npos,
+            "in-game telemetry update fires once 20s throttle window elapses");
+
+    // Closing the room fires End immediately with frozen final duration (no live <t:...:R> relative ticker):
+    ob.reobf1.rooms.clear();
+    h.now += 3;
+    h.server.set_outbreak_snapshot(ob);
+    h.server.tick();
+    require(events.size() == 3 && events[2].action == OmegaServer::DiscordAction::End &&
+                events[2].payload.find("Final time: `00:32`") != std::string::npos &&
+                events[2].payload.find(":R>") == std::string::npos,
+            "closing Outbreak room emits End with frozen final duration and no live relative timestamp");
 }
 
 void test_online_server() {

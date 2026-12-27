@@ -6,6 +6,7 @@
 #include "online_files.hpp"
 #include "online_hash.hpp"
 #include "online_rt.hpp"
+#include "online_sfos_fixes.hpp"
 #include "online_web_uya.hpp"
 
 #include <algorithm>
@@ -92,6 +93,30 @@ void put_connect_info(std::span<std::uint8_t> s, std::size_t base, const std::st
     put_i32(s, base + 0x34, static_cast<std::int32_t>(world));
     put_str(s, base + 0x78, 17, session_key);
     put_str(s, base + 0x89, 17, access_key);
+}
+
+std::optional<std::uint32_t> parse_ipv4_literal(std::string_view s) {
+    if (s.empty() || s.size() > 15) return std::nullopt;
+    std::uint32_t out = 0;
+    std::size_t pos = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) return std::nullopt;
+        std::uint32_t oct = 0;
+        std::size_t digits = 0;
+        while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+            oct = oct * 10u + static_cast<std::uint32_t>(s[pos] - '0');
+            if (++digits > 3 || oct > 255u) return std::nullopt;
+            ++pos;
+        }
+        if (i < 3) {
+            if (pos >= s.size() || s[pos] != '.') return std::nullopt;
+            ++pos;
+        } else if (pos != s.size()) {
+            return std::nullopt;
+        }
+        out = (out << 8) | oct;
+    }
+    return out;
 }
 
 }  // namespace
@@ -280,7 +305,7 @@ constexpr DefaultFieldSpec kDefaultDiscordFields[] = {
     {"par_time", "Team Par Time", true, true},
     {"max_agents", "Max Agents", true, true},
     {"platform", "Platform", true, true},
-    {"runtime", "Session Time", false, true},
+    {"runtime", "Session Duration", false, true},
     {"agency_cell", "Agency Cell", true, false},
     {"roster", "Players", true, false},
     {"mission", "Mission", false, true},
@@ -326,6 +351,28 @@ constexpr DefaultFieldSpec kDefaultUyaDiscordFields[] = {
     {"world_id", "World ID", false, true},
     {"password", "Password", false, true},
     {"end_reason", "End Reason", false, true},
+};
+
+constexpr DefaultFieldSpec kDefaultOutbreakDiscordFields[] = {
+    {"status", "Status", true, true},
+    {"town", "Town / Plaza", true, true},
+    {"area", "Area", true, true},
+    {"room_name", "Room", true, true},
+    {"scenario", "Scenario", true, true},
+    {"difficulty", "Difficulty", true, true},
+    {"friendly_fire", "Friendly Fire", false, true},
+    {"nightmare", "Nightmare", false, true},
+    {"infinity", "Infinity", false, true},
+    {"server_region", "Server Region", false, true},
+    {"game_region", "Game Region", false, true},
+    {"max_agents", "Max Survivors", false, true},
+    {"agents_count", "Survivors", true, true},
+    {"host", "Host", false, false},
+    {"players_only", "Survivors List", false, false},
+    {"roster", "Roster", true, false},
+    {"password", "Password", false, true},
+    {"runtime", "Session Time", true, true},
+    {"end_reason", "Match Result", false, true},
 };
 
 std::string pct_encode(std::string_view s) {
@@ -398,11 +445,17 @@ std::string_view default_module_discord_field_label(std::string_view game_id, st
             if (id == f.id) return f.label;
         return {};
     }
+    if (game_id == "reobf1" || game_id == "reobf2") {
+        for (const auto& f : kDefaultOutbreakDiscordFields)
+            if (id == f.id) return f.label;
+        return {};
+    }
     return default_discord_field_label(id);
 }
 
 ServerConfig::DiscordCardConfig ServerConfig::default_discord_card_config() {
     DiscordCardConfig c;
+    c.show_top_logo = false;
     for (const auto& f : kDefaultDiscordFields)
         c.fields.push_back({f.id, f.label, f.enabled, f.is_inline});
     return c;
@@ -430,7 +483,28 @@ ServerConfig::DiscordCardConfig ServerConfig::default_uya_discord_card_config() 
 
 ServerConfig::DiscordCardConfig ServerConfig::default_module_discord_card_config(std::string_view game_id) {
     if (game_id == "rcuya") return default_uya_discord_card_config();
+    if (game_id == "reobf1" || game_id == "reobf2") {
+        DiscordCardConfig c;
+        const bool is_f2 = (game_id == "reobf2");
+        c.bot_username = "UmbrellaNet";
+        c.title_us = is_f2 ? "Resident Evil Outbreak File #2 (NTSC-U/C)" : "Resident Evil Outbreak (NTSC-U/C)";
+        c.title_pal = is_f2 ? "Resident Evil Outbreak File #2 (PAL)" : "Resident Evil Outbreak (PAL)";
+        c.title_jp = is_f2 ? "Biohazard Outbreak File 2 (NTSC-J)" : "Biohazard Outbreak (NTSC-J)";
+        c.mission_subtitle_prefix = "Scenario: ";
+        c.host_prefix = "Host: ";
+        c.player_show_codename = false;
+        c.player_show_rank = false;
+        for (const auto& f : kDefaultOutbreakDiscordFields)
+            c.fields.push_back({f.id, f.label, f.enabled, f.is_inline});
+        return c;
+    }
     return default_discord_card_config();
+}
+
+std::map<std::int32_t, std::set<std::string>> ServerConfig::default_sfos_region_fixes() {
+    return {
+        {OmegaServer::kLocationExperimental, {"tokyo_hazmat", "carthage3_swat", "ukraine_ivankov", "audio_dialogue"}},
+    };
 }
 
 std::string format_discord_card_config(const ServerConfig::DiscordCardConfig& card) {
@@ -451,6 +525,7 @@ std::string format_discord_card_config(const ServerConfig::DiscordCardConfig& ca
     kv("logo_url", card.logo_url);
     kb("show_title_region", card.show_title_region);
     kb("show_title_status_prefix", card.show_title_status_prefix);
+    kb("always_green_border", card.always_green_border);
     kb("show_mission_subtitle", card.show_mission_subtitle);
     kb("show_top_logo", card.show_top_logo);
     kv("mission_subtitle_prefix", card.mission_subtitle_prefix);
@@ -509,7 +584,8 @@ std::string format_discord_card_config(const ServerConfig::DiscordCardConfig& ca
     }
     for (const auto& f : card.fields) {
         if (default_discord_field_label(f.id).empty() &&
-            default_module_discord_field_label("rcuya", f.id).empty()) continue;
+            default_module_discord_field_label("rcuya", f.id).empty() &&
+            default_module_discord_field_label("reobf1", f.id).empty()) continue;
         out << "field=" << pct_encode(f.id) << ':' << (f.enabled ? '1' : '0') << ':'
             << (f.is_inline ? '1' : '0') << ':' << pct_encode(f.label) << ';';
     }
@@ -560,6 +636,7 @@ bool parse_module_discord_card_config(std::string_view game_id, std::string_view
         else if (key == "logo_url") { if (!set_str(parsed.logo_url, 12288)) return false; }
         else if (key == "show_title_region") { if (!set_bool(parsed.show_title_region)) return false; }
         else if (key == "show_title_status_prefix") { if (!set_bool(parsed.show_title_status_prefix)) return false; }
+        else if (key == "always_green_border") { if (!set_bool(parsed.always_green_border)) return false; }
         else if (key == "show_mission_subtitle") { if (!set_bool(parsed.show_mission_subtitle)) return false; }
         else if (key == "show_top_logo") { if (!set_bool(parsed.show_top_logo)) return false; }
         else if (key == "mission_subtitle_prefix") { if (!set_str(parsed.mission_subtitle_prefix, 64)) return false; }
@@ -865,11 +942,38 @@ std::map<std::string, std::string> parse_server_config(std::string_view text, Se
                 cfg.relay_max_endpoints = static_cast<std::size_t>(n);
             else
                 (key == "relay_packet_rate" ? cfg.relay_packet_rate : cfg.relay_byte_rate) = static_cast<int>(n);
-        } else if (key == "uya_dme_port" || key == "uya_dme_udp_base") {
+        } else if (key == "uya_dme_port" || key == "uya_dme_udp_base" || key == "p2p_relay_udp_base") {
             char* end = nullptr;
             const long n = std::strtol(value.c_str(), &end, 10);
             if (value.empty() || *end || n < 0 || n > 65535) throw bad();
-            (key == "uya_dme_port" ? cfg.uya_dme_port : cfg.uya_dme_udp_base) = static_cast<std::uint16_t>(n);
+            if (key == "p2p_relay_udp_base") cfg.p2p_relay_udp_base = static_cast<std::uint16_t>(n);
+            else (key == "uya_dme_port" ? cfg.uya_dme_port : cfg.uya_dme_udp_base) = static_cast<std::uint16_t>(n);
+        } else if (key == "p2p_relay_mode") {
+            if (value != "experimental" && value != "auto" && value != "always" && value != "off") throw bad();
+            cfg.p2p_relay_mode = value;
+        } else if (key == "sfos_region_ports") {
+            cfg.sfos_region_ports.clear();
+            std::size_t p = 0;
+            while (p < value.size()) {
+                const std::size_t end = value.find_first_of(",; \t", p);
+                const std::string tok = value.substr(p, end == std::string::npos ? std::string::npos : end - p);
+                if (!tok.empty()) {
+                    const std::size_t colon = tok.find(':');
+                    if (colon == std::string::npos || colon == 0 || colon + 1 >= tok.size()) throw bad();
+                    const std::string s_rid = tok.substr(0, colon);
+                    const std::string s_port = tok.substr(colon + 1);
+                    char* e1 = nullptr;
+                    char* e2 = nullptr;
+                    const long rid = std::strtol(s_rid.c_str(), &e1, 10);
+                    const long rport = std::strtol(s_port.c_str(), &e2, 10);
+                    if (*e1 || *e2 || rid < 1 || rid > 7 || rport < 1 || rport > 65535) throw bad();
+                    cfg.sfos_region_ports[static_cast<std::int32_t>(rid)] = static_cast<std::uint16_t>(rport);
+                }
+                if (end == std::string::npos) break;
+                p = end + 1;
+            }
+        } else if (key == "handoff_file") {
+            cfg.handoff_path = value;
         } else if (key == "relay_idle") {
             const auto seconds = parse_ban_duration(value);
             if (!seconds || *seconds == kBanForever) throw bad();
@@ -881,6 +985,40 @@ std::map<std::string, std::string> parse_server_config(std::string_view text, Se
             cfg.discord_webhook_url = value;
         } else if (key == "discord_card") {
             if (!value.empty() && !parse_discord_card_config(value, cfg.discord_card)) throw bad();
+        } else if (key == "outbreak_f1_motd") {
+            if (!value.empty()) cfg.outbreak_f1_motd = value;
+        } else if (key == "outbreak_f2_motd") {
+            if (!value.empty()) cfg.outbreak_f2_motd = value;
+        } else if (key == "umbrellanet_http_port" || key == "umbrellanet_https_port" ||
+                   key == "umbrellanet_app01_port" || key == "umbrellanet_snap_port" ||
+                   key == "umbrellanet_f1_lbs_port" || key == "umbrellanet_f1_gs_port" ||
+                   key == "umbrellanet_f2_lbs_port" || key == "umbrellanet_f2_gs_port") {
+            char* end = nullptr;
+            const unsigned long pv = std::strtoul(value.c_str(), &end, 10);
+            if (value.empty() || *end || pv > 65535ul) throw bad();
+            const std::uint16_t port_v = static_cast<std::uint16_t>(pv);
+            if (key == "umbrellanet_http_port") { cfg.umbrellanet_http_port = port_v; extra[key] = value; }
+            else if (key == "umbrellanet_https_port") cfg.umbrellanet_https_port = port_v;
+            else if (key == "umbrellanet_app01_port") cfg.umbrellanet_app01_port = port_v;
+            else if (key == "umbrellanet_snap_port") cfg.umbrellanet_snap_port = port_v;
+            else if (key == "umbrellanet_f1_lbs_port") cfg.umbrellanet_f1_lbs_port = port_v;
+            else if (key == "umbrellanet_f1_gs_port") cfg.umbrellanet_f1_gs_port = port_v;
+            else if (key == "umbrellanet_f2_lbs_port") cfg.umbrellanet_f2_lbs_port = port_v;
+            else if (key == "umbrellanet_f2_gs_port") cfg.umbrellanet_f2_gs_port = port_v;
+        } else if (key == "umbrellanet_tls_cert") {
+            cfg.umbrellanet_tls_cert = value;
+        } else if (key == "umbrellanet_tls_key") {
+            cfg.umbrellanet_tls_key = value;
+        } else if (key == "umbrellanet_state_file") {
+            cfg.umbrellanet_state_file = value;
+        } else if (key == "umbrellanet_rankings_file") {
+            cfg.umbrellanet_rankings_file = value;
+        } else if (key == "umbrellanet_f1_patch_file") {
+            cfg.umbrellanet_f1_patch_file = value;
+        } else if (key == "umbrellanet_admin_token") {
+            cfg.umbrellanet_admin_token = value;
+        } else if (key == "umbrellanet_verbose_wire_log") {
+            if (!flag_word(value, cfg.umbrellanet_verbose_wire_log)) throw bad();
         } else if (key == "log_max_bytes" || key == "log_keep") {
             char* end = nullptr;
             const unsigned long long n = std::strtoull(value.c_str(), &end, 10);
@@ -1020,19 +1158,47 @@ void parse_policy_file(std::string_view text, ServerConfig& cfg) {
     }
     if (has_sfos_regions_section) {
         cfg.disabled_sfos_regions.clear();
-        std::string spec = trim(strip(sfos_regions_spec));
-        if (spec.rfind("disabled=", 0) == 0) spec = spec.substr(9);
-        std::size_t p = 0;
-        while (p < spec.size()) {
-            const std::size_t end = spec.find_first_of(",;\n\r \t", p);
-            const std::string tok = spec.substr(p, end == std::string::npos ? std::string::npos : end - p);
-            if (!tok.empty()) {
-                const int rid = std::atoi(tok.c_str());
-                if (rid >= kLocationUsa && rid <= kLocationExperimental)
-                    cfg.disabled_sfos_regions.insert(rid);
+        cfg.sfos_region_fixes = ServerConfig::default_sfos_region_fixes();
+        std::istringstream rs{strip(sfos_regions_spec)};
+        std::string rline;
+        while (std::getline(rs, rline)) {
+            if (!rline.empty() && rline.back() == '\r') rline.pop_back();
+            std::string spec = trim(rline);
+            if (spec.empty() || spec[0] == '#') continue;
+            if (spec.rfind("fixes_", 0) == 0) {
+                const std::size_t eq = spec.find('=');
+                if (eq == std::string::npos || eq <= 6) continue;
+                const int rid = std::atoi(spec.substr(6, eq - 6).c_str());
+                if (rid < OmegaServer::kLocationUsa || rid > OmegaServer::kLocationFuntuna) continue;
+                std::set<std::string> fixes;
+                const std::string fval = spec.substr(eq + 1);
+                std::size_t fp = 0;
+                while (fp < fval.size()) {
+                    const std::size_t fend = fval.find_first_of(",; \t", fp);
+                    const std::string ftok = fval.substr(fp, fend == std::string::npos ? std::string::npos : fend - fp);
+                    if (ftok == "tokyo_hazmat" || ftok == "carthage3_swat" || ftok == "ukraine_ivankov" ||
+                        ftok == "audio_dialogue")
+                        fixes.insert(ftok);
+                    if (fend == std::string::npos) break;
+                    fp = fend + 1;
+                }
+                if (fixes.empty()) cfg.sfos_region_fixes.erase(rid);
+                else cfg.sfos_region_fixes[rid] = std::move(fixes);
+                continue;
             }
-            if (end == std::string::npos) break;
-            p = end + 1;
+            if (spec.rfind("disabled=", 0) == 0) spec = spec.substr(9);
+            std::size_t p = 0;
+            while (p < spec.size()) {
+                const std::size_t end = spec.find_first_of(",;\n\r \t", p);
+                const std::string tok = spec.substr(p, end == std::string::npos ? std::string::npos : end - p);
+                if (!tok.empty()) {
+                    const int rid = std::atoi(tok.c_str());
+                    if (rid >= OmegaServer::kLocationUsa && rid <= OmegaServer::kLocationFuntuna)
+                        cfg.disabled_sfos_regions.insert(rid);
+                }
+                if (end == std::string::npos) break;
+                p = end + 1;
+            }
         }
     }
     cfg.policy_version = version;
@@ -1058,22 +1224,82 @@ std::string format_policy_file(const ServerConfig& cfg) {
     }
     if (cfg.game_modules != ServerConfig::default_game_modules())
         out << "[game_modules]\n" << format_game_modules_config(cfg.game_modules) << "\n";
-    if (!cfg.disabled_sfos_regions.empty()) {
-        out << "[sfos_regions]\ndisabled=";
-        bool first = true;
-        for (std::int32_t rid : cfg.disabled_sfos_regions) {
-            if (!first) out << ',';
-            first = false;
-            out << rid;
+    const bool has_custom_fixes = (cfg.sfos_region_fixes != ServerConfig::default_sfos_region_fixes());
+    if (!cfg.disabled_sfos_regions.empty() || has_custom_fixes) {
+        out << "[sfos_regions]\n";
+        if (!cfg.disabled_sfos_regions.empty()) {
+            out << "disabled=";
+            bool first = true;
+            for (std::int32_t rid : cfg.disabled_sfos_regions) {
+                if (!first) out << ',';
+                first = false;
+                out << rid;
+            }
+            out << "\n";
         }
-        out << "\n";
+        if (has_custom_fixes) {
+            for (std::int32_t rid = OmegaServer::kLocationUsa; rid <= OmegaServer::kLocationFuntuna; ++rid) {
+                out << "fixes_" << rid << "=";
+                if (const auto it = cfg.sfos_region_fixes.find(rid); it != cfg.sfos_region_fixes.end()) {
+                    bool first = true;
+                    for (const auto& fx : it->second) {
+                        if (!first) out << ',';
+                        first = false;
+                        out << fx;
+                    }
+                }
+                out << "\n";
+            }
+        }
     }
     return out.str();
 }
 
 OmegaServer::OmegaServer(AccountStore& accounts, ServerConfig config, SendFn send, CloseFn close, LogFn log, ClockFn clock)
     : accounts_(accounts), config_(std::move(config)), send_(std::move(send)), close_(std::move(close)),
-      log_(std::move(log)), clock_(std::move(clock)), started_at_(clock_ ? clock_() : 0) {
+      log_(std::move(log)), clock_(std::move(clock)),
+      p2p_relay_([this](const std::string& l) { this->log(l); }),
+      started_at_(clock_ ? clock_() : 0) {
+    p2p_relay_.set_udp_base_port(config_.p2p_relay_udp_base);
+}
+
+void OmegaServer::on_nat_probe(std::uint32_t ip, std::uint16_t port) {
+    if (ip == 0 || port == 0) return;
+    const std::uint64_t now = clock_ ? clock_() : 0;
+    auto& obs = nat_observations_[ip];
+    if (obs.last_port == 0 || (now > obs.updated_at && now - obs.updated_at > 180)) {
+        obs.first_port = port;
+        obs.last_port = port;
+        obs.port_rotated = false;
+    } else if (obs.last_port != port) {
+        obs.port_rotated = true;
+        obs.last_port = port;
+    }
+    obs.updated_at = now;
+}
+
+bool OmegaServer::detect_cgnat(std::uint32_t peer_ip, std::uint32_t account_id, std::string_view req_ext_ip,
+                               std::uint16_t req_ext_port, std::string_view req_int_ip, std::uint16_t req_int_port) {
+    if (config_.p2p_relay_mode == "off") return false;
+    if (config_.p2p_relay_mode == "always") return true;
+    if (account_id != 0 && cgnat_accounts_.contains(account_id)) return true;
+    if (const auto it = nat_observations_.find(peer_ip); it != nat_observations_.end()) {
+        if (it->second.port_rotated) return true;
+        if (req_ext_port != 0 && it->second.last_port != 0 && req_ext_port != it->second.last_port) return true;
+    }
+    if (const auto ext_ip = parse_ipv4_literal(req_ext_ip); ext_ip && *ext_ip != 0) {
+        if (peer_ip != 0 && *ext_ip != peer_ip) return true;
+        if ((*ext_ip & 0xFFC00000u) == 0x64400000u) return true;  // RFC 6598 100.64.0.0/10
+        if (peer_ip != 0 && !is_private_ipv4(peer_ip) && is_private_ipv4(*ext_ip)) return true;
+    }
+    if (const auto int_ip = parse_ipv4_literal(req_int_ip); int_ip && *int_ip != 0) {
+        if ((*int_ip & 0xFFC00000u) == 0x64400000u) return true;  // RFC 6598 100.64.0.0/10
+    }
+    if (req_ext_port != 0 && req_int_port != 0 && req_ext_port != req_int_port) return true;
+    // PS2 libinsck / PCSX2 DEV9 always bind game UDP sockets in 1024..9999; an external port >= 10000
+    // (or T-Mobile US 172.32.0.0/11 cellular CGNAT) indicates carrier/PAT port translation.
+    if (req_ext_port >= 10000 || (peer_ip & 0xFFE00000u) == 0xAC200000u) return true;
+    return false;
 }
 
 void OmegaServer::log(const std::string& line) {
@@ -1365,7 +1591,7 @@ void OmegaServer::on_disconnect(std::uint32_t conn) {
         const std::uint64_t now = clock_ ? clock_() : 0;
         std::erase_if(resumable_, [&](const auto& kv) { return kv.second.until <= now; });
         resumable_[it->second.session_key] = {it->second.account_id, now + 120, it->second.banned_login,
-                                              it->second.ban_until, it->second.ban_reason};
+                                              it->second.ban_until, it->second.ban_reason, it->second.app_id};
     }
     if (!it->second.mgcl_key.empty()) {
         // 134on4 batch 3: the host's MGCL connection is the game's server side; without it the game cannot be joined.
@@ -1585,6 +1811,8 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
         c.hello = other.hello;
         c.hw_probed = other.hw_probed;
         c.hw_dcache_coherent = other.hw_dcache_coherent;
+        c.applied_fixes_mask = other.applied_fixes_mask;
+        c.loaded_caves_mask = other.loaded_caves_mask;
         if (c.account_id && !c.hello.os.empty()) account_hw_os_[c.account_id] = c.hello.os;
         else if (const auto hw = account_hw_os_.find(c.account_id); hw != account_hw_os_.end() && c.hello.os.empty())
             c.hello.os = hw->second;
@@ -1600,18 +1828,21 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
             if (g.host_conn == id) g.host_conn = c.id;
         other.account_id = 0;  // the old connection leaves without a logout of this login
         other.session_key.clear();
+        apply_sfos_region_fixes(c);
         log("login: " + c.name + " moved from conn " + std::to_string(id) + " to conn " + std::to_string(c.id) +
             " (the original's move to the MLS connection, 0044ce60; by its SessionKey)");
         broadcast_roster();
         return true;
     }
+    const std::uint64_t now = clock_ ? clock_() : 0;
+    if (!resumable_.contains(key)) load_handoff_sessions(now);
     if (resumable_.empty()) return false;
     const auto it = resumable_.find(key);
-    const std::uint64_t now = clock_ ? clock_() : 0;
     if (it == resumable_.end() || it->second.until <= now) return false;
     const Resumable res = it->second;
     const Account* a = accounts_.find(res.account);
     resumable_.erase(it);
+    consumed_handoffs_.insert(key);
     if (!a || conn_of_account(a->id)) return false;
     c.account_id = a->id;
     c.name = a->name;
@@ -1619,17 +1850,27 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     c.moderator = a->moderator;
     c.session_key = key;
     c.in_channel = true;
+    if (!c.app_id && res.app_id) c.app_id = res.app_id;
     if (const auto loc = account_location_.find(c.account_id); loc != account_location_.end())
         c.location_id = loc->second;
     if (const auto lf = account_lobby_filter_.find(c.account_id); lf != account_lobby_filter_.end())
         c.lobby_filter = lf->second;
+    // Cross-process handoff or fresh login after emulator/console restart: always start with clean masks so
+    // code caves are uploaded before any jump hook is poked.
+    c.applied_fixes_mask = 0;
+    c.loaded_caves_mask = 0;
+    account_sfos_fixes_mask_.erase(c.account_id);
+    account_sfos_caves_mask_.erase(c.account_id);
     if (const auto hw = account_hw_os_.find(c.account_id); hw != account_hw_os_.end() && c.hello.os.empty()) {
         c.hello.os = hw->second;
         c.hw_probed = true;
+    } else if (c.hello.os.empty() && !c.hw_probed) {
+        send_ps2_hardware_probe(c);
     }
     c.banned_login = res.banned_login;
     c.ban_until = res.ban_until;
     c.ban_reason = res.ban_reason;
+    apply_sfos_region_fixes(c);
     log("login: " + c.name + " resumed on conn " + std::to_string(c.id) +
         " (the original's move to the MLS connection, 0044ce60; by its SessionKey)");
     broadcast_roster();
@@ -1689,6 +1930,17 @@ void OmegaServer::on_update_user_state(Conn& c, std::span<const std::uint8_t> re
     if (state == 2 && c.world_id != 0) {
         const auto it = games_.find(c.world_id);
         if (it == games_.end() || it->second.host_conn != c.id || c.game_id == "rcuya") {
+            if (it != games_.end() && !it->second.in_progress && !it->second.p2p_relayed && c.account_id != 0) {
+                const std::uint64_t now = clock_ ? clock_() : 0;
+                const auto j_it = last_p2p_join_at_.find(c.account_id);
+                if (j_it != last_p2p_join_at_.end() && now >= j_it->second && now - j_it->second <= 45) {
+                    cgnat_accounts_.insert(c.account_id);
+                    if (it->second.host_account) cgnat_accounts_.insert(it->second.host_account);
+                    it->second.host_cgnat = true;
+                    log("p2p relay: direct P2P join timed out for " + c.name + " in world " +
+                        std::to_string(c.world_id) + "; flagging CGNAT relay for subsequent joins");
+                }
+            }
             leave_world(c);
             broadcast_roster();
         }
@@ -1704,6 +1956,7 @@ const char* OmegaServer::location_name(std::int32_t location_id) {
     case kLocationEuropeCheats: return "EUROPE (CHEATS ALLOWED)";
     case kLocationAsiaCheats: return "ASIA (CHEATS ALLOWED)";
     case kLocationExperimental: return "EXPERIMENTAL";
+    case kLocationFuntuna: return "FUNTUNA / OPENTUNA";
     case 40: return "Aquatos";
     case 41: return "Metropolis";
     case 42: return "Marcadia";
@@ -1714,8 +1967,536 @@ const char* OmegaServer::location_name(std::int32_t location_id) {
 }
 
 bool OmegaServer::sfos_region_enabled(std::int32_t location_id) const {
-    return location_id >= kLocationUsa && location_id <= kLocationExperimental &&
+    return location_id >= kLocationUsa && location_id <= kLocationFuntuna &&
            config_.disabled_sfos_regions.count(location_id) == 0;
+}
+
+bool OmegaServer::sfos_region_fix_enabled(std::int32_t location_id, std::string_view fix_id) const {
+    const auto it = config_.sfos_region_fixes.find(location_id);
+    if (it == config_.sfos_region_fixes.end()) return false;
+    return it->second.contains(std::string(fix_id));
+}
+
+std::set<std::string> OmegaServer::sfos_region_fixes_for(std::int32_t location_id) const {
+    const auto it = config_.sfos_region_fixes.find(location_id);
+    return it != config_.sfos_region_fixes.end() ? it->second : std::set<std::string>{};
+}
+
+std::string OmegaServer::set_sfos_region_fix(std::int32_t location_id, std::string_view fix_id, bool enabled,
+                                             std::string_view who) {
+    if (location_id < kLocationUsa || location_id > kLocationFuntuna)
+        return "region: invalid SFOS region ID (expected 1..8)";
+    if (fix_id != "tokyo_hazmat" && fix_id != "carthage3_swat" && fix_id != "ukraine_ivankov" &&
+        fix_id != "audio_dialogue")
+        return "region: unknown fix '" + std::string(fix_id) +
+               "' (expected tokyo_hazmat, carthage3_swat, ukraine_ivankov, or audio_dialogue)";
+    auto& set = config_.sfos_region_fixes[location_id];
+    if (enabled) set.insert(std::string(fix_id));
+    else set.erase(std::string(fix_id));
+    if (set.empty()) config_.sfos_region_fixes.erase(location_id);
+    save_policy();
+    if (!config_.handoff_path.empty() && sfos_region_worker_port(location_id) != 0) {
+        const std::string cmd_path = config_.handoff_path + ".cmd." + std::to_string(location_id);
+        std::ofstream out(cmd_path, std::ios::binary | std::ios::trunc);
+        if (out) out << "reload_policy\n";
+    }
+    std::size_t updated_players = 0;
+    for (auto& [cid, c] : conns_) {
+        (void)cid;
+        if (!c.closing && c.kind == ClientKind::Original && c.game_id == "sfos" && location_of(c) == location_id) {
+            apply_sfos_region_fixes(c, true);
+            ++updated_players;
+        }
+    }
+    const std::string rname = location_name(location_id);
+    log("admin (" + std::string(who) + "): sfos region " + std::to_string(location_id) + " (" + rname + ") fix " +
+        std::string(fix_id) + "=" + (enabled ? "1" : "0") + " (" + std::to_string(updated_players) + " player(s) updated)");
+    return "SFOS region '" + rname + "' fix '" + std::string(fix_id) + "' " + (enabled ? "enabled" : "disabled");
+}
+
+void OmegaServer::send_memory_poke_u32(std::uint32_t conn_id, std::uint32_t addr, std::uint32_t val, bool also_uncached) {
+    if (also_uncached && addr < 0x02000000u) {
+        std::vector<std::uint8_t> upoke(12, 0);
+        put_i32(upoke, 0, static_cast<std::int32_t>(0x20000000u | addr));
+        put_i32(upoke, 4, 4);
+        put_i32(upoke, 8, static_cast<std::int32_t>(val));
+        send(conn_id, rt::MemoryPoke, upoke);
+    }
+    std::vector<std::uint8_t> poke(12, 0);
+    put_i32(poke, 0, static_cast<std::int32_t>(addr));
+    put_i32(poke, 4, 4);
+    put_i32(poke, 8, static_cast<std::int32_t>(val));
+    send(conn_id, rt::MemoryPoke, poke);
+}
+
+void OmegaServer::send_memory_poke_words(std::uint32_t conn_id, std::uint32_t base_addr,
+                                         std::span<const std::uint32_t> words) {
+    constexpr std::size_t kWordsPerChunk = 64;  // 256 bytes per RT MemoryPoke message
+    for (std::size_t i = 0; i < words.size(); i += kWordsPerChunk) {
+        const std::size_t n = std::min(kWordsPerChunk, words.size() - i);
+        const std::uint32_t addr = base_addr + static_cast<std::uint32_t>(i * 4);
+        const std::uint32_t byte_len = static_cast<std::uint32_t>(n * 4);
+        std::vector<std::uint8_t> poke(8 + byte_len, 0);
+        put_i32(poke, 0, static_cast<std::int32_t>(addr));
+        put_i32(poke, 4, static_cast<std::int32_t>(byte_len));
+        for (std::size_t w = 0; w < n; ++w)
+            put_i32(poke, 8 + w * 4, static_cast<std::int32_t>(words[i + w]));
+        send(conn_id, rt::MemoryPoke, poke);
+    }
+}
+
+void OmegaServer::send_memory_poke_bytes(std::uint32_t conn_id, std::uint32_t base_addr,
+                                         std::span<const std::uint8_t> bytes) {
+    constexpr std::size_t kBytesPerChunk = 512;  // >= 512 triggers plaintext 0x1E in RtSession::seal
+    for (std::size_t i = 0; i < bytes.size(); i += kBytesPerChunk) {
+        const std::size_t n = std::min(kBytesPerChunk, bytes.size() - i);
+        const std::uint32_t addr = base_addr + static_cast<std::uint32_t>(i);
+        std::vector<std::uint8_t> poke(8 + n, 0);
+        put_i32(poke, 0, static_cast<std::int32_t>(addr));
+        put_i32(poke, 4, static_cast<std::int32_t>(n));
+        std::copy(bytes.begin() + static_cast<std::ptrdiff_t>(i),
+                  bytes.begin() + static_cast<std::ptrdiff_t>(i + n),
+                  poke.begin() + 8);
+        send(conn_id, rt::MemoryPoke, poke);
+    }
+}
+
+bool OmegaServer::stream_ps2_elf_and_exec(Conn& c, std::span<const std::uint8_t> req) {
+    if (c.kind != ClientKind::Original || c.helloed || c.closing) return false;
+    if (config_.sfos_funtuna_elf_path.empty()) return false;
+    std::ifstream in(config_.sfos_funtuna_elf_path, std::ios::binary | std::ios::ate);
+    if (!in) {
+        log("funtuna: ELF file '" + config_.sfos_funtuna_elf_path + "' not found");
+        return false;
+    }
+    const auto file_size = static_cast<std::size_t>(in.tellg());
+    if (file_size < 0x34 || file_size > 12 * 1024 * 1024) {
+        log("funtuna: invalid ELF size " + std::to_string(file_size));
+        return false;
+    }
+    std::vector<std::uint8_t> elf(file_size);
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(elf.data()), static_cast<std::streamsize>(file_size))) return false;
+    if (elf[0] != 0x7Fu || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F') {
+        log("funtuna: '" + config_.sfos_funtuna_elf_path + "' is not a valid ELF");
+        return false;
+    }
+    auto rd_u16 = [&](std::size_t off) -> std::uint16_t {
+        return static_cast<std::uint16_t>(elf[off]) | static_cast<std::uint16_t>(elf[off + 1] << 8);
+    };
+    auto rd_u32 = [&](std::size_t off) -> std::uint32_t {
+        return static_cast<std::uint32_t>(get_i32(std::span<const std::uint8_t>(elf).subspan(off, 4), 0));
+    };
+    const std::uint32_t e_entry = rd_u32(0x18);
+    const std::uint32_t e_phoff = rd_u32(0x1C);
+    const std::uint16_t e_phentsize = rd_u16(0x2A);
+    const std::uint16_t e_phnum = rd_u16(0x2C);
+    if (!e_entry || !e_phoff || e_phentsize < 32 ||
+        static_cast<std::size_t>(e_phoff) + static_cast<std::size_t>(e_phnum) * e_phentsize > elf.size()) {
+        log("funtuna: malformed ELF program headers");
+        return false;
+    }
+
+    const std::int32_t app = c.app_id ? c.app_id : 10411;
+    const std::uint32_t timeout_addr = (app == 10414) ? 0x0049A488u : (app == 10794) ? 0x0049FF88u : 0x00497890u;
+    const std::uint32_t gui_cb_addr  = (app == 10414) ? 0x00379478u : (app == 10794) ? 0x0037BE18u : 0x004428D8u;
+    const std::uint32_t pick_cb_addr = (app == 10414) ? 0x0037DA40u : (app == 10794) ? 0x003803E0u : 0x00446E50u;
+
+    // 1. Disable SFOLobby_Poll timeout (D_00497890 = 0) and NOP the 60 Hz SFOLobby_GuiCallback inside
+    //    SFOLobby_RegionSelect so the PS2 drains the TCP stream at full network speed without VSync throttling:
+    send_memory_poke_u32(c.id, timeout_addr, 0u);
+    send_memory_poke_u32(c.id, gui_cb_addr, 0x00000000u);
+
+    // 2. Stream all PT_LOAD segments into PS2 RAM:
+    std::size_t total_streamed = 0;
+    for (std::uint16_t i = 0; i < e_phnum; ++i) {
+        const std::size_t poff = static_cast<std::size_t>(e_phoff) + static_cast<std::size_t>(i) * e_phentsize;
+        const std::uint32_t p_type   = rd_u32(poff + 0x00);
+        const std::uint32_t p_offset = rd_u32(poff + 0x04);
+        const std::uint32_t p_vaddr  = rd_u32(poff + 0x08);
+        const std::uint32_t p_filesz = rd_u32(poff + 0x10);
+        if (p_type != 1u || p_filesz == 0) continue;
+        if (static_cast<std::size_t>(p_offset) + static_cast<std::size_t>(p_filesz) > elf.size()) return false;
+        send_memory_poke_bytes(c.id, p_vaddr,
+                               std::span<const std::uint8_t>(elf).subspan(p_offset, p_filesz));
+        total_streamed += p_filesz;
+    }
+    if (total_streamed == 0) return false;
+
+    // 3. Upload ExecPS2 launcher stub at 0x000D0800 (FlushCache(0); FlushCache(2); ExecPS2(e_entry, 0, 0, NULL)):
+    const std::uint32_t entry_hi = (e_entry >> 16) & 0xFFFFu;
+    const std::uint32_t entry_lo = e_entry & 0xFFFFu;
+    const std::array<std::uint32_t, 12> launcher = {
+        0x24040000u,                  // li  $a0, 0
+        0x24030064u,                  // li  $v1, 0x64 (FlushCache)
+        0x0000000Cu,                  // syscall       (FlushCache(0): writeback D-cache)
+        0x24040002u,                  // li  $a0, 2
+        0x24030064u,                  // li  $v1, 0x64 (FlushCache)
+        0x0000000Cu,                  // syscall       (FlushCache(2): invalidate I-cache)
+        0x3C040000u | entry_hi,       // lui $a0, hi(e_entry)
+        0x34840000u | entry_lo,       // ori $a0, $a0, lo(e_entry)
+        0x00002825u,                  // move $a1, $zero (gp = 0)
+        0x00003025u,                  // move $a2, $zero (argc = 0)
+        0x24030007u,                  // li  $v1, 0x07 (ExecPS2)
+        0x0000000Cu,                  // syscall       (ExecPS2(e_entry, 0, 0, NULL))
+    };
+    send_memory_poke_words(c.id, 0x000D0800u, launcher);
+
+    // 4. Hook SFOLobby_Callback_PickLocation to jump to 0x000D0800 and send PickLocationResponse to trigger it:
+    send_memory_poke_u32(c.id, pick_cb_addr, 0x08034200u);      // j 0x000D0800
+    send_memory_poke_u32(c.id, pick_cb_addr + 4u, 0x00003825u); // move $a3, $zero (argv = NULL)
+
+    auto r = response(req, msize::PickLocationResponse);
+    put_i32(r, kStatusOffset, status::Success);
+    send(c.id, mid::PickLocationResponse, r);
+    log("funtuna: streamed '" + config_.sfos_funtuna_elf_path + "' (" + std::to_string(total_streamed) +
+        " bytes, entry 0x" + to_hex(std::array<std::uint8_t, 4>{
+            static_cast<std::uint8_t>((e_entry >> 24) & 0xFF),
+            static_cast<std::uint8_t>((e_entry >> 16) & 0xFF),
+            static_cast<std::uint8_t>((e_entry >> 8) & 0xFF),
+            static_cast<std::uint8_t>(e_entry & 0xFF)}) +
+        ") to conn " + std::to_string(c.id) + " (app " + std::to_string(app) + ") and triggered ExecPS2");
+    return true;
+}
+
+void OmegaServer::apply_sfos_region_fixes(Conn& c, bool force_hooks) {
+    if (c.kind != ClientKind::Original || c.helloed || c.closing) return;
+    const std::string gid = c.game_id.empty() ? game_id_for_app(c.app_id) : c.game_id;
+    if (gid != "sfos") return;
+    const std::int32_t app = c.app_id ? c.app_id : 10411;
+    if (app != 10411 && app != 10414 && app != 10794) return;
+    const std::int32_t loc = c.location_id ? c.location_id : location_of(c);
+    if (loc < kLocationUsa || loc > kLocationExperimental) return;
+    if (sfos_region_worker_port(loc) != 0 && !c.in_channel) return;
+
+    const ServerGame* g = (c.world_id != 0 && games_.contains(c.world_id)) ? &games_.at(c.world_id) : nullptr;
+    const bool in_game = (g != nullptr);
+    const bool is_host = in_game && (g->host_account == c.account_id || g->host_conn == c.id);
+    int mission_idx = -1;
+    if (g) {
+        if (const auto fields = parse_game_name(g->game_name)) mission_idx = fields->b;
+    }
+
+    // Scope each fix by role (Host-only vs Host & Clients) and mission:
+    // - tokyo_hazmat (1u): Host & Clients, Tokyo (mission 6) only
+    // - carthage3_swat (2u): Host Only, Carthage 3 (mission 2) only
+    // - ukraine_ivankov (4u): Host & Clients, Ukraine (mission 8) only
+    // - audio_dialogue (8u): Host & Clients, Global (all missions + lobby)
+    std::uint32_t want_mask = 0;
+    if (sfos_region_fix_enabled(loc, "tokyo_hazmat") && in_game && (mission_idx < 0 || mission_idx == 6))
+        want_mask |= 1u;
+    if (sfos_region_fix_enabled(loc, "carthage3_swat") && is_host && (mission_idx < 0 || mission_idx == 2))
+        want_mask |= 2u;
+    if (sfos_region_fix_enabled(loc, "ukraine_ivankov") && in_game && (mission_idx < 0 || mission_idx == 8))
+        want_mask |= 4u;
+    if (sfos_region_fix_enabled(loc, "audio_dialogue"))
+        want_mask |= 8u;
+
+    const std::uint32_t prev_mask = c.applied_fixes_mask;
+    std::uint32_t caves_mask = c.loaded_caves_mask;
+    if (want_mask == prev_mask && !force_hooks) return;
+
+    // 1. Tokyo Co-Op Hazmat Suit Fix (Host & Clients, Tokyo):
+    if (((want_mask ^ prev_mask) & 1u) != 0 || (force_hooks && (want_mask & 1u) != 0)) {
+        const bool on = (want_mask & 1u) != 0;
+        const std::uint32_t h1 = (app == 10414) ? 0x003FFD4Cu : (app == 10794) ? 0x004039ACu : 0x003DE33Cu;
+        const std::uint32_t v1_on = (app == 10414) ? 0x0C0FED6Cu : (app == 10794) ? 0x0C0FFC6Cu : 0x0C0F66E8u;
+        const std::uint32_t v1_off = (app == 10414) ? 0x0C0FED80u : (app == 10794) ? 0x0C0FFC80u : 0x0C0F66FCu;
+        const std::uint32_t h2 = (app == 10414) ? 0x0013FFF0u : (app == 10794) ? 0x001400E0u : 0x00175560u;
+        send_memory_poke_u32(c.id, h1, on ? v1_on : v1_off);
+        send_memory_poke_u32(c.id, h2, on ? 0x27A40050u : 0x27A40020u);
+    }
+
+    // 2. Carthage 3 (Toronto 3) Officers 3 & 4 Fix (Host Only, Carthage 3):
+    //    Hooks UpdateDarkness epilogue +0x00 (0x00133DE0 US / 0x00134060 PAL / 0x00134170 KR) and walks
+    //    g_ScriptInterpreter's SymbolTable list (s->x84) to apply the TORONTO3 MALL.SO bytecode patches
+    //    (+0x5A14=2, +0x5D10=2, +0x5A44=0x00061767) once loaded.
+    if (((want_mask ^ prev_mask) & 2u) != 0 || (force_hooks && (want_mask & 2u) != 0)) {
+        const bool on = (want_mask & 2u) != 0;
+        const std::uint32_t cave_addr = (app == 10414) ? 0x00472790u : (app == 10794) ? 0x00477F10u : 0x00365600u;
+        const std::uint32_t hook_addr = (app == 10414) ? 0x00134060u : (app == 10794) ? 0x00134170u : 0x00133DE0u;
+        const std::uint32_t hook_on = (app == 10414) ? 0x0811C9E4u : (app == 10794) ? 0x0811DFC4u : 0x080D9580u;
+        if (on && (!(caves_mask & 2u) || force_hooks)) {
+            const auto span = (app == 10414) ? std::span<const std::uint32_t>(sfos_fixes::kSwatCavePal)
+                            : (app == 10794) ? std::span<const std::uint32_t>(sfos_fixes::kSwatCaveKr)
+                                             : std::span<const std::uint32_t>(sfos_fixes::kSwatCaveUs);
+            send_memory_poke_words(c.id, cave_addr, span);
+            caves_mask |= 2u;
+        }
+        send_memory_poke_u32(c.id, hook_addr, on ? hook_on : 0xDFBF0030u);
+    }
+
+    // 3. Ukraine: Restore Cut Boss Fight (Host & Clients, Ukraine):
+    if (((want_mask ^ prev_mask) & 4u) != 0 || (force_hooks && (want_mask & 4u) != 0)) {
+        const bool on = (want_mask & 4u) != 0;
+        const std::uint32_t cave_addr = (app == 10414) ? 0x00472890u : (app == 10794) ? 0x00478010u : 0x00365700u;
+        const std::uint32_t hook_addr = (app == 10414) ? 0x00134068u : (app == 10794) ? 0x00134178u : 0x00133DE8u;
+        const std::uint32_t hook_on = (app == 10414) ? 0x0811CA24u : (app == 10794) ? 0x0811E004u : 0x080D95C0u;
+        if (on && (!(caves_mask & 4u) || force_hooks)) {
+            const auto span = (app == 10414) ? std::span<const std::uint32_t>(sfos_fixes::kIvankovCavePal)
+                            : (app == 10794) ? std::span<const std::uint32_t>(sfos_fixes::kIvankovCaveKr)
+                                             : std::span<const std::uint32_t>(sfos_fixes::kIvankovCaveUs);
+            send_memory_poke_words(c.id, cave_addr, span);
+            caves_mask |= 4u;
+        }
+        send_memory_poke_u32(c.id, hook_addr, on ? hook_on : 0x7BB10010u);
+    }
+
+    // 4. Audio: Dialogue Manager — Queued Voice Lines + Radio Log Fix (Host & Clients, Global):
+    if (((want_mask ^ prev_mask) & 8u) != 0 || (force_hooks && (want_mask & 8u) != 0)) {
+        const bool on = (want_mask & 8u) != 0;
+        if (on && (!(caves_mask & 8u) || force_hooks)) {
+            const auto span = (app == 10414) ? std::span<const std::uint32_t>(sfos_fixes::kAudioDialogueCavePal)
+                            : (app == 10794) ? std::span<const std::uint32_t>(sfos_fixes::kAudioDialogueCaveKr)
+                                             : std::span<const std::uint32_t>(sfos_fixes::kAudioDialogueCaveUs);
+            send_memory_poke_words(c.id, 0x000D0000u, span);
+            caves_mask |= 8u;
+        }
+        const std::uint32_t h1 = (app == 10414) ? 0x001C8F00u : (app == 10794) ? 0x001C9010u : 0x001C8870u;
+        const std::uint32_t h2 = (app == 10414) ? 0x001C9A50u : (app == 10794) ? 0x001C9B60u : 0x001C93C0u;
+        const std::uint32_t h2_off = (app == 10414) ? 0x0C0F27ECu : (app == 10794) ? 0x0C0F35E4u : 0x0C0EA178u;
+        const std::uint32_t h3 = (app == 10414) ? 0x001CA4FCu : (app == 10794) ? 0x001CA60Cu : 0x001C9E2Cu;
+        const std::uint32_t h3_off = (app == 10414) ? 0x0C0721E0u : (app == 10794) ? 0x0C072224u : 0x0C07203Cu;
+        const std::uint32_t h4 = (app == 10414 || app == 10794) ? 0x0012FC18u : 0x0012F9A8u;
+        const std::uint32_t h4_off = (app == 10414 || app == 10794) ? 0x0C04BF0Cu : 0x0C04BE70u;
+        const std::uint32_t h5 = (app == 10414) ? 0x001348F8u : (app == 10794) ? 0x00134A08u : 0x00134678u;
+        const std::uint32_t h5_off = (app == 10414) ? 0x0C072744u : (app == 10794) ? 0x0C072788u : 0x0C0725A0u;
+        const std::uint32_t h6 = (app == 10414) ? 0x001C9D60u : (app == 10794) ? 0x001C9E70u : 0x001C96D0u;
+        const std::uint32_t h7 = h6 + 4u;
+        send_memory_poke_u32(c.id, h1, on ? 0x08034000u : 0x24080001u);
+        send_memory_poke_u32(c.id, h2, on ? 0x0C034040u : h2_off);
+        send_memory_poke_u32(c.id, h3, on ? 0x0C0340DCu : h3_off);
+        send_memory_poke_u32(c.id, h4, on ? 0x0C0340FEu : h4_off);
+        send_memory_poke_u32(c.id, h5, on ? 0x0C034129u : h5_off);
+        send_memory_poke_u32(c.id, h6, on ? 0x0803413Au : 0x27BDFFF0u);
+        send_memory_poke_u32(c.id, h7, on ? 0x00000000u : 0x10A00006u);
+    }
+
+    c.applied_fixes_mask = want_mask;
+    c.loaded_caves_mask = caves_mask;
+    if (c.account_id != 0) {
+        account_sfos_fixes_mask_[c.account_id] = want_mask;
+        account_sfos_caves_mask_[c.account_id] = caves_mask;
+    }
+    if (want_mask != prev_mask) {
+        log("sfos fixes: conn " + std::to_string(c.id) + " (" + (c.name.empty() ? "unauth" : c.name) +
+            ", region " + std::to_string(loc) + ", app " + std::to_string(c.app_id) + ") mask " +
+            std::to_string(prev_mask) + " -> " + std::to_string(want_mask));
+    }
+}
+
+std::uint16_t OmegaServer::sfos_region_worker_port(std::int32_t location_id) const {
+    const auto it = config_.sfos_region_ports.find(location_id);
+    if (it != config_.sfos_region_ports.end() && it->second != 0 && it->second != config_.original_port)
+        return it->second;
+    return 0;
+}
+
+std::pair<std::size_t, std::size_t> OmegaServer::sfos_region_worker_counts(std::int32_t location_id) const {
+    if (config_.handoff_path.empty() || sfos_region_worker_port(location_id) == 0) return {0, 0};
+    std::ifstream in(config_.handoff_path + ".region." + std::to_string(location_id), std::ios::binary);
+    if (!in) return {0, 0};
+    std::size_t players = 0, games = 0;
+    std::uint64_t updated = 0;
+    if (!(in >> players >> games >> updated)) return {0, 0};
+    const std::uint64_t now = clock_ ? clock_() : 0;
+    if (now > updated && now - updated > 15) return {0, 0};
+    return {players, games};
+}
+
+void OmegaServer::sync_worker_region_state(std::uint64_t now) {
+    if (config_.handoff_path.empty() || config_.original_port == 0) return;
+    for (const auto& [rid, rport] : config_.sfos_region_ports) {
+        if (rport != config_.original_port) continue;
+        // Check for a pending admin command from the front-door server:
+        const std::string cmd_path = config_.handoff_path + ".cmd." + std::to_string(rid);
+        {
+            std::ifstream cmd_in(cmd_path, std::ios::binary);
+            if (cmd_in) {
+                std::string op;
+                cmd_in >> op;
+                cmd_in.close();
+                std::error_code ec;
+                std::filesystem::remove(cmd_path, ec);
+                if (op == "restart" || op == "shutdown" || op == "disable") {
+                    manage_sfos_region(rid, op == "restart" ? "restart" : "disable", "frontdoor");
+                    if (op == "restart" && stop_.kind == Lifecycle::None)
+                        request_stop(Lifecycle::Shutdown, 0, "region worker restarted by admin");
+                } else if (op == "reload_policy" && !policy_file_.empty()) {
+                    try {
+                        std::ifstream pin(policy_file_, std::ios::binary);
+                        if (pin) {
+                            std::ostringstream pbuf;
+                            pbuf << pin.rdbuf();
+                            parse_policy_file(pbuf.str(), config_);
+                            for (auto& [cid, c] : conns_) {
+                                (void)cid;
+                                if (!c.closing && c.kind == ClientKind::Original && c.game_id == "sfos" &&
+                                    location_of(c) == rid)
+                                    apply_sfos_region_fixes(c, true);
+                            }
+                            log("worker region " + std::to_string(rid) + ": reloaded policy and updated region fixes");
+                        }
+                    } catch (const std::exception& e) {
+                        log("worker region " + std::to_string(rid) + ": reload_policy failed: " + e.what());
+                    }
+                }
+            }
+        }
+        if (now == worker_state_synced_at_) continue;
+        std::size_t r_players = 0, r_games = 0;
+        for (const auto& [cid, c] : conns_) {
+            (void)cid;
+            if (!c.closing && c.account_id != 0 && c.game_id == "sfos" && location_of(c) == rid) ++r_players;
+        }
+        for (const auto& [wid, g] : games_) {
+            (void)wid;
+            if (game_id_for_app(g.app_id) == "sfos" && g.location_id == rid) ++r_games;
+        }
+        const std::string st_path = config_.handoff_path + ".region." + std::to_string(rid);
+        const std::string tmp_path = st_path + ".tmp";
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (out) out << r_players << ' ' << r_games << ' ' << now << '\n';
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, st_path, ec);
+        if (ec) {
+            std::filesystem::copy_file(tmp_path, st_path, std::filesystem::copy_options::overwrite_existing, ec);
+            std::filesystem::remove(tmp_path, ec);
+        }
+    }
+    worker_state_synced_at_ = now;
+}
+
+void OmegaServer::write_handoff_file(std::uint64_t now) {
+    if (config_.handoff_path.empty()) return;
+    std::erase_if(handoff_logins_, [&](const auto& kv) { return kv.second.until <= now; });
+    std::erase_if(handoff_mgcl_, [&](const auto& kv) { return kv.second.until <= now; });
+    const std::string tmp = config_.handoff_path + ".tmp." + std::to_string(config_.original_port);
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        for (const auto& [k, v] : handoff_logins_) {
+            out << "L\t" << k << '\t' << v.account << '\t' << v.location_id << '\t' << v.app_id << '\t'
+                << v.until << '\t' << (v.banned_login ? 1 : 0) << '\t' << v.ban_until << '\t' << v.hw_os << '\t'
+                << v.ban_reason << '\t' << v.channel_id << '\t' << v.channel_name << '\n';
+        }
+        for (const auto& [k, v] : handoff_mgcl_) {
+            out << "M\t" << k << '\t' << v.location << '\t' << v.app_id << '\t' << v.host_port << '\t'
+                << v.until << '\t' << v.host_addr << '\n';
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, config_.handoff_path, ec);
+    if (ec) {
+        std::filesystem::copy_file(tmp, config_.handoff_path, std::filesystem::copy_options::overwrite_existing, ec);
+        std::filesystem::remove(tmp, ec);
+    }
+}
+
+void OmegaServer::save_handoff_login(const Conn& c) {
+    if (c.session_key.empty() || !c.account_id || config_.handoff_path.empty()) return;
+    const std::uint64_t now = clock_ ? clock_() : 0;
+    std::string hw_os = c.hello.os;
+    if (hw_os.empty()) {
+        if (const auto it = account_hw_os_.find(c.account_id); it != account_hw_os_.end()) hw_os = it->second;
+    }
+    const std::uint32_t ch_id = channel_of(c);
+    std::string ch_name;
+    if (ch_id != 0) {
+        if (const auto chit = channels_.find(ch_id); chit != channels_.end()) ch_name = chit->second.name;
+    }
+    handoff_logins_[c.session_key] = HandoffLogin{
+        c.account_id,
+        c.location_id ? c.location_id : kLocationUsa,
+        c.app_id,
+        now + 300,
+        c.banned_login,
+        c.ban_until,
+        std::move(hw_os),
+        c.ban_reason,
+        ch_id,
+        std::move(ch_name),
+    };
+    write_handoff_file(now);
+}
+
+void OmegaServer::save_handoff_mgcl(std::string_view key, const MgclSession& s) {
+    if (key.empty() || config_.handoff_path.empty()) return;
+    const std::uint64_t now = clock_ ? clock_() : 0;
+    handoff_mgcl_[std::string(key)] = HandoffMgcl{
+        s.location,
+        s.app_id,
+        s.host_port,
+        now + 300,
+        s.host_addr,
+    };
+    write_handoff_file(now);
+}
+
+void OmegaServer::load_handoff_sessions(std::uint64_t now) {
+    if (config_.handoff_path.empty()) return;
+    std::ifstream in(config_.handoff_path, std::ios::binary);
+    if (!in) return;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.size() < 3 || line[1] != '\t') continue;
+        std::vector<std::string> cols;
+        std::size_t p = 0;
+        while (p <= line.size()) {
+            const std::size_t tab = line.find('\t', p);
+            if (tab == std::string::npos) {
+                cols.push_back(line.substr(p));
+                break;
+            }
+            cols.push_back(line.substr(p, tab - p));
+            p = tab + 1;
+        }
+        if (cols[0] == "L" && cols.size() >= 10) {
+            const std::string& key = cols[1];
+            if (key.empty() || consumed_handoffs_.contains(key)) continue;
+            const auto account = static_cast<std::uint32_t>(std::strtoul(cols[2].c_str(), nullptr, 10));
+            const auto loc = static_cast<std::int32_t>(std::strtol(cols[3].c_str(), nullptr, 10));
+            const auto app_id = static_cast<std::int32_t>(std::strtol(cols[4].c_str(), nullptr, 10));
+            const auto until = static_cast<std::uint64_t>(std::strtoull(cols[5].c_str(), nullptr, 10));
+            const bool banned = std::strtol(cols[6].c_str(), nullptr, 10) != 0;
+            const auto ban_until = static_cast<std::uint64_t>(std::strtoull(cols[7].c_str(), nullptr, 10));
+            const std::string& hw_os = cols[8];
+            const std::string& ban_reason = cols[9];
+            if (!account || until <= now) continue;
+            resumable_[key] = Resumable{account, until, banned, ban_until, ban_reason, app_id};
+            if (loc >= kLocationUsa && loc <= kLocationExperimental) account_location_[account] = loc;
+            if (!hw_os.empty()) account_hw_os_[account] = hw_os;
+            if (cols.size() >= 12) {
+                const auto ch_id = static_cast<std::uint32_t>(std::strtoul(cols[10].c_str(), nullptr, 10));
+                const std::string& ch_name = cols[11];
+                if (ch_id != 0 && !ch_name.empty()) {
+                    if (!channels_.contains(ch_id)) {
+                        ServerChannel ch;
+                        ch.id = ch_id;
+                        ch.name = ch_name;
+                        ch.app_id = app_id ? app_id : 10411;
+                        ch.max_players = 255;
+                        channels_[ch_id] = std::move(ch);
+                        if (ch_id >= next_channel_) next_channel_ = ch_id + 1;
+                    }
+                    account_channel_[account] = ch_id;
+                }
+            }
+        } else if (cols[0] == "M" && cols.size() >= 7) {
+            const std::string& key = cols[1];
+            if (key.empty() || mgcl_.contains(key)) continue;
+            const auto loc = static_cast<std::int32_t>(std::strtol(cols[2].c_str(), nullptr, 10));
+            const auto app_id = static_cast<std::int32_t>(std::strtol(cols[3].c_str(), nullptr, 10));
+            const auto host_port = static_cast<std::uint16_t>(std::strtoul(cols[4].c_str(), nullptr, 10));
+            const auto until = static_cast<std::uint64_t>(std::strtoull(cols[5].c_str(), nullptr, 10));
+            const std::string& host_addr = cols[6];
+            if (until <= now) continue;
+            mgcl_[key] = MgclSession{loc, app_id, host_addr, host_port, 0};
+        }
+    }
 }
 
 namespace {
@@ -1726,7 +2507,7 @@ std::int32_t parse_region_from_channel_name(std::string_view name) {
         const std::string_view rest = name.substr(kLobbyPrefix.size());
         const std::size_t end = rest.find_first_of("_:");
         const std::string_view tok = (end == std::string_view::npos) ? rest : rest.substr(0, end);
-        if (tok.size() == 1 && tok[0] >= '1' && tok[0] <= '7') return tok[0] - '0';
+        if (tok.size() == 1 && tok[0] >= '1' && tok[0] <= '8') return tok[0] - '0';
         return 0;
     }
     const std::size_t last_u = name.rfind('_');
@@ -1734,7 +2515,7 @@ std::int32_t parse_region_from_channel_name(std::string_view name) {
         const std::size_t prev_u = name.rfind('_', last_u - 1);
         if (prev_u != std::string_view::npos && last_u == prev_u + 2) {
             const char ch = name[prev_u + 1];
-            if (ch >= '1' && ch <= '7') return ch - '0';
+            if (ch >= '1' && ch <= '8') return ch - '0';
         }
     }
     return 0;
@@ -1743,8 +2524,8 @@ std::int32_t parse_region_from_channel_name(std::string_view name) {
 }  // namespace
 
 std::string OmegaServer::manage_sfos_region(std::int32_t location_id, std::string_view op, std::string_view who) {
-    if (location_id < kLocationUsa || location_id > kLocationExperimental)
-        return "region: invalid SFOS region ID (expected 1..7)";
+    if (location_id < kLocationUsa || location_id > kLocationFuntuna)
+        return "region: invalid SFOS region ID (expected 1..8)";
     const std::string rname = location_name(location_id);
     if (op == "enable" || op == "online") {
         config_.disabled_sfos_regions.erase(location_id);
@@ -1794,6 +2575,11 @@ std::string OmegaServer::manage_sfos_region(std::int32_t location_id, std::strin
         if (it == conns_.end() || it->second.closing) continue;
         if (it->second.account_id != 0) account_location_.erase(it->second.account_id);
         kick_conn(it->second, notice_msg);
+    }
+    if (!config_.handoff_path.empty() && sfos_region_worker_port(location_id) != 0) {
+        const std::string cmd_path = config_.handoff_path + ".cmd." + std::to_string(location_id);
+        std::ofstream out(cmd_path, std::ios::binary | std::ios::trunc);
+        if (out) out << op << '\n';
     }
     broadcast_roster();
     log("admin (" + std::string(who) + "): sfos region " + std::to_string(location_id) + " (" + rname + ") " +
@@ -1851,6 +2637,7 @@ void OmegaServer::on_get_locations(Conn& c, std::span<const std::uint8_t> req) {
         {kLocationEuropeCheats, "EUROPE (CHEATS ALLOWED)"},
         {kLocationAsiaCheats, "ASIA (CHEATS ALLOWED)"},
         {kLocationExperimental, "EXPERIMENTAL"},
+        {kLocationFuntuna, "FUNTUNA / OPENTUNA"},
     };
     std::vector<std::pair<std::int32_t, const char*>> enabled_locs;
     for (const auto& loc : kLocations) {
@@ -1876,10 +2663,13 @@ void OmegaServer::on_pick_location(Conn& c, std::span<const std::uint8_t> req) {
         if (sfos_region_enabled(cand)) { fallback_loc = cand; break; }
     }
     const std::int32_t loc = (c.game_id == "rcuya" && id >= 40 && id < 100) ? id
-                           : (id >= kLocationUsa && id <= kLocationExperimental &&
+                           : (id >= kLocationUsa && id <= kLocationFuntuna &&
                               (sfos_region_enabled(id) || c.admin || c.moderator))
                                ? id
                                : fallback_loc;
+    if (loc == kLocationFuntuna && c.kind == ClientKind::Original) {
+        if (stream_ps2_elf_and_exec(c, req)) return;
+    }
     c.location_id = loc;
     if (c.account_id != 0) account_location_[c.account_id] = loc;
     auto r = response(req, msize::PickLocationResponse);
@@ -1888,52 +2678,40 @@ void OmegaServer::on_pick_location(Conn& c, std::span<const std::uint8_t> req) {
     if (c.kind == ClientKind::Original && c.medius_session && !c.hw_probed) {
         send_ps2_hardware_probe(c);
     }
+    apply_sfos_region_fixes(c);
 }
 
 void OmegaServer::send_ps2_hardware_probe(Conn& c) {
+    if (c.kind != ClientKind::Original || c.helloed) return;
     c.hw_probed = true;
-    // 1. Clear cached 0x01FF82E0 and uncached 0x21FF82E0:
-    for (std::uint32_t addr : {0x01FF82E0u, 0x21FF82E0u}) {
-        std::vector<std::uint8_t> zero_poke(12, 0);
-        put_i32(zero_poke, 0, static_cast<std::int32_t>(addr));
-        put_i32(zero_poke, 4, 4);
-        put_i32(zero_poke, 8, 0);
-        send(c.id, rt::MemoryPoke, zero_poke);
-    }
-    // 2. Read cached 0x01FF82E0 to pull cache line into R5900 D-Cache on real PS2:
+    // 1. Write 0x50430000 ("PC\0\0") to VIF0_MARK (0x10003830, mapped uncached/writable in user-mode TLB[3] Lo1).
+    //    On real PS2 silicon, VIF0_MARK is a 16-bit register (bits 0..15 stay 0x0000; bits 16..31 are hardwired 0).
+    //    On PCSX2, vifWrite32<0> falls through to psHu32(0x10003830) = value and vifRead32<0> returns all 32 bits.
     {
-        std::vector<std::uint8_t> q0(13, 0);
-        q0[0] = 0;
-        put_i32(q0, 1, static_cast<std::int32_t>(0x48575030u));
-        put_i32(q0, 5, static_cast<std::int32_t>(0x01FF82E0u));
-        put_i32(q0, 9, 4);
-        send(c.id, rt::CheatQuery, q0);
+        std::vector<std::uint8_t> mark_poke(12, 0);
+        put_i32(mark_poke, 0, static_cast<std::int32_t>(0x10003830u));
+        put_i32(mark_poke, 4, 4);
+        put_i32(mark_poke, 8, static_cast<std::int32_t>(0x50430000u));
+        send(c.id, rt::MemoryPoke, mark_poke);
     }
-    // 3. Write "PCSX" (0x50435358) to uncached mirror 0x21FF82E0 (bypasses D-Cache on real PS2; writes eeMem->Main on PCSX2):
-    {
-        std::vector<std::uint8_t> u_poke(12, 0);
-        put_i32(u_poke, 0, static_cast<std::int32_t>(0x21FF82E0u));
-        put_i32(u_poke, 4, 4);
-        put_i32(u_poke, 8, static_cast<std::int32_t>(0x50435358u));
-        send(c.id, rt::MemoryPoke, u_poke);
-    }
-    // 4. Read cached 0x01FF82E0 (returns 0x50435358 on PCSX2, 0x00000000 on real PS2 D-Cache):
+    // 2. Read 4 bytes from VIF0_MARK (0x10003830): returns 0x50430000 on PCSX2, 0x00000000 on real PS2:
     {
         std::vector<std::uint8_t> q1(13, 0);
         q1[0] = 0;
         put_i32(q1, 1, static_cast<std::int32_t>(0x48575031u));
-        put_i32(q1, 5, static_cast<std::int32_t>(0x01FF82E0u));
+        put_i32(q1, 5, static_cast<std::int32_t>(0x10003830u));
         put_i32(q1, 9, 4);
         send(c.id, rt::CheatQuery, q1);
     }
-    // 5. Read 14-byte ROMVER string at 0x1FC7FF52 (0210 = PS3 backwards-compatibility BIOS):
+    // 3. Read 256 bytes of the ROMDIR table at 0x1FC02700 to locate the exact ROMVER file offset in rom0:
+    //    (0x1FC03160 on v1.00, 0x1FC03470 on v1.60 PAL, 0x1FC03490 on v1.60 US, 0x1FC035B0 on v2.00, 0210 on PS3):
     {
-        std::vector<std::uint8_t> q2(13, 0);
-        q2[0] = 0;
-        put_i32(q2, 1, static_cast<std::int32_t>(0x48575032u));
-        put_i32(q2, 5, static_cast<std::int32_t>(0x1FC7FF52u));
-        put_i32(q2, 9, 14);
-        send(c.id, rt::CheatQuery, q2);
+        std::vector<std::uint8_t> q_dir(13, 0);
+        q_dir[0] = 0;
+        put_i32(q_dir, 1, static_cast<std::int32_t>(0x48575033u));
+        put_i32(q_dir, 5, static_cast<std::int32_t>(0x1FC02700u));
+        put_i32(q_dir, 9, 256);
+        send(c.id, rt::CheatQuery, q_dir);
     }
 }
 
@@ -2100,7 +2878,16 @@ void OmegaServer::on_join_channel(Conn& c, std::span<const std::uint8_t> req) {
                 }
             }
         }
-        put_connect_info(r, 0x1c, config_.public_ip, config_.original_port ? config_.original_port : config_.port, id,
+        std::uint16_t ch_port = config_.original_port ? config_.original_port : config_.port;
+        if (c.kind == ClientKind::Original && c.game_id == "sfos") {
+            const std::int32_t loc = c.location_id ? c.location_id : kLocationUsa;
+            if (const std::uint16_t worker_port = sfos_region_worker_port(loc); worker_port != 0) {
+                ch_port = worker_port;
+                consumed_handoffs_.erase(c.session_key);
+                save_handoff_login(c);
+            }
+        }
+        put_connect_info(r, 0x1c, config_.public_ip, ch_port, id,
                          c.session_key, c.game_id == "rcuya" ? c.session_key : to_hex(random_bytes(8)));
         if (c.game_id == "rcuya") {
             if (config_.nat_port) {
@@ -2110,6 +2897,7 @@ void OmegaServer::on_join_channel(Conn& c, std::span<const std::uint8_t> req) {
             }
             std::copy(config_.uya_rsa_public_key.begin(), config_.uya_rsa_public_key.end(), r.begin() + 0x54);
         }
+        apply_sfos_region_fixes(c);
         log("channel: " + c.name + " joins " + std::to_string(id) + " '" + it->second.name + "'");
     }
     send(c.id, mid::JoinChannelResponse, r);
@@ -2133,7 +2921,7 @@ void OmegaServer::on_channel_info(Conn& c, std::span<const std::uint8_t> req) {
     if (c.banned_login) {
         c.banned_login = false;
         ban_kick_conn(c, c.ban_until, c.ban_reason, clock_ ? clock_() : 0);
-    } else if (c.hello.os.empty()) {
+    } else if (c.kind == ClientKind::Original && !c.hw_probed && c.hello.os.empty()) {
         send_ps2_hardware_probe(c);
     }
 }
@@ -2164,6 +2952,8 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
     };
     const std::uint16_t port = config_.original_port ? config_.original_port : config_.port;
     MgclSession* session = nullptr;
+    if (!c.mgcl_key.empty() && !mgcl_.contains(c.mgcl_key))
+        load_handoff_sessions(clock_ ? clock_() : 0);
     if (const auto it = mgcl_.find(c.mgcl_key); !c.mgcl_key.empty() && it != mgcl_.end()) session = &it->second;
     switch (frame.type) {
     case mid::MgclSessionBeginRequest: {
@@ -2211,10 +3001,15 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
         session->host_addr = get_str(b, 0x20, 16);
         session->host_port = static_cast<std::uint16_t>(get_i32(b, 0x30));
         r[0x15] = 0;
-        put_connect_info(r, 0x18, config_.public_ip, port, 0, c.mgcl_key, to_hex(random_bytes(8)));
+        std::uint16_t mgcl_port = port;
+        if (const std::uint16_t worker_port = sfos_region_worker_port(session->location); worker_port != 0) {
+            mgcl_port = worker_port;
+            save_handoff_mgcl(c.mgcl_key, *session);
+        }
+        put_connect_info(r, 0x18, config_.public_ip, mgcl_port, 0, c.mgcl_key, to_hex(random_bytes(8)));
         send(c.id, mid::MgclAuthenticationResponse, r);
         log("mgcl: conn " + std::to_string(c.id) + " authenticated (host address " + session->host_addr + ":" +
-            std::to_string(session->host_port) + ")");
+            std::to_string(session->host_port) + (mgcl_port != port ? ", handoff port " + std::to_string(mgcl_port) : "") + ")");
         return;
     }
     case mid::MgclServerReport: {
@@ -2222,6 +3017,7 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
         // TotalActivePlayers +0x18, AlertLevel +0x1c. No answer. The first one on the reconnected socket binds it.
         if (!sized(msize::MgclServerReport)) return;
         const std::string key = get_str(b, 0, 17);
+        if (!mgcl_.contains(key)) load_handoff_sessions(clock_ ? clock_() : 0);
         const auto it = mgcl_.find(key);
         if (it == mgcl_.end()) return;
         if (it->second.conn != c.id || c.mgcl_key != key) {
@@ -2281,6 +3077,7 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
             g.host_account && loc != account_location_.end() && loc->second != 0)
             g.location_id = loc->second;
         g.host_ip = c.peer_ip;  // PORT-ONLY: the address the server sees (the host may sit behind NAT)
+        const std::string req_ext_ip = get_str(b, 0x1a4, 16);
         const std::int32_t ext_port = get_i32(b, 0x1b4);
         const std::string int_ip = get_str(b, 0x1bc, 16);
         const std::int32_t int_port = get_i32(b, 0x1cc);
@@ -2292,6 +3089,11 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
             g.host_internal_ip = int_ip;
             g.host_internal_port = int_port > 0 ? static_cast<std::uint16_t>(int_port) : g.host_port;
         }
+        const std::uint16_t host_ext_port = ext_port > 0 ? static_cast<std::uint16_t>(ext_port) : session->host_port;
+        const std::uint16_t host_int_port = int_port > 0 ? static_cast<std::uint16_t>(int_port) : 0;
+        const std::string_view host_ext_ip_view = !req_ext_ip.empty() ? std::string_view(req_ext_ip) : std::string_view(session->host_addr);
+        g.host_cgnat = detect_cgnat(g.host_ip, g.host_account, host_ext_ip_view, host_ext_port, int_ip, host_int_port);
+        if (g.host_cgnat && g.host_account) cgnat_accounts_.insert(g.host_account);
         g.max_players = std::clamp(get_i32(b, 0x17c) > 0 ? get_i32(b, 0x17c) : (fields ? fields->a : 4), 2,
                                    config_.max_players);
         g.created = clock_ ? clock_() : 0;
@@ -2302,7 +3104,11 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
             host->world_id = g.world_id;
         }
         games_[g.world_id] = g;
-        if (host) enter_world_stats(games_[g.world_id], *host);
+        if (host) {
+            enter_world_stats(games_[g.world_id], *host);
+            apply_sfos_region_fixes(*host, true);
+            if (gid == "sfos") push_ps2_chat_overlay(*host, g.app_id, games_[g.world_id].overlay_lines);
+        }
         r[0x15] = 0;
         put_i32(r, 0x18, static_cast<std::int32_t>(g.world_id));
         send(c.id, mid::MgclCreateGameOnMeResponse, r);
@@ -2326,6 +3132,7 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
                 std::copy_n(b.begin() + 0x28, 0x40, git->second.host_rsa_key.begin());
             on_join_game(joiner->second, pj.request, true);
         } else {
+            p2p_relay_.remove_player(pj.world, joiner->second.account_id);
             auto r = response(pj.request, msize::JoinGameResponse);
             put_i32(r, kStatusOffset, status::RequestDenied);
             send(pj.joiner, mid::JoinGameResponse, r);
@@ -2571,7 +3378,11 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     if (c.location_id != 0) account_location_[c.account_id] = c.location_id;
     else if (const auto loc = account_location_.find(c.account_id); loc != account_location_.end())
         c.location_id = loc->second;
-    if (c.kind == ClientKind::Original && !c.hello.os.empty()) account_hw_os_[c.account_id] = c.hello.os;
+    // Only session handoffs should inherit the last SFOS device. A fresh login may switch consoles.
+    if (conn_gid == "sfos") {
+        if (c.kind == ClientKind::Original && c.hw_probed) account_hw_os_[c.account_id] = c.hello.os;
+        else account_hw_os_.erase(c.account_id);
+    } else if (c.kind == ClientKind::Original && !c.hello.os.empty()) account_hw_os_[c.account_id] = c.hello.os;
     else if (const auto hw = account_hw_os_.find(c.account_id); hw != account_hw_os_.end() && c.hello.os.empty()) {
         c.hello.os = hw->second;
         c.hw_probed = true;
@@ -2624,8 +3435,16 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
             mark_stats_dirty();
         }
     }
-    put_connect_info(r, 0x28, config_.public_ip,
-                     c.kind == ClientKind::Original && config_.original_port ? config_.original_port : config_.port,
+    std::uint16_t mls_port =
+        c.kind == ClientKind::Original && config_.original_port ? config_.original_port : config_.port;
+    if (c.kind == ClientKind::Original && conn_gid == "sfos") {
+        const std::int32_t loc = c.location_id ? c.location_id : kLocationUsa;
+        if (const std::uint16_t worker_port = sfos_region_worker_port(loc); worker_port != 0) {
+            mls_port = worker_port;
+            save_handoff_login(c);
+        }
+    }
+    put_connect_info(r, 0x28, config_.public_ip, mls_port,
                      login_world, c.session_key, conn_gid == "rcuya" ? c.session_key : to_hex(random_bytes(8)));
     if (conn_gid == "rcuya") {
         std::copy(config_.uya_rsa_public_key.begin(), config_.uya_rsa_public_key.end(), r.begin() + 0x60);
@@ -2816,19 +3635,20 @@ void OmegaServer::on_world_report(Conn& c, std::span<const std::uint8_t> req) {
         g.in_progress = false;
     } else if (w.world_status == kWorldActive) {
         g.in_progress = true;
+        if (g.mission_started_at == 0) g.mission_started_at = clock_ ? clock_() : 0;
     } else if (w.world_status == kWorldClosed && game_id_for_app(g.app_id) == "rcuya") {
         close_world(world, "host closed game");
         return;
     } else if (w.world_status == kWorldClosed) {
-        const int cur_p = static_cast<int>(g.players.size());
-        if (g.mgcl_conn == 0 || (cur_p < g.max_players && w.player_count < g.max_players)) {
-            // Port hosts only send WorldReport from level_frame() (in-mission); on PS2 hosts, SFOLibInit_AllowPlayer
-            // 0042b770 returns 0 with < max_players only when D_005723F8 / D_00572400 is set (Accept / PlayGame).
+        if (g.mgcl_conn == 0) {
+            // Port hosts only send WorldReport from level_frame() (in-mission).
             g.in_progress = true;
+            if (g.mission_started_at == 0) g.mission_started_at = clock_ ? clock_() : 0;
         } else if (!g.in_progress && c.kind == ClientKind::Original) {
-            // On PS2, SFOLibInit_AllowPlayer 0042b770 also returns 0 in the loadout screen whenever the room is full
-            // (player_count >= max_players). Probe D_005723F8..D_00572400 (9 bytes) via RT CheatQuery (0x1d, type 0)
-            // to distinguish Full in Loadout from Match in Progress.
+            // On PS2, SFOLibInit_AllowPlayer 0042b770 returns 0 in the loadout screen whenever the room is full
+            // (player_count >= max_players) OR when the host pressed Ready/Accept (D_005723F8). Probe
+            // D_005723F8..D_00572400 (9 bytes) via RT CheatQuery (0x1d, type 0) so we only mark in_progress=true
+            // once D_00572400 (actual mission launch) is non-zero.
             const std::uint32_t probe_addr = g.app_id == 10414 ? 0x0057D668u
                                            : g.app_id == 10794 ? 0x0058FB28u
                                                                : 0x005723F8u;
@@ -2858,7 +3678,34 @@ void OmegaServer::on_cheat_query(Conn& c, std::span<const std::uint8_t> req) {
     }
     if (seq == 0x48575031u && len == 4) {
         const auto val = static_cast<std::uint32_t>(get_i32(req, 13));
-        c.hw_dcache_coherent = (val == 0x50435358u);
+        c.hw_dcache_coherent = ((val & 0xFFFF0000u) == 0x50430000u);
+        return;
+    }
+    if (seq == 0x48575033u && len >= 64) {
+        // Parse ROMDIR entries starting at "RESET\0\0\0\0\0" to find the exact byte offset of ROMVER in 0x1FC00000:
+        std::uint32_t romver_addr = 0x1FC7FF52u;
+        const std::span<const std::uint8_t> dir = req.subspan(13, len);
+        for (std::size_t start = 0; start + 64 <= dir.size(); start += 16) {
+            if (std::memcmp(dir.data() + start, "RESET\0\0\0\0\0", 10) != 0) continue;
+            std::uint32_t file_off = 0;
+            for (std::size_t pos = start; pos + 16 <= dir.size(); pos += 16) {
+                if (dir[pos] == 0) break;
+                const auto file_sz = static_cast<std::uint32_t>(get_i32(dir, pos + 12));
+                if (std::memcmp(dir.data() + pos, "ROMVER\0\0\0\0", 10) == 0 && file_off < 0x80000u) {
+                    romver_addr = 0x1FC00000u + file_off;
+                    break;
+                }
+                if (file_sz > 0x400000u) break;
+                file_off += (file_sz + 15u) & ~15u;
+            }
+            break;
+        }
+        std::vector<std::uint8_t> q2(13, 0);
+        q2[0] = 0;
+        put_i32(q2, 1, static_cast<std::int32_t>(0x48575032u));
+        put_i32(q2, 5, static_cast<std::int32_t>(romver_addr));
+        put_i32(q2, 9, 14);
+        send(c.id, rt::CheatQuery, q2);
         return;
     }
     if (seq == 0x48575032u && len == 14) {
@@ -2874,9 +3721,13 @@ void OmegaServer::on_cheat_query(Conn& c, std::span<const std::uint8_t> req) {
         } else {
             c.hello.os = "ps2";
         }
-        if (c.account_id != 0) account_hw_os_[c.account_id] = c.hello.os;
+        if (c.account_id != 0) {
+            account_hw_os_[c.account_id] = c.hello.os;
+            if (sfos_region_worker_port(c.location_id ? c.location_id : kLocationUsa) != 0)
+                save_handoff_login(c);
+        }
         log("hw probe: conn " + std::to_string(c.id) + " (" + (c.name.empty() ? "unauth" : c.name) +
-            ") detected as " + c.hello.os + " (ROMVER '" + romver + "', dcache_coherent=" +
+            ") detected as " + c.hello.os + " (ROMVER '" + romver + "', vif0_mark_32bit=" +
             (c.hw_dcache_coherent ? "1" : "0") + ")");
         if (c.world_id != 0) {
             if (const auto git = games_.find(c.world_id); git != games_.end())
@@ -2908,13 +3759,14 @@ void OmegaServer::on_cheat_query(Conn& c, std::span<const std::uint8_t> req) {
     auto it = games_.find(world);
     if (it == games_.end() || it->second.host_conn != c.id) return;
     ServerGame& g = it->second;
-    const bool locked_or_playing = (req[13] != 0) || (req[13 + 8] != 0);  // D_005723F8 or D_00572400
-    if (locked_or_playing && !g.in_progress) {
+    const bool mission_launched = (req[13 + 8] != 0);  // D_00572400 (mission launched, not D_005723F8 Ready)
+    if (mission_launched && !g.in_progress) {
         g.in_progress = true;
+        if (g.mission_started_at == 0) g.mission_started_at = clock_ ? clock_() : 0;
         g.world_status = kWorldClosed;
         log("game " + std::to_string(world) + ": host admission flags indicate mission started (in_progress=1)");
         notify_discord_game_updated(g);
-    } else if (!locked_or_playing && !g.in_progress && static_cast<int>(g.players.size()) < g.max_players) {
+    } else if (!mission_launched && !g.in_progress && static_cast<int>(g.players.size()) < g.max_players) {
         g.world_status = kWorldStaging;
     }
 }
@@ -2949,6 +3801,7 @@ void OmegaServer::keep_stats(Conn& c, std::span<const std::uint8_t> blob, const 
         if (!it->second.in_progress && had_entry && std::string_view(source) == "PlayerReport" &&
             describe_stats_change(p.entry, p.final) != "no change") {
             it->second.in_progress = true;
+            if (it->second.mission_started_at == 0) it->second.mission_started_at = clock_ ? clock_() : 0;
             notify_discord_game_updated(it->second);
         }
     }
@@ -3084,6 +3937,7 @@ void OmegaServer::on_create_game(Conn& c, std::span<const std::uint8_t> req) {
     c.world_id = g.world_id;
     games_[g.world_id] = g;
     enter_world_stats(games_[g.world_id], c);
+    apply_sfos_region_fixes(c, true);
     put_i32(r, kStatusOffset, status::Success);
     put_i32(r, 0x1c, static_cast<std::int32_t>(g.world_id));
     send(c.id, mid::CreateGameResponse, r);
@@ -3135,14 +3989,42 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
         const std::uint16_t int_port =
             req_int_port > 0 ? static_cast<std::uint16_t>(req_int_port) : ext_port;
         const bool same_lan_sockets = c.peer_ip != 0 && c.peer_ip == g.host_ip && int_ip == "192.0.2.100";
-        const std::string ask_ext_ip = same_lan_sockets ? int_ip : ext_ip;
-        const std::uint16_t ask_ext_port = same_lan_sockets ? 0 : ext_port;
-        const std::uint16_t ask_int_port = same_lan_sockets ? 0 : int_port;
+        const bool same_lan_net = c.peer_ip != 0 && c.peer_ip == g.host_ip &&
+            (g.host_internal_ip.empty() || req_int_ip.empty() || req_int_ip == g.host_internal_ip || same_lan_sockets);
+        const bool joiner_cgnat = detect_cgnat(
+            c.peer_ip, c.account_id, req_ext_ip,
+            req_ext_port > 0 ? static_cast<std::uint16_t>(req_ext_port) : 0, req_int_ip,
+            req_int_port > 0 ? static_cast<std::uint16_t>(req_int_port) : 0);
+        if (joiner_cgnat && c.account_id && !same_lan_net) cgnat_accounts_.insert(c.account_id);
+        const bool region_allows_relay =
+            config_.p2p_relay_mode == "always" || config_.p2p_relay_mode == "auto" ||
+            (config_.p2p_relay_mode == "experimental" && g.location_id == kLocationExperimental);
+        const bool want_relay = config_.p2p_relay_mode != "off" && region_allows_relay &&
+            (config_.p2p_relay_mode == "always" || (!same_lan_net && (g.p2p_relayed || g.host_cgnat || joiner_cgnat)));
+        std::string ask_ext_ip = same_lan_sockets ? int_ip : ext_ip;
+        std::uint16_t ask_ext_port = same_lan_sockets ? 0 : ext_port;
+        std::string ask_int_ip = int_ip;
+        std::uint16_t ask_int_port = same_lan_sockets ? 0 : int_port;
+        if (want_relay && g.host_account != 0 && c.account_id != 0) {
+            const std::uint16_t h_rport = p2p_relay_.ensure_player(world, g.host_account, true, g.host_ip, g.host_port);
+            const std::uint16_t j_rport = p2p_relay_.ensure_player(world, c.account_id, false, c.peer_ip, ext_port);
+            if (h_rport != 0 && j_rport != 0) {
+                g.p2p_relayed = true;
+                const std::string relay_ip = config_.public_ip.empty() ? "127.0.0.1" : config_.public_ip;
+                ask_ext_ip = relay_ip;
+                ask_ext_port = j_rport;
+                ask_int_ip = relay_ip;
+                ask_int_port = j_rport;
+                log("p2p relay: world " + std::to_string(world) + " CGNAT relay active for " + c.name +
+                    " (joiner relay " + relay_ip + ":" + std::to_string(j_rport) + ", host relay " +
+                    relay_ip + ":" + std::to_string(h_rport) + ")");
+            }
+        }
         put_connect_info(ask, 0x18, ask_ext_ip, ask_ext_port, world, c.session_key, to_hex(random_bytes(8)));
         put_i32(ask, 0x18, kNetConnectionTypePeerToPeerUdp);
         put_i32(ask, 0x1c, kNetAddressTypeExternal);
         put_i32(ask, 0x1c + 0x18, kNetAddressTypeInternal);
-        put_str(ask, 0x1c + 0x1c, 16, int_ip);
+        put_str(ask, 0x1c + 0x1c, 16, ask_int_ip);
         put_i32(ask, 0x1c + 0x2c, ask_int_port);
         if (req.size() >= msize::JoinGame)
             std::copy_n(req.begin() + 0x54, 0x40, ask.begin() + 0x50);
@@ -3173,6 +4055,8 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
         }
         c.world_id = world;
         enter_world_stats(g, c);
+        apply_sfos_region_fixes(c, true);
+        if (game_id_for_app(g.app_id) == "sfos") push_ps2_chat_overlay(c, g.app_id, g.overlay_lines);
     }
     if (game_id_for_app(g.app_id) == "rcuya") {
         put_i32(r, kStatusOffset, status::Success);
@@ -3196,9 +4080,13 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
     }
     // The host-address hand-off: 0x0044e280 copies +0x20.. (0x27 words) to lobby+0x1c50, which 0x0044e430 passes to
     // the game's net connect 0x0042a960.
+    const std::uint16_t host_relay_port = g.p2p_relayed ? p2p_relay_.player_port(g.world_id, g.host_account) : 0;
+    const std::string connect_host_ip =
+        host_relay_port != 0 ? (config_.public_ip.empty() ? "127.0.0.1" : config_.public_ip) : ipv4_text(g.host_ip);
+    const std::uint16_t connect_host_port = host_relay_port != 0 ? host_relay_port : g.host_port;
     put_i32(r, kStatusOffset, status::Success);
     put_i32(r, 0x1c, kGameHostPeerToPeer);
-    put_connect_info(r, 0x20, ipv4_text(g.host_ip), g.host_port, g.world_id, c.session_key, to_hex(random_bytes(8)));
+    put_connect_info(r, 0x20, connect_host_ip, connect_host_port, g.world_id, c.session_key, to_hex(random_bytes(8)));
     // 134x1 (research/ORIGINAL_P2P_WIRE.md): a game an original client hosts (through MGCL) runs the original in-level
     // wire (rt_udp + rt_p2p), so a port joiner gets the same Type 2 ConnectInfo: the port client reads the Type to
     // pick its transport (OriginalTransport instead of LanTransport).
@@ -3219,7 +4107,10 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
         put_i32(r, 0x20, kNetConnectionTypePeerToPeerUdp);
         put_i32(r, 0x24, kNetAddressTypeExternal);
         put_i32(r, 0x24 + 0x18, kNetAddressTypeInternal);
-        if (!g.host_internal_ip.empty()) {
+        if (host_relay_port != 0) {
+            put_str(r, 0x40, 16, connect_host_ip);
+            put_i32(r, 0x50, connect_host_port);
+        } else if (!g.host_internal_ip.empty()) {
             const std::uint16_t h_int_port = g.host_internal_port ? g.host_internal_port : g.host_port;
             put_str(r, 0x40, 16, g.host_internal_ip);
             put_i32(r, 0x50, h_int_port);
@@ -3235,8 +4126,9 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
         }
     }
     send(c.id, mid::JoinGameResponse, r);
-    log("join: " + c.name + " -> world " + std::to_string(world) + " host " + ipv4_text(g.host_ip) + ":" +
-        std::to_string(g.host_port));
+    if (!g.p2p_relayed && c.account_id != 0) last_p2p_join_at_[c.account_id] = clock_ ? clock_() : 0;
+    log("join: " + c.name + " -> world " + std::to_string(world) + " host " + connect_host_ip + ":" +
+        std::to_string(connect_host_port) + (host_relay_port != 0 ? " (p2p relay)" : ""));
     broadcast_roster();
     if (newly_joined) notify_discord_game_updated(g);
 }
@@ -3332,6 +4224,11 @@ void OmegaServer::on_chat(Conn& c, std::span<const std::uint8_t> req) {
     const std::int32_t type = get_i32(req, 0x28);  // 0x00451050: 1 when a target is given (whisper), else 0
     const std::int32_t target = get_i32(req, 0x2c);
     const std::string text = get_str(req, 0x30, 64);
+    if (type == 2 && c.world_id != 0) {
+        log("chat match (usb-kbd) " + c.name + " [world " + std::to_string(c.world_id) + "]: " + text);
+        send_match_chat(c.world_id, c.name, text);
+        return;
+    }
     std::vector<std::uint8_t> fwd(msize::ChatFwdMessage, 0);
     put_str(fwd, 0, kMessageIdLength, get_str(req, 0, kMessageIdLength));
     put_i32(fwd, 0x18, static_cast<std::int32_t>(c.account_id));
@@ -3489,12 +4386,15 @@ std::uint32_t float_bits(float v) {
 void OmegaServer::push_ps2_chat_overlay(Conn& c, std::int32_t app_id,
                                         const std::vector<ServerGame::OverlayLine>& lines) {
     if (c.kind != ClientKind::Original) return;
+    if (app_id == 0) app_id = c.app_id;
     const bool is_pal = (app_id == 10414);
     const bool is_kor = (app_id == 10794);
     const std::uint32_t cr_fn = is_pal ? 0x00437690u : (is_kor ? 0x0043C430u : 0x00415BB0u);
     const std::uint32_t fd_fn = is_pal ? 0x0038C100u : (is_kor ? 0x0038EB10u : 0x0036A300u);
     const std::uint32_t jal_cr = 0x0C000000u | ((cr_fn >> 2) & 0x03FFFFFFu);
     const std::uint32_t jal_fd = 0x0C000000u | ((fd_fn >> 2) & 0x03FFFFFFu);
+    const std::uint32_t lui_gs = (is_pal || is_kor) ? 0x3C02004Fu : 0x3C020050u;
+    const std::uint32_t lbu_gs = is_pal ? 0x90421C14u : (is_kor ? 0x90427A14u : 0x9042FBA0u);
     const std::uint32_t lui_gm = is_pal ? 0x3C020058u : (is_kor ? 0x3C020059u : 0x3C020057u);
     const std::uint32_t lw_gm  = is_pal ? 0x8C42D218u : (is_kor ? 0x8C42F6C8u : 0x8C421FB8u);
     const std::uint32_t lui_dm   = is_kor ? 0x3C020055u : 0x3C020054u;
@@ -3506,50 +4406,65 @@ void OmegaServer::push_ps2_chat_overlay(Conn& c, std::int32_t app_id,
     const std::uint32_t lw_m64   = is_pal ? 0x8C433D94u : (is_kor ? 0x8C4308B4u : 0x8C438C64u);
     const std::uint32_t sb_m68   = is_pal ? 0xA0483D98u : (is_kor ? 0xA04808B8u : 0xA0488C68u);
 
-    const std::uint32_t code_words[81] = {
-        0x27BDFFC0u, 0xFFBF0000u, 0xFFB00008u, 0xFFB10010u, 0xFFB20018u, 0xFFB30020u,
+    const std::uint32_t code_words[110] = {
+        0x27BDFFC0u, 0xFFBF0000u, 0xFFB00008u, 0xFFB10010u, 0xFFB20018u, 0xFFB30020u, 0xFFB40028u,
         jal_cr,      0x00000000u,
-        lui_gm,      lw_gm,       0x1040003Fu, 0x00000000u,
-        0x8C510010u, 0x1220003Cu, 0x00000000u,
+        // Check g_GameState: 18 (Loadout -> $s4 = +36 Y offset), 15/19 (In-Game -> $s4 = 0), else close & return:
+        lui_gs,      lbu_gs,
+        0x24030012u, 0x1043000Bu, 0x24140024u,
+        0x2403000Fu, 0x10430008u, 0x24140000u,
+        0x24030013u, 0x10430005u, 0x24140000u,
+        0x3C02000Du, 0x34421600u, 0x1000004Fu, 0xAC400000u,
+        // .Lstate_ok (24):
+        lui_gm,      lw_gm,       0x1040004Bu, 0x00000000u,
+        0x8C510010u, 0x12200048u, 0x00000000u,
         lui_dm,      lw_dm,       lui_gv,      addiu_gv,    lw_c60,
         0x00062100u, 0x00862021u, 0x00042100u, 0x00A42021u,
         0x3C033F80u, 0x24080001u, 0xAC8002E0u, 0xAC8302E8u, 0xA08802F6u, 0xA08802F4u,
         lw_m64,      0x00032180u, 0x00A42021u, 0x24830A80u,
         0xF8600030u, 0x48240000u, 0x708023A9u, 0x7C640010u, 0x700427A9u, 0x7C640020u, 0x708023A9u, 0x7C640000u,
         sb_m68,
-        0x3C1201FFu, 0x36528300u, 0x24130004u,
-        // .Lloop (46):
-        0x8E420000u, 0x18400014u, 0x00000000u, 0x2442FFFFu, 0xAE420000u,
-        0x8E480020u, 0x8E490024u, 0x8E4A0028u, 0x8E4B002Cu,
+        // 5 slots at 0x000D1300: 0..3 = active chat lines, 4 (0x000D1600) = live USB keyboard "CHAT> ... |" prompt:
+        0x3C12000Du, 0x36521300u, 0x24130005u,
+        // .Lloop (62):
+        0x8E420000u, 0x18400020u, 0x00000000u, 0x2442FFFFu, 0xAE420000u,
+        // Smooth fade-out over the last 40 frames (alpha = frames_left * 0.025f):
+        0x3C0B3F80u, 0x28480028u, 0x11000008u, 0x00000000u,
+        0x44821000u, 0x468010A0u, 0x3C083CCCu, 0x3508CCCDu,
+        0x44881800u, 0x46031082u, 0x440B1000u,
+        // .Lalpha_done (78):
+        0xAE4B001Cu,
+        0x8E480020u, 0x8E490024u, 0x8E4A0028u,
         0xAE280030u, 0xAE290034u, 0xAE2A0038u, 0xAE2B003Cu,
-        0x0220202Du, 0x26450030u, 0x26460010u, 0x8E470008u, 0x8E480004u,
+        0x0220202Du, 0x26450030u, 0x26460010u, 0x8E470008u,
+        0x8E480004u, 0x01144021u,
         0x3C023A83u, 0x3442126Fu, jal_fd,      0x44826000u,
-        // .Lnext (68):
-        0x265200C0u, 0x2673FFFFu, 0x1660FFE7u, 0x00000000u,
-        // Restore g_DrawMode (72):
+        // .Lnext (96):
+        0x265200C0u, 0x2673FFFFu, 0x1660FFDBu, 0x00000000u,
+        // Restore g_DrawMode (100):
         lui_dm,      sw_dm,
-        // .Lret (74):
-        0xDFBF0000u, 0xDFB00008u, 0xDFB10010u, 0xDFB20018u, 0xDFB30020u, 0x03E00008u, 0x27BD0040u,
+        // .Lret (102):
+        0xDFBF0000u, 0xDFB00008u, 0xDFB10010u, 0xDFB20018u, 0xDFB30020u, 0xDFB40028u, 0x03E00008u, 0x27BD0040u,
     };
 
     std::vector<std::uint8_t> code_poke(8 + sizeof(code_words), 0);
-    put_i32(code_poke, 0, static_cast<std::int32_t>(0x01FF8000u));
+    put_i32(code_poke, 0, static_cast<std::int32_t>(0x000D1000u));
     put_i32(code_poke, 4, static_cast<std::int32_t>(sizeof(code_words)));
-    for (std::size_t i = 0; i < 81; ++i)
+    for (std::size_t i = 0; i < 110; ++i)
         put_i32(code_poke, 8 + i * 4, static_cast<std::int32_t>(code_words[i]));
     send(c.id, rt::MemoryPoke, code_poke);
 
     const std::uint64_t now = clock_ ? clock_() : 0;
     for (std::size_t i = 0; i < 4; ++i) {
         std::vector<std::uint8_t> slot_poke(8 + 0xC0, 0);
-        put_i32(slot_poke, 0, static_cast<std::int32_t>(0x01FF8300u + i * 0xC0u));
+        put_i32(slot_poke, 0, static_cast<std::int32_t>(0x000D1300u + i * 0xC0u));
         put_i32(slot_poke, 4, 0xC0);
         if (i < lines.size()) {
             const auto& ln = lines[i];
             const std::uint64_t age = (now > ln.sent_at && ln.sent_at > 0) ? (now - ln.sent_at) : 0;
             const int frames_left = age < 9 ? static_cast<int>((9 - age) * 40) : 0;
             put_i32(slot_poke, 8 + 0x00, frames_left);
-            put_i32(slot_poke, 8 + 0x04, -152 + static_cast<int>(i) * 18);  // bottom-left, scrolling up
+            put_i32(slot_poke, 8 + 0x04, -152 + static_cast<int>(i) * 18);  // bottom-left, scrolling up (+36 in Loadout)
             put_i32(slot_poke, 8 + 0x08, -280);
             for (int k = 0; k < 4; ++k) {
                 put_i32(slot_poke, 8 + 0x10 + k * 4, static_cast<std::int32_t>(float_bits(ln.name_col[k])));
@@ -3568,8 +4483,84 @@ void OmegaServer::push_ps2_chat_overlay(Conn& c, std::int32_t app_id,
         std::vector<std::uint8_t> vt_poke(12, 0);
         put_i32(vt_poke, 0, static_cast<std::int32_t>(vt_slot));
         put_i32(vt_poke, 4, 4);
-        put_i32(vt_poke, 8, static_cast<std::int32_t>(0x01FF8000u));
+        put_i32(vt_poke, 8, static_cast<std::int32_t>(0x000D1000u));
         send(c.id, rt::MemoryPoke, vt_poke);
+    }
+
+    // Install USB keyboard in-game chat handler (Y to open "CHAT> |", Enter to send via MediusSendChatMessage,
+    // Backspace to edit, Esc to close) once per match so incoming messages never overwrite an open typing buffer:
+    if (c.world_id != 0 && c.chat_kbd_init_world != c.world_id) {
+        c.chat_kbd_init_world = c.world_id;
+        std::vector<std::uint8_t> prompt_poke(8 + 0x170, 0);
+        put_i32(prompt_poke, 0, static_cast<std::int32_t>(0x000D1600u));
+        put_i32(prompt_poke, 4, 0x170);
+        put_i32(prompt_poke, 8 + 0x00, 0);     // frames_left (0 = closed, >0 = open)
+        put_i32(prompt_poke, 8 + 0x04, -170);  // y (-170 in-game, -134 in Loadout)
+        put_i32(prompt_poke, 8 + 0x08, -280);  // x
+        put_i32(prompt_poke, 8 + 0x0C, 0);     // chat_len
+        const float prompt_col[4] = {0.50f, 0.90f, 0.50f, 1.0f};
+        const float input_col[4]  = {1.00f, 1.00f, 1.00f, 1.0f};
+        for (int k = 0; k < 4; ++k) {
+            put_i32(prompt_poke, 8 + 0x10 + k * 4, static_cast<std::int32_t>(float_bits(prompt_col[k])));
+            put_i32(prompt_poke, 8 + 0x20 + k * 4, static_cast<std::int32_t>(float_bits(input_col[k])));
+        }
+        put_str(std::span<std::uint8_t>(prompt_poke).subspan(8 + 0x30, 0x90), 0, 0x90, "CHAT> \x12|");
+        // MediusSendChatMessage packet template at 0x000D1700 (+0x100):
+        put_i32(prompt_poke, 8 + 0x100, 0x31);  // messageId "1"
+        put_i32(prompt_poke, 8 + 0x128, 2);     // type = 2 (in-match USB keyboard chat)
+        send(c.id, rt::MemoryPoke, prompt_poke);
+
+        const std::uint32_t lui_gs_t0 = (is_pal || is_kor) ? 0x3C08004Fu : 0x3C080050u;
+        const std::uint32_t lbu_gs_t0 = is_pal ? 0x91081C14u : (is_kor ? 0x91087A14u : 0x9108FBA0u);
+        const std::uint32_t kbd_ret   = is_pal ? 0x00175D58u : (is_kor ? 0x00175E78u : 0x001655F8u);
+        const std::uint32_t send_fn   = is_pal ? 0x0035BD38u : (is_kor ? 0x0035DF48u : 0x0046A378u);
+        const std::uint32_t j_ret     = 0x08000000u | ((kbd_ret >> 2) & 0x03FFFFFFu);
+        const std::uint32_t jal_send  = 0x0C000000u | ((send_fn >> 2) & 0x03FFFFFFu);
+        const std::uint32_t kbd_words[82] = {
+            lui_gs_t0,   lbu_gs_t0,   0x3C09000Du, 0x35291600u,
+            0x240A000Fu, 0x110A0006u, 0x240A0012u, 0x110A0004u, 0x00000000u,
+            // .Lclose (9):
+            0xAD200000u, j_ret,       0xAD20000Cu,
+            // .Lstate_ok (12):
+            0x8D2A0000u, 0x1D40000Bu, 0x346B0020u, 0x240C0079u,
+            0x156C003Fu, 0x3C0A3FFFu, 0xAD2A0000u, 0xAD20000Cu,
+            0x240E007Cu, 0xA12E0037u, 0xA1200038u, j_ret,       0xA1200130u,
+            // .Lopen (25):
+            0x14600006u, 0x960F009Cu, 0x31EF00FFu, 0x240B001Bu,
+            0x11EBFFEBu, 0x240B0029u, 0x11EBFFE9u,
+            // .Lhave_ascii (32):
+            0x240B001Bu, 0x106BFFE7u, 0x240B000Au, 0x106B0021u,
+            0x240B000Du, 0x106B001Fu, 0x240B0008u, 0x106B0013u,
+            0x240B007Fu, 0x106B0011u, 0x2C6B0020u, 0x15600024u,
+            0x2C6B007Fu, 0x11600022u, 0x8D2C000Cu, 0x2D8B0032u,
+            0x1160001Fu, 0x012C6821u, 0xA1A30037u, 0x240E007Cu,
+            0xA1AE0038u, 0xA1A00039u, 0xA1A30130u, 0xA1A00131u,
+            0x258C0001u, j_ret,       0xAD2C000Cu,
+            // .Lbksp (59):
+            0x8D2C000Cu, 0x19800013u, 0x258CFFFFu, 0xAD2C000Cu,
+            0x012C6821u, 0x240E007Cu, 0xA1AE0037u, 0xA1A00038u,
+            j_ret,       0xA1A00130u,
+            // .Lsend (69):
+            0x8D2C000Cu, 0xAD200000u, 0x19800008u, 0xAD20000Cu,
+            0x240B0031u, 0xAD2B0100u, 0x240B0002u, 0xAD2B0128u,
+            0xAD20012Cu, jal_send,    0x25240100u,
+            // .Ldone (80):
+            j_ret,       0x00000000u,
+        };
+        std::vector<std::uint8_t> kbd_poke(8 + sizeof(kbd_words), 0);
+        put_i32(kbd_poke, 0, static_cast<std::int32_t>(0x000D1800u));
+        put_i32(kbd_poke, 4, static_cast<std::int32_t>(sizeof(kbd_words)));
+        for (std::size_t i = 0; i < 82; ++i)
+            put_i32(kbd_poke, 8 + i * 4, static_cast<std::int32_t>(kbd_words[i]));
+        send(c.id, rt::MemoryPoke, kbd_poke);
+
+        const std::uint32_t kbd_hook_addr = is_pal ? 0x00175CE4u : (is_kor ? 0x00175E04u : 0x00165584u);
+        std::vector<std::uint8_t> hook_poke(16, 0);
+        put_i32(hook_poke, 0, static_cast<std::int32_t>(kbd_hook_addr));
+        put_i32(hook_poke, 4, 8);
+        put_i32(hook_poke, 8, static_cast<std::int32_t>(0x08034600u));   // j 0x000D1800
+        put_i32(hook_poke, 12, static_cast<std::int32_t>(0x304300FFu));  // andi $v1, $v0, 0xFF
+        send(c.id, rt::MemoryPoke, hook_poke);
     }
 }
 
@@ -4331,9 +5322,13 @@ void OmegaServer::leave_world(Conn& c) {
     const std::uint32_t world = c.world_id;
     c.world_id = 0;
     auto it = games_.find(world);
-    if (it == games_.end()) return;
+    if (it == games_.end()) {
+        apply_sfos_region_fixes(c);
+        return;
+    }
     if (it->second.host_conn == c.id) {
         close_world(world, "host left");
+        apply_sfos_region_fixes(c);
         return;
     }
     auto& p = it->second.players;
@@ -4341,24 +5336,63 @@ void OmegaServer::leave_world(Conn& c) {
     for (std::uint32_t& slot_acc : it->second.player_slots) {
         if (slot_acc == c.account_id) slot_acc = 0;
     }
+    p2p_relay_.remove_player(world, c.account_id);
     if (!it->second.in_progress && static_cast<int>(p.size()) < it->second.max_players)
         it->second.world_status = kWorldStaging;
     notify_discord_game_updated(it->second);
+    apply_sfos_region_fixes(c);
 }
 
 void OmegaServer::close_world(std::uint32_t world_id, const char* why) {
     auto it = games_.find(world_id);
     if (it == games_.end()) return;
+    p2p_relay_.close_world(world_id);
     for (auto& [id, other] : conns_)
         if (other.world_id == world_id) {
             other.world_id = 0;
+            apply_sfos_region_fixes(other);
             send_notice(other, notice::GameClosed, std::string("The game was closed: ") + why);
         }
     log("game " + std::to_string(world_id) + " closed (" + why + ")");
     const ServerGame& g = it->second;
     const std::uint64_t ended_at = clock_ ? clock_() : 0;
-    const std::uint64_t duration_seconds = ended_at >= g.created ? ended_at - g.created : 0;
-    notify_discord_game_ended(g, duration_seconds, why ? std::string_view(why) : std::string_view{});
+    const std::uint64_t duration_seconds =
+        (g.mission_started_at > 0 && ended_at >= g.mission_started_at)
+            ? (ended_at - g.mission_started_at)
+            : (ended_at >= g.created ? ended_at - g.created : 0);
+    bool any_stats_change = false;
+    for (const auto& [account, p] : g.results) {
+        (void)account;
+        if (valid_stats(p.entry) && valid_stats(p.final) &&
+            describe_stats_change(p.entry, p.final) != "no change") {
+            any_stats_change = true;
+            break;
+        }
+    }
+    const std::string_view raw_why = why ? std::string_view(why) : std::string_view{};
+    std::string friendly_why;
+    if (raw_why == "closed by an admin") {
+        friendly_why = "Closed by admin";
+    } else if (raw_why == "server shutdown") {
+        friendly_why = "Server shutdown";
+    } else if (raw_why == "end game report") {
+        friendly_why = "Mission completed";
+    } else if (raw_why == "the host ended it (MGCL EndGameOnMe)") {
+        friendly_why = g.in_progress ? "Mission completed" : "Host left (loadout)";
+    } else if (raw_why == "host closed game") {
+        friendly_why = g.in_progress ? "Mission ended" : "Host left (loadout)";
+    } else if (raw_why == "the host's MGCL connection closed" || raw_why == "host left") {
+        if (g.in_progress && any_stats_change) {
+            friendly_why = "Mission completed";
+        } else if (g.in_progress) {
+            friendly_why = "Host disconnected (in mission)";
+        } else {
+            friendly_why = "Host disconnected (loadout)";
+        }
+    } else {
+        friendly_why = std::string(raw_why);
+    }
+    notify_discord_game_ended(g, duration_seconds, friendly_why);
     if (g.reported && !g.results.empty()) {
         // Checkpoint 132on2d (PORT-ONLY store): the played game's result, each player's record and its change.
         GameResult result;
@@ -4367,7 +5401,7 @@ void OmegaServer::close_world(std::uint32_t world_id, const char* why) {
         result.seconds = result.ended >= g.created ? result.ended - g.created : 0;
         result.host = accounts_.find(g.host_account) ? g.host_account : 0;
         result.game_name = g.game_name;
-        result.why = why;
+        result.why = friendly_why;
         for (const auto& [account, p] : g.results)
             if (accounts_.find(account)) result.players.push_back(p);
         log("result: game " + std::to_string(world_id) + " '" + g.game_name + "', " + std::to_string(result.seconds) +
@@ -4470,6 +5504,34 @@ std::size_t OmegaServer::close_games_for_module(std::string_view game_id, const 
     return target_worlds.size();
 }
 
+bool OmegaServer::set_outbreak_motd(std::string_view game_id, std::string_view motd) {
+    if (game_id == "reobf1") {
+        config_.outbreak_f1_motd = std::string(motd);
+    } else if (game_id == "reobf2") {
+        config_.outbreak_f2_motd = std::string(motd);
+    } else {
+        return false;
+    }
+    if (outbreak_motd_hook_) outbreak_motd_hook_(config_.outbreak_f1_motd, config_.outbreak_f2_motd);
+    return true;
+}
+
+bool OmegaServer::register_or_verify_outbreak_account(std::string_view name, std::string_view password, bool is_register) {
+    const std::uint64_t now = static_cast<std::uint64_t>(std::time(nullptr));
+    const Account* existing = accounts_.find(name);
+    if (existing) {
+        if (existing->banned_at(now)) return false;
+        if (password.empty()) return true;  // SNAP auto-login for already-registered account
+        return accounts_.check(name, password, now) == CheckResult::Ok;
+    }
+    if (!is_register) return false;
+    const std::string_view pw = password.empty() ? std::string_view("outbreak_auto") : password;
+    if (accounts_.create(name, pw, now) != CreateResult::Created) return false;
+    accounts_.set_game_id(name, "all");
+    accounts_.save();
+    return true;
+}
+
 std::vector<OmegaServer::AdminSessionView> OmegaServer::admin_sessions() const {
     std::vector<AdminSessionView> out;
     for (const auto& [id, c] : conns_) {
@@ -4510,6 +5572,14 @@ bool OmegaServer::accept_original_client(std::uint32_t conn, std::int32_t app_id
     c.app_id = app_id;
     c.game_id = app_id == games::kRcuyaNtscAppId || app_id == games::kRcuyaPalAppId ? "rcuya" : game_id_for_app(app_id);
     if (c.game_id == "sfos" || c.game_id == "rcuya") {
+        if (c.game_id == "sfos" && !connect_session_key.empty() && c.mgcl_key.empty()) {
+            const std::string key(connect_session_key);
+            if (!mgcl_.contains(key)) load_handoff_sessions(clock_ ? clock_() : 0);
+            if (const auto mit = mgcl_.find(key); mit != mgcl_.end()) {
+                mit->second.conn = c.id;
+                c.mgcl_key = key;
+            }
+        }
         if (c.game_id == "rcuya") {
             ensure_default_uya_channels();
             if (!connect_session_key.empty() && !c.account_id) {
@@ -4986,9 +6056,13 @@ void OmegaServer::tick(bool maintain_player_data) {
         }
     }
     if (maintain_player_data) recover_deleted_accounts();
+    p2p_relay_.poll();
+    sync_worker_region_state(now);
     maintain(now);
     flush_roster();
     poll_uya_discord_games(now);
+    poll_outbreak_discord_games(now);
+    poll_sfos_discord_runtime(now);
     if (maintain_player_data) flush_stores(false);
     if (stop_.kind == Lifecycle::None) return;
     const std::uint64_t left = stop_.due > now ? stop_.due - now : 0;
@@ -5273,6 +6347,22 @@ std::string format_duration_hms(std::uint64_t sec) {
 
 }  // namespace
 
+std::string discord_dns_content(std::string_view public_ip, bool is_uya) {
+    const std::string ip(public_ip.empty() ? "127.0.0.1" : public_ip);
+    return is_uya ? "**DNS:** `" + ip + "`" : "**DNS:**\n```\n" + ip + "\n```";
+}
+
+std::string discord_sfos_image_payload(std::string_view dns_content, std::string_view bot_name, bool edit) {
+    // Components V2: one container holds a copyable Text Display and a single-image Media Gallery.
+    std::string json = "{";
+    if (!edit) json += R"("username":)" + discord_json_str(bot_name.empty() ? "Omega Server" : bot_name) + ",";
+    json += R"("flags":32768,"allowed_mentions":{"parse":[]},"components":[{"type":17,"components":[)"
+            R"({"type":10,"content":)" + discord_json_str(dns_content) +
+            R"(},{"type":12,"items":[{"media":{"url":"attachment://card.png"}}]}]}],)"
+            R"("attachments":[{"id":0,"filename":"card.png"}]})";
+    return json;
+}
+
 std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool ended, std::uint64_t duration_seconds,
                                                     std::string_view end_reason, bool is_test) const {
     const auto& card = config_.discord_card;
@@ -5311,11 +6401,6 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
                                                       : std::string_view(card.image_us);
     std::string thumb_url = raw_cover.rfind("data:image/", 0) == 0 ? std::string("attachment://cover.png")
                                                                    : std::string(raw_cover);
-    const std::string_view raw_logo = card.logo_url.empty()
-        ? default_discord_logo_data_uri()
-        : std::string_view(card.logo_url);
-    const std::string logo_url = raw_logo.rfind("data:image/", 0) == 0 ? std::string("attachment://logo.png")
-                                                                       : std::string(raw_logo);
 
     const auto find_stats = [&](std::uint32_t account_id) -> std::optional<StatsFields> {
         if (!account_id) return std::nullopt;
@@ -5385,7 +6470,7 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
                 name = rit->second.name;
             else name = "#" + std::to_string(account_id);
         }
-        std::string plat_prefix;
+        std::string platform_icon;
         if (card.player_show_platform) {
             Platform p = original_host ? Platform::Ps2 : Platform::Pc;
             std::string os_slug;
@@ -5402,10 +6487,9 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
                         os_slug = hw->second;
                 }
             }
-            const std::string ico = platform_icon_for(p, os_slug);
-            if (!ico.empty()) plat_prefix = ico + " ";
+            platform_icon = platform_icon_for(p, os_slug);
         }
-        std::string out = plat_prefix + "**" + name + "**";
+        std::string out = name;
         if (card.player_show_cell && account_id) {
             if (const SocialStore::Clan* clan = social_.clan_for(account_id)) out += " [" + clan->name + "]";
         }
@@ -5432,6 +6516,7 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
                 if (delta != "no change") out += " (" + delta + ")";
             }
         }
+        if (!platform_icon.empty()) out += " " + platform_icon;
         return out;
     };
 
@@ -5449,23 +6534,24 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
 
     std::string status_badge;
     std::string status_prefix;
-    int color = 3066993;  // #2ECC71 green
     if (ended) {
         status_badge = card.status_ended;
         status_prefix = "\xF0\x9F\x94\xB4 ";
-        color = 9807270;  // #95A5A6 slate
     } else if (match_in_progress) {
         status_badge = card.status_in_progress;
         status_prefix = "\xF0\x9F\x9F\xA1 ";
-        color = 15105570;  // #E67E22 amber
     } else if (full_in_loadout) {
         status_badge = card.status_full;
-        status_prefix = "\xF0\x9F\x9F\xA1 ";
-        color = 15105570;  // #E67E22 amber
+        status_prefix = "\xF0\x9F\x94\xB5 ";
     } else {
         status_badge = card.status_open;
         status_prefix = "\xF0\x9F\x9F\xA2 ";
-        color = 3066993;  // #2ECC71 green
+    }
+    int color = 0x78B159;
+    if (!card.always_green_border) {
+        if (ended) color = 0xDD2E44;
+        else if (match_in_progress) color = 0xFDCB58;
+        else if (full_in_loadout) color = 0x55ACEE;
     }
     const std::string title = (card.show_title_status_prefix ? status_prefix : std::string()) + base_title;
 
@@ -5477,6 +6563,12 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
             else {
                 pfx.erase(pos, 5);
                 while (pfx.find("  ") != std::string::npos) pfx.replace(pfx.find("  "), 2, " ");
+            }
+        }
+        if (pfx.find("**") == std::string::npos) {
+            const std::size_t trim = pfx.find_last_not_of(' ');
+            if (trim != std::string::npos) {
+                pfx = "**" + pfx.substr(0, trim + 1) + "**" + pfx.substr(trim + 1);
             }
         }
         mission_line = pfx + mission;
@@ -5500,10 +6592,15 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
         if (card.player_show_codename && card.player_show_host_prefix && slot_idx == 0) {
             std::string hp = card.host_prefix;
             while (!hp.empty() && (hp.back() == ' ' || hp.back() == ':')) hp.pop_back();
-            return std::string(online_slot_codename(slot_idx)) + " (" + (hp.empty() ? "Host" : hp) + "): ";
+            return "**" + std::string(online_slot_codename(slot_idx)) + " (" + (hp.empty() ? "Host" : hp) + "):** ";
         }
-        if (card.player_show_codename) return std::string(online_slot_codename(slot_idx)) + ": ";
-        if (card.player_show_host_prefix && slot_idx == 0) return card.host_prefix;
+        if (card.player_show_codename) return "**" + std::string(online_slot_codename(slot_idx)) + ":** ";
+        if (card.player_show_host_prefix && slot_idx == 0) {
+            std::string hp = card.host_prefix;
+            const std::size_t trim = hp.find_last_not_of(' ');
+            if (trim != std::string::npos) return "**" + hp.substr(0, trim + 1) + "**" + hp.substr(trim + 1);
+            return hp;
+        }
         return {};
     };
 
@@ -5524,25 +6621,10 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
     }
     if (extra_players.empty()) extra_players = "None";
 
-    // Resolve Agency Cell name when Join Filter is Cell Only (filter_idx == 2):
-    std::string agency_cell_name;
-    if (filter_idx == 2) {
-        if (g.host_account) {
-            if (const SocialStore::Clan* clan = social_.clan_for(g.host_account)) agency_cell_name = clan->name;
-        }
-        if (agency_cell_name.empty()) {
-            for (std::uint32_t pid : g.players) {
-                if (const SocialStore::Clan* clan = social_.clan_for(pid)) {
-                    agency_cell_name = clan->name;
-                    break;
-                }
-            }
-        }
-        if (agency_cell_name.empty()) agency_cell_name = "IPCA";
-    }
-
     const std::uint64_t now = clock_ ? clock_() : 0;
-    const std::uint64_t elapsed_sec = ended ? duration_seconds : (now > g.created && g.created > 0 ? now - g.created : 0);
+    const std::uint64_t elapsed_sec = ended
+        ? duration_seconds
+        : ((match_in_progress && g.mission_started_at > 0 && now >= g.mission_started_at) ? (now - g.mission_started_at) : 0);
     const auto host_sf = find_stats(g.host_account);
     const bool cheats_on = (g.location_id >= kLocationUsaCheats && g.location_id <= kLocationExperimental) || config_.allow_cheats;
     std::string match_deltas_text;
@@ -5578,8 +6660,10 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
         } else if (f.id == "platform") {
             out_fields.push_back({f.id, fname, platform, f.is_inline});
         } else if (f.id == "agency_cell") {
-            if (filter_idx == 2 && !agency_cell_name.empty())
-                out_fields.push_back({f.id, fname, agency_cell_name, f.is_inline});
+            if (filter_idx == 2) {
+                const auto* cell = g.host_account ? social_.clan_for(g.host_account) : nullptr;
+                out_fields.push_back({f.id, fname, cell && !cell->name.empty() ? cell->name : "\xE2\x88\x85 No cell", f.is_inline});
+            }
         } else if (f.id == "roster") {
             out_fields.push_back({f.id, fname + " (" + std::to_string(cur_players) + "/" + std::to_string(max_players) + ")",
                                   roster_grouped, f.is_inline});
@@ -5667,6 +6751,7 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
 
     std::ostringstream json;
     json << "{\"username\":" << discord_json_str(discord_server_name)
+         << ",\"content\":" << discord_json_str(discord_dns_content(config_.public_ip, false))
          << ",\"embeds\":[{\"color\":" << color;
     if (!embed_author.empty())
         json << ",\"author\":{\"name\":" << discord_json_str(embed_author) << "}";
@@ -5675,8 +6760,6 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
     if (!embed_desc.empty())
         json << ",\"description\":" << discord_json_str(embed_desc);
     if (card.thumbnail_mode == "right_bottom" || card.thumbnail_mode == "right_both") {
-        if (card.show_top_logo && !logo_url.empty())
-            json << ",\"thumbnail\":{\"url\":" << discord_json_str(logo_url) << "}";
         const bool custom_cover = raw_cover.rfind("data:image/", 0) == 0;
         if (!custom_cover) {
             const char* right_file = is_pal_build ? "attachment://right_pal.png"
@@ -5686,17 +6769,12 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
         } else {
             json << ",\"image\":{\"url\":" << discord_json_str(bottom_cover_url) << "}";
         }
-    } else if (card.thumbnail_mode == "logo_top_cover_bottom" || card.thumbnail_mode == "logo_only") {
-        if (card.show_top_logo && !logo_url.empty())
-            json << ",\"thumbnail\":{\"url\":" << discord_json_str(logo_url) << "}";
     } else if (card.thumbnail_mode == "right" && !thumb_url.empty()) {
         json << ",\"thumbnail\":{\"url\":" << discord_json_str(thumb_url) << "}";
     }
     if ((card.thumbnail_mode == "bottom" || card.thumbnail_mode == "logo_top_cover_bottom") && !bottom_cover_url.empty()) {
         json << ",\"image\":{\"url\":" << discord_json_str(bottom_cover_url) << "}";
     }
-    const std::string dns_ip = !config_.public_ip.empty() ? config_.public_ip : std::string("127.0.0.1");
-    out_fields.push_back({"dns_ip", "\xE2\x80\x8B", "**DNS:** `" + dns_ip + "`", false});
     json << ",\"fields\":[";
     for (std::size_t i = 0; i < out_fields.size(); ++i) {
         if (i > 0) json << ",";
@@ -5736,6 +6814,16 @@ const ServerConfig::DiscordCardConfig& OmegaServer::discord_card_for_module(std:
     if (gid == "rcuya") return config_.uya_discord_card;
     if (const auto it = config_.module_discord_cards.find(gid); it != config_.module_discord_cards.end())
         return it->second;
+    if (gid == "reobf1") {
+        static const ServerConfig::DiscordCardConfig kDefaultOb1 =
+            ServerConfig::default_module_discord_card_config("reobf1");
+        return kDefaultOb1;
+    }
+    if (gid == "reobf2") {
+        static const ServerConfig::DiscordCardConfig kDefaultOb2 =
+            ServerConfig::default_module_discord_card_config("reobf2");
+        return kDefaultOb2;
+    }
     return config_.discord_card;
 }
 
@@ -5812,15 +6900,15 @@ std::string OmegaServer::build_uya_discord_game_payload(const UyaMatchState& g, 
     if (ended) {
         status_badge = card.status_ended;
         status_prefix = "\xF0\x9F\x94\xB4 ";
-        color = 9807270;  // #95A5A6 slate
+        color = 15158332;  // #E74C3C red
     } else if (match_in_progress) {
         status_badge = card.status_in_progress;
         status_prefix = "\xF0\x9F\x9F\xA1 ";
-        color = 15105570;  // #E67E22 amber
+        color = 15844367;  // #F1C40F yellow
     } else if (full_in_staging) {
         status_badge = card.status_full;
-        status_prefix = "\xF0\x9F\x9F\xA1 ";
-        color = 15105570;  // #E67E22 amber
+        status_prefix = "\xF0\x9F\x94\xB5 ";
+        color = 3447003;  // #3498DB blue
     } else {
         status_badge = card.status_open;
         status_prefix = "\xF0\x9F\x9F\xA2 ";
@@ -5986,8 +7074,7 @@ std::string OmegaServer::build_uya_discord_game_payload(const UyaMatchState& g, 
          card.thumbnail_mode == "bottom" || card.thumbnail_mode == "logo_top_cover_bottom") && !thumb_url.empty()) {
         json << ",\"image\":{\"url\":" << discord_json_str(thumb_url) << "}";
     }
-    const std::string dns_ip = !config_.public_ip.empty() ? config_.public_ip : std::string("127.0.0.1");
-    out_fields.push_back({"dns_ip", "\xE2\x80\x8B", "**DNS:** `" + dns_ip + "`", false});
+    out_fields.push_back({"dns_ip", "\xE2\x80\x8B", discord_dns_content(config_.public_ip, true), false});
     json << ",\"fields\":[";
     for (std::size_t i = 0; i < out_fields.size(); ++i) {
         if (i > 0) json << ",";
@@ -6093,11 +7180,624 @@ void OmegaServer::poll_uya_discord_games(std::uint64_t now) {
     sync_uya_discord_games(live);
 }
 
+namespace {
+
+std::string_view outbreak_character_name(std::int16_t character_id, std::int16_t character_kind) {
+    if (character_id < 0) return {};
+    if (character_kind == 0) {
+        switch (character_id) {
+        case 0: return "Kevin";
+        case 1: return "Mark";
+        case 2: return "Jim";
+        case 3: return "George";
+        case 4: return "David";
+        case 5: return "Alyssa";
+        case 6: return "Yoko";
+        case 7: return "Cindy";
+        default: return {};
+        }
+    }
+    const int npc = static_cast<int>(character_id) - 1;
+    switch (npc) {
+    case 0: return "MacDowell";
+    case 1: return "Rodriguez";
+    case 2: return "Conrad";
+    case 3:
+    case 4: return "HUNK";
+    case 5:
+    case 6: return "Miguel";
+    case 7: return "Luke";
+    case 8: return "MacDowell";
+    case 9: return "Arnold";
+    case 10: return "Matt";
+    case 11: return "Billy";
+    case 12:
+    case 13:
+    case 14: return "Hirsh";
+    case 15: return "Scott Jones";
+    case 16: return "Peter Jenkins";
+    case 17: return "Marvin";
+    case 18: return "Fred";
+    case 19: return "Andy";
+    case 20: return "Marvin";
+    case 21: return "Jean";
+    case 22: return "Tony";
+    case 23: return "Tony";
+    case 24: return "Patrick";
+    case 25: return "Lloyd";
+    case 26: return "Austin";
+    case 27: return "Clint";
+    case 28: return "Bone";
+    case 29: return "Bob";
+    case 30: return "Jack";
+    case 31: return "Nathan";
+    case 32: return "Samuel";
+    case 33: return "MacDowell";
+    case 34:
+    case 35: return "Will";
+    case 36: return "Roger";
+    case 37: return "MacDowell";
+    case 38: return "Carter";
+    case 39: return "Dr. Mueller";
+    case 40:
+    case 41: return "Frost";
+    case 42: return "Jake";
+    case 43: return "Gary";
+    case 44: return "Richard";
+    case 45:
+    case 46: return "Mickey";
+    case 47:
+    case 48:
+    case 49: return "Al";
+    case 50: return "Ben";
+    case 51: return "Lucy";
+    case 52:
+    case 53: return "Regen";
+    case 54: return "Monica";
+    case 55: return "Linda";
+    case 56: return "Rita";
+    case 57: return "MacDowell";
+    case 58: return "Mary";
+    case 59: return "Kate";
+    case 60:
+    case 61: return "MacDowell";
+    case 62:
+    case 63: return "Danny";
+    case 64:
+    case 65: return "Gill";
+    case 69: return "Ethan";
+    case 72: return "Cindy";
+    case 73: return "Keith";
+    case 80:
+    case 81: return "Kurt";
+    case 82: return "Gary";
+    case 83: return "Al";
+    case 86: return "Dorothy";
+    case 90: return "Yoko";
+    case 99: return "Mr. Grey";
+    case 100: return "Raymond";
+    case 101: return "Arthur";
+    case 102: return "Aaron";
+    case 103: return "Dorian";
+    case 104: return "Elliot";
+    case 105: return "Eric";
+    case 106: return "Harry";
+    case 107: return "Mr. Red";
+    case 108: return "Mr. Blue";
+    case 109: return "Mr. Green";
+    case 110: return "Mr. Gold";
+    case 111: return "Mr. Black";
+    case 112: return "Karl";
+    case 113:
+    case 114: return "Dustin";
+    case 115: return "Derek";
+    case 116: return "Ms. White";
+    case 117: return "Ms. Peach";
+    case 118: return "Ms. Water";
+    case 119: return "Len";
+    case 120: return "Nick";
+    case 121: return "Sean";
+    case 122: return "Phillip";
+    case 123: return "Donald";
+    case 124: return "Matthew";
+    case 125: return "Robert";
+    case 126: return "Chuck";
+    case 127: return "Ginger";
+    case 128: return "Laura";
+    case 129: return "Amelia";
+    case 130:
+    case 131: return "Ethan";
+    case 132: return "Howard";
+    case 134: return "Isaac";
+    case 136:
+    case 137: return "Kathy";
+    case 138:
+    case 139: return "Elena";
+    case 140: return "Frank";
+    case 141: return "Kathy";
+    case 150: return "Rodney";
+    case 199: return "Cindy";
+    case 200: return "Kevin";
+    case 201: return "Mark";
+    case 202: return "Jim";
+    case 203: return "George";
+    case 204: return "David";
+    case 205: return "Alyssa";
+    case 206: return "Yoko";
+    case 207: return "Cindy";
+    default: return "Survivor";
+    }
+}
+
+std::string_view outbreak_difficulty_name(std::uint8_t d) {
+    switch (d) {
+    case 0: return "Easy";
+    case 1: return "Normal";
+    case 2: return "Hard";
+    case 3: return "Very Hard";
+    default: return "Normal";
+    }
+}
+
+}  // namespace
+
+std::string OmegaServer::build_outbreak_discord_game_payload(std::string_view game_id, const OutbreakRoomView& g,
+                                                             bool ended, std::uint64_t duration_seconds,
+                                                             std::string_view end_reason, bool is_test) const {
+    const auto& card = discord_card_for_module(game_id);
+    const bool is_f2 = (game_id == "reobf2");
+    const std::string discord_server_name = !card.bot_username.empty() ? card.bot_username : std::string("UmbrellaNet");
+
+    const std::string& reg = g.host_region;
+    const bool is_pal = (reg == "PAL");
+    const bool is_jp = (reg == "NTSC-J");
+    const bool is_full = (!g.in_game && g.max_players > 0 && g.cur_players >= g.max_players);
+    const std::string status_word = ended
+        ? (card.status_ended.empty() ? "Ended" : card.status_ended)
+        : (g.in_game ? (card.status_in_progress.empty() ? "Playing" : card.status_in_progress)
+                     : (is_full ? (card.status_full.empty() ? "Full" : card.status_full)
+                                : (card.status_open.empty() ? "Open to join" : card.status_open)));
+    const int color = ended ? 0xDD2E44 : (g.in_game ? 0xF4900C : (is_full ? 0x55ACEE : 0x78B159));
+
+    std::string title_base = is_pal ? card.title_pal : (is_jp ? card.title_jp : card.title_us);
+    if (title_base.empty()) {
+        title_base = is_f2 ? (is_jp ? "Biohazard Outbreak File 2 (NTSC-J)"
+                                    : (is_pal ? "Resident Evil Outbreak File #2 (PAL)"
+                                              : "Resident Evil Outbreak File #2 (NTSC-U/C)"))
+                           : (is_jp ? "Biohazard Outbreak (NTSC-J)"
+                                    : (is_pal ? "Resident Evil Outbreak (PAL)"
+                                              : "Resident Evil Outbreak (NTSC-U/C)"));
+    }
+    if (!card.show_title_region) {
+        const auto pos = title_base.rfind(" (");
+        if (pos != std::string::npos && title_base.back() == ')') title_base.resize(pos);
+    }
+    const std::string status_emoji = ended ? "\xF0\x9F\x94\xB4 " : (g.in_game ? "\xF0\x9F\x9F\xA0 " : (is_full ? "\xF0\x9F\x94\xB5 " : "\xF0\x9F\x9F\xA2 "));
+    const std::string embed_title = (card.show_title_status_prefix ? status_emoji : std::string()) + title_base;
+
+    const std::string scenario_label = !g.scenario_name.empty() ? g.scenario_name : "Outbreak";
+    std::string embed_desc;
+    if (card.show_mission_subtitle) {
+        std::string pfx = card.mission_subtitle_prefix.empty() ? "Scenario: " : card.mission_subtitle_prefix;
+        if (pfx.find("**") == std::string::npos) {
+            std::string trimmed = pfx;
+            while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
+            pfx = "**" + trimmed + "** ";
+        }
+        embed_desc = pfx + scenario_label;
+    }
+
+    auto plat_badge = [&](std::string_view tr) -> std::string {
+        if (!card.player_show_platform) return {};
+        const std::string_view key = (tr == "KDDI") ? "ps2" : "ps2";
+        const std::string_view tag = (key == "ps2") ? std::string_view(card.icon_ps2) : std::string_view();
+        if (!tag.empty()) return std::string(tag);
+        return tr == "KDDI" ? "[JP PS2]" : "[PS2]";
+    };
+
+    auto fmt_mmss = [](std::uint64_t secs) -> std::string {
+        const std::uint64_t h = secs / 3600;
+        const std::uint64_t m = (secs % 3600) / 60;
+        const std::uint64_t s = secs % 60;
+        char buf[32];
+        if (h > 0) std::snprintf(buf, sizeof(buf), "%llu:%02llu:%02llu",
+                                 static_cast<unsigned long long>(h),
+                                 static_cast<unsigned long long>(m),
+                                 static_cast<unsigned long long>(s));
+        else std::snprintf(buf, sizeof(buf), "%02llu:%02llu",
+                           static_cast<unsigned long long>(m),
+                           static_cast<unsigned long long>(s));
+        return buf;
+    };
+
+    std::vector<std::string> roster_lines;
+    std::string host_line;
+    for (std::size_t i = 0; i < g.members.size(); ++i) {
+        const auto& m = g.members[i];
+        const auto& t = m.telemetry;
+        std::string line;
+        if (m.is_host || i == 0) line += "\xE2\x98\x85 ";
+        if (card.player_show_host_prefix && (m.is_host || i == 0)) {
+            line += card.host_prefix.empty() ? "Host: " : card.host_prefix;
+        }
+        const std::string badge = plat_badge(m.transport);
+        if (!badge.empty()) line += badge + " ";
+        const std::string pname = !m.nickname.empty() ? m.nickname : (!m.username.empty() ? m.username : "Survivor");
+        line += "**" + pname + "**";
+        const std::string cname = !t.character_name.empty()
+            ? t.character_name
+            : std::string(outbreak_character_name(
+                  t.character_id >= 0 ? t.character_id : m.character_id, m.character_kind));
+        if (!cname.empty()) {
+            line += " (" + cname;
+            if (t.active) {
+                if (!t.room_name.empty()) line += " \xC2\xB7 " + t.room_name;
+                if (t.dead || t.zombified) {
+                    line += t.zombified ? " \xC2\xB7 ZOMBIE" : " \xC2\xB7 DEAD";
+                } else if (t.max_hp > 0) {
+                    line += " \xC2\xB7 " + std::to_string(t.hp) + "/" + std::to_string(t.max_hp) + " HP";
+                    const char* vlbl = t.virus_stage == 0 ? "<50%"
+                                     : t.virus_stage == 1 ? "50-79%"
+                                     : t.virus_stage == 2 ? "80-89%" : "90%+";
+                    line += std::string(" \xC2\xB7 ") + vlbl;
+                }
+            }
+            line += ")";
+        }
+        if (i == 0 || m.is_host) host_line = line;
+        roster_lines.push_back(std::move(line));
+    }
+    for (const auto& dm : g.departed_members) {
+        const std::string dname = !dm.nickname.empty() ? dm.nickname : (!dm.username.empty() ? dm.username : "Survivor");
+        const std::string reason = dm.depart_reason == "died"
+            ? ("Died \xC2\xB7 " + fmt_mmss(dm.died_elapsed_s ? dm.died_elapsed_s : dm.departed_elapsed_s) + " in")
+            : (dm.depart_reason == "quit_downed"
+                   ? ("Quit while downed \xC2\xB7 " + fmt_mmss(dm.departed_elapsed_s) + " in")
+                   : ("Disconnected \xC2\xB7 " + fmt_mmss(dm.departed_elapsed_s) + " in"));
+        roster_lines.push_back("*" + dname + " \xE2\x80\x94 " + reason + "*");
+    }
+    if (host_line.empty()) host_line = !g.host_name.empty() ? g.host_name : "Unknown";
+    if (roster_lines.empty()) roster_lines.push_back(host_line);
+
+    std::string grouped_roster;
+    for (std::size_t i = 0; i < roster_lines.size(); ++i) {
+        if (i > 0) grouped_roster += "\n";
+        grouped_roster += roster_lines[i];
+    }
+    std::string players_only_text;
+    if (roster_lines.size() > 1) {
+        for (std::size_t i = 1; i < roster_lines.size(); ++i) {
+            if (i > 1) players_only_text += "\n";
+            players_only_text += roster_lines[i];
+        }
+    } else {
+        players_only_text = "None";
+    }
+
+    const std::uint64_t now_ts = clock_ ? clock_() : static_cast<std::uint64_t>(std::time(nullptr));
+    const std::uint64_t active_elapsed = g.in_game ? (g.match_elapsed_s > 0 ? g.match_elapsed_s : g.age_s) : g.age_s;
+    const std::uint64_t final_secs = ended ? duration_seconds : active_elapsed;
+    const std::string frozen_dur = [&]() {
+        if (final_secs >= 3600) return std::to_string(final_secs / 3600) + "h " + std::to_string((final_secs % 3600) / 60) + "m";
+        if (final_secs >= 60) return std::to_string(final_secs / 60) + "m " + std::to_string(final_secs % 60) + "s";
+        return std::to_string(final_secs) + "s";
+    }();
+    const std::uint64_t wait_lim = g.wait_limit_s > 0 ? g.wait_limit_s : 1800;
+    const std::uint64_t wait_rem = wait_lim > g.age_s ? (wait_lim - g.age_s) : 0;
+    const std::uint64_t anchor_epoch = now_ts > active_elapsed ? (now_ts - active_elapsed) : now_ts;
+    const std::uint64_t launch_epoch = now_ts + wait_rem;
+    const std::string dur_str = ended
+        ? frozen_dur
+        : (g.in_game
+               ? ("Started <t:" + std::to_string(anchor_epoch) + ":R> (<t:" + std::to_string(anchor_epoch) + ":T>)")
+               : ("Starts <t:" + std::to_string(launch_epoch) + ":R> (opened <t:" + std::to_string(anchor_epoch) + ":R>)"));
+
+    const std::string base_dns = discord_dns_content(config_.public_ip, true);
+    const std::string live_content = ended
+        ? (base_dns + " \xC2\xB7 \xF0\x9F\x8F\x81 **Ended** \xE2\x80\x94 Final time: `" + fmt_mmss(final_secs) + "`")
+        : (g.in_game
+               ? (base_dns + " \xC2\xB7 \xF0\x9F\x9F\xA2 **LIVE** \xE2\x80\x94 Scenario started <t:" +
+                  std::to_string(anchor_epoch) + ":R> (<t:" + std::to_string(anchor_epoch) + ":T>)")
+               : (base_dns + " \xC2\xB7 \xE2\x8F\xB3 **" + (is_full ? "FULL" : "OPEN") +
+                  "** \xE2\x80\x94 Auto-starts <t:" + std::to_string(launch_epoch) + ":R>"));
+    const std::string game_region_val = is_f2
+        ? (is_pal ? "PAL (SLES-53319)" : (is_jp ? "NTSC-J (SLPM-65692)" : "NTSC-U/C (SLUS-20984)"))
+        : (is_pal ? "PAL (SLES-51589)" : (is_jp ? "NTSC-J (SLPM-65428)" : "NTSC-U/C (SLUS-20765)"));
+
+    struct OutField { std::string name; std::string value; bool is_inline; };
+    std::vector<OutField> out_fields;
+    for (const auto& f : card.fields) {
+        const bool show = f.enabled || (f.id == "runtime" && ended && card.show_runtime_on_end);
+        if (!show) continue;
+        const std::string fname = f.label.empty() ? std::string(default_module_discord_field_label(game_id, f.id)) : f.label;
+        auto push = [&](const std::string& n, std::string v) {
+            if (!v.empty()) out_fields.push_back({n.empty() ? f.id : n, std::move(v), f.is_inline});
+        };
+        if (f.id == "status") push(fname, status_word);
+        else if (f.id == "town") push(fname, g.town_name.empty() ? "Lobby" : g.town_name);
+        else if (f.id == "area") push(fname, g.area_name.empty() ? ("Area " + std::to_string(g.area_id)) : g.area_name);
+        else if (f.id == "room_name") push(fname, g.name.empty() ? ("Room #" + std::to_string(g.room_oid)) : g.name);
+        else if (f.id == "scenario") push(fname, scenario_label);
+        else if (f.id == "difficulty") push(fname, std::string(outbreak_difficulty_name(g.difficulty)));
+        else if (f.id == "friendly_fire") push(fname, g.friendly_fire ? "On" : "Off");
+        else if (f.id == "nightmare") push(fname, g.nightmare ? "On" : "Off");
+        else if (f.id == "infinity") push(fname, g.infinity ? "On" : "Off");
+        else if (f.id == "server_region") push(fname, is_jp ? "JP (cnLBS)" : (is_pal ? "PAL (SNAP)" : "USA (SNAP)"));
+        else if (f.id == "game_region") push(fname, game_region_val);
+        else if (f.id == "max_agents") push(fname, std::to_string(g.max_players));
+        else if (f.id == "agents_count") push(fname, std::to_string(g.cur_players) + " / " + std::to_string(g.max_players));
+        else if (f.id == "host") push(fname, host_line);
+        else if (f.id == "players_only") push(fname + " (" + std::to_string(g.cur_players) + "/" + std::to_string(g.max_players) + ")", players_only_text);
+        else if (f.id == "roster") push(fname + " (" + std::to_string(g.cur_players) + "/" + std::to_string(g.max_players) + ")", grouped_roster);
+        else if (f.id == "password") push(fname, g.has_password ? "Protected" : "None (Open)");
+        else if (f.id == "runtime") push(fname, dur_str);
+        else if (f.id == "end_reason") push(fname, ended ? (end_reason.empty() ? "Completed" : std::string(end_reason)) : "Active");
+    }
+
+    const std::string& img_url = is_pal ? card.image_pal : (is_jp ? card.image_jp : card.image_us);
+    const std::string& logo_url = card.logo_url;
+    const std::string& mode = card.thumbnail_mode;
+
+    auto write_slot_json = [&](std::ostringstream& os, const OutbreakInventorySlotView& s) {
+        os << "{\"slot_index\":" << static_cast<unsigned>(s.slot_index)
+           << ",\"item_id\":" << s.item_id
+           << ",\"item_name\":" << discord_json_str(s.item_name)
+           << ",\"item_category\":" << discord_json_str(s.item_category)
+           << ",\"count\":" << s.count
+           << ",\"uses_observed\":" << s.uses_observed
+           << ",\"equipped\":" << (s.equipped ? "true" : "false")
+           << ",\"is_pack_slot\":" << (s.is_pack_slot ? "true" : "false") << "}";
+    };
+    auto write_member_json = [&](std::ostringstream& os, const OutbreakRoomMemberView& m) {
+        const auto& t = m.telemetry;
+        const std::int16_t eff_cid = t.character_id >= 0 ? t.character_id : m.character_id;
+        const std::string eff_cname = !t.character_name.empty()
+            ? t.character_name
+            : std::string(outbreak_character_name(eff_cid, m.character_kind));
+        os << "{\"user_id\":" << m.user_id
+           << ",\"slot_index\":" << static_cast<unsigned>(m.slot_index)
+           << ",\"username\":" << discord_json_str(m.username)
+           << ",\"nickname\":" << discord_json_str(m.nickname)
+           << ",\"region\":" << discord_json_str(m.region)
+           << ",\"transport\":" << discord_json_str(m.transport)
+           << ",\"character_id\":" << eff_cid
+           << ",\"character_kind\":" << m.character_kind
+           << ",\"is_host\":" << (m.is_host ? "true" : "false")
+           << ",\"disconnected\":" << (m.disconnected ? "true" : "false")
+           << ",\"depart_reason\":" << discord_json_str(m.depart_reason)
+           << ",\"departed_elapsed_s\":" << m.departed_elapsed_s
+           << ",\"died_elapsed_s\":" << m.died_elapsed_s
+           << ",\"telemetry\":{\"active\":" << (t.active ? "true" : "false")
+           << ",\"character_id\":" << eff_cid
+           << ",\"costume\":" << static_cast<unsigned>(t.costume)
+           << ",\"npc_model\":" << static_cast<unsigned>(t.npc_model ? t.npc_model : (m.character_kind > 0 ? m.character_kind : 0))
+           << ",\"character_name\":" << discord_json_str(eff_cname)
+           << ",\"room_id\":" << t.room_id
+           << ",\"room_name\":" << discord_json_str(t.room_name)
+           << ",\"hp\":" << t.hp
+           << ",\"max_hp\":" << t.max_hp
+           << ",\"condition\":" << discord_json_str(t.condition)
+           << ",\"bleeding\":" << (t.bleeding ? "true" : "false")
+           << ",\"poisoned\":" << (t.poisoned ? "true" : "false")
+           << ",\"dying\":" << (t.dying ? "true" : "false")
+           << ",\"down\":" << (t.down ? "true" : "false")
+           << ",\"dead\":" << (t.dead ? "true" : "false")
+           << ",\"zombified\":" << (t.zombified ? "true" : "false")
+           << ",\"virus_stage\":" << static_cast<unsigned>(t.virus_stage)
+           << ",\"virus_min_pct\":" << static_cast<unsigned>(t.virus_min_pct)
+           << ",\"virus_max_pct\":" << static_cast<unsigned>(t.virus_max_pct)
+           << ",\"action\":" << static_cast<unsigned>(t.action)
+           << ",\"equipped_item_id\":" << t.equipped_item_id
+           << ",\"equipped_weapon\":" << discord_json_str(t.equipped_weapon)
+           << ",\"equipped_ammo\":" << t.equipped_ammo
+           << ",\"personal_item_id\":" << t.personal_item_id
+           << ",\"personal_item_name\":" << discord_json_str(t.personal_item_name)
+           << ",\"personal_item_icon\":" << discord_json_str(t.personal_item_icon)
+           << ",\"has_backpack\":" << ((t.has_backpack || eff_cid == 6) ? "true" : "false")
+           << ",\"items\":[";
+        for (std::size_t si = 0; si < t.items.size(); ++si) {
+            if (si > 0) os << ",";
+            write_slot_json(os, t.items[si]);
+        }
+        os << "],\"pack_items\":[";
+        for (std::size_t pi = 0; pi < t.pack_items.size(); ++pi) {
+            if (pi > 0) os << ",";
+            write_slot_json(os, t.pack_items[pi]);
+        }
+        os << "]}}";
+    };
+
+    std::ostringstream json;
+    json << "{\"username\":" << discord_json_str(discord_server_name)
+         << ",\"content\":" << discord_json_str(live_content)
+         << ",\"embeds\":[{\"color\":" << color;
+    if (is_test) json << ",\"author\":{\"name\":\"Test Notification\"}";
+    json << ",\"title\":" << discord_json_str(embed_title + (is_test ? " (Test)" : ""));
+    if (!embed_desc.empty()) json << ",\"description\":" << discord_json_str(embed_desc);
+    if (mode != "none") {
+        if ((mode == "right_bottom" || mode == "right_both" || mode == "logo_only" || mode == "logo_top_cover_bottom") &&
+            card.show_top_logo && !logo_url.empty()) {
+            json << ",\"thumbnail\":{\"url\":" << discord_json_str(logo_url) << "}";
+        } else if ((mode == "right" || mode == "right_bottom" || mode == "right_both") && !img_url.empty()) {
+            json << ",\"thumbnail\":{\"url\":" << discord_json_str(img_url) << "}";
+        }
+        if ((mode == "bottom" || mode == "logo_top_cover_bottom") && !img_url.empty()) {
+            json << ",\"image\":{\"url\":" << discord_json_str(img_url) << "}";
+        }
+    }
+    json << ",\"fields\":[";
+    for (std::size_t i = 0; i < out_fields.size(); ++i) {
+        if (i > 0) json << ",";
+        json << "{\"name\":" << discord_json_str(out_fields[i].name)
+             << ",\"value\":" << discord_json_str(out_fields[i].value)
+             << ",\"inline\":" << (out_fields[i].is_inline ? "true" : "false") << "}";
+    }
+    json << "]";
+    if (card.show_timestamp) {
+        json << ",\"timestamp\":" << discord_json_str(format_iso8601_utc(now_ts));
+    }
+    json << "}],\"outbreak_card\":{\"game_id\":" << discord_json_str(game_id)
+         << ",\"ended\":" << (ended ? "true" : "false")
+         << ",\"end_reason\":" << discord_json_str(ended ? (end_reason.empty() ? "Completed" : end_reason) : std::string_view{})
+         << ",\"duration_seconds\":" << final_secs
+         << ",\"room_oid\":" << g.room_oid
+         << ",\"slot_id\":" << g.slot_id
+         << ",\"name\":" << discord_json_str(g.name)
+         << ",\"town_name\":" << discord_json_str(g.town_name)
+         << ",\"area_name\":" << discord_json_str(g.area_name)
+         << ",\"scenario_id\":" << g.scenario_id
+         << ",\"scenario_name\":" << discord_json_str(scenario_label)
+         << ",\"difficulty\":" << static_cast<unsigned>(g.difficulty)
+         << ",\"difficulty_name\":" << discord_json_str(outbreak_difficulty_name(g.difficulty))
+         << ",\"host_region\":" << discord_json_str(g.host_region)
+         << ",\"cur_players\":" << g.cur_players
+         << ",\"launched_players\":" << std::max(g.cur_players, g.launched_players)
+         << ",\"max_players\":" << (g.max_players ? g.max_players : 4u)
+         << ",\"has_password\":" << (g.has_password ? "true" : "false")
+         << ",\"friendly_fire\":" << (g.friendly_fire ? "true" : "false")
+         << ",\"nightmare\":" << (g.nightmare ? "true" : "false")
+         << ",\"infinity\":" << (g.infinity ? "true" : "false")
+         << ",\"in_game\":" << (g.in_game ? "true" : "false")
+         << ",\"age_s\":" << g.age_s
+         << ",\"wait_limit_s\":" << wait_lim
+         << ",\"match_elapsed_s\":" << active_elapsed
+         << ",\"members\":[";
+    for (std::size_t mi = 0; mi < g.members.size(); ++mi) {
+        if (mi > 0) json << ",";
+        write_member_json(json, g.members[mi]);
+    }
+    json << "],\"departed_members\":[";
+    for (std::size_t di = 0; di < g.departed_members.size(); ++di) {
+        if (di > 0) json << ",";
+        OutbreakRoomMemberView dm = g.departed_members[di];
+        dm.disconnected = true;
+        write_member_json(json, dm);
+    }
+    json << "]}}";
+    return json.str();
+}
+
+void OmegaServer::poll_outbreak_discord_games(std::uint64_t now) {
+    if (!discord_notify_ || !outbreak_snapshot_.running) return;
+    if (discord_webhooks_for_module("reobf1").empty() && discord_webhooks_for_module("reobf2").empty()) return;
+    if (outbreak_discord_polled_at_ != 0 && now < outbreak_discord_polled_at_ + 2) return;
+    outbreak_discord_polled_at_ = now;
+
+    auto member_structural_eq = [](const OutbreakRoomMemberView& a, const OutbreakRoomMemberView& b) {
+        return a.user_id == b.user_id && a.slot_index == b.slot_index &&
+               a.username == b.username && a.nickname == b.nickname &&
+               a.region == b.region && a.transport == b.transport &&
+               a.character_id == b.character_id && a.character_kind == b.character_kind &&
+               a.is_host == b.is_host && a.disconnected == b.disconnected &&
+               a.depart_reason == b.depart_reason &&
+               a.telemetry.character_id == b.telemetry.character_id &&
+               a.telemetry.dead == b.telemetry.dead &&
+               a.telemetry.zombified == b.telemetry.zombified &&
+               a.telemetry.down == b.telemetry.down;
+    };
+    auto members_structural_eq = [&](const std::vector<OutbreakRoomMemberView>& a,
+                                     const std::vector<OutbreakRoomMemberView>& b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (!member_structural_eq(a[i], b[i])) return false;
+        return true;
+    };
+    auto member_card_telemetry_eq = [](const OutbreakRoomMemberView& a, const OutbreakRoomMemberView& b) {
+        const auto& ta = a.telemetry;
+        const auto& tb = b.telemetry;
+        return ta.active == tb.active && ta.room_id == tb.room_id &&
+               ta.hp == tb.hp && ta.max_hp == tb.max_hp &&
+               ta.condition == tb.condition && ta.bleeding == tb.bleeding &&
+               ta.poisoned == tb.poisoned && ta.virus_stage == tb.virus_stage &&
+               ta.equipped_item_id == tb.equipped_item_id &&
+               ta.equipped_ammo == tb.equipped_ammo &&
+               ta.items == tb.items && ta.pack_items == tb.pack_items;
+    };
+
+    std::set<std::uint32_t> seen;
+    auto process_mod = [&](std::string_view gid, const OutbreakModuleView& mv, std::uint32_t wid_mask) {
+        const auto urls = discord_webhooks_for_module(gid);
+        for (const auto& r : mv.rooms) {
+            if (r.room_oid == 0) continue;
+            const std::uint32_t key = wid_mask | r.room_oid;
+            seen.insert(key);
+            const auto it = outbreak_tracked_rooms_.find(key);
+            if (it == outbreak_tracked_rooms_.end()) {
+                outbreak_tracked_rooms_.emplace(key, r);
+                outbreak_discord_last_push_[key] = now;
+                if (!urls.empty()) {
+                    const std::string payload = build_outbreak_discord_game_payload(gid, r, false);
+                    for (const auto& url : urls)
+                        discord_notify_(key, DiscordAction::Create, url, payload);
+                }
+            } else {
+                auto& prev = it->second;
+                const std::uint64_t best_age = std::max(prev.age_s, r.age_s);
+                const std::uint64_t best_match = r.in_game ? std::max(prev.match_elapsed_s, r.match_elapsed_s) : r.match_elapsed_s;
+                const bool structural_changed =
+                    prev.name != r.name || prev.town_name != r.town_name ||
+                    prev.area_name != r.area_name || prev.scenario_id != r.scenario_id ||
+                    prev.scenario_name != r.scenario_name || prev.difficulty != r.difficulty ||
+                    prev.cur_players != r.cur_players || prev.launched_players != r.launched_players ||
+                    prev.max_players != r.max_players || prev.has_password != r.has_password ||
+                    prev.friendly_fire != r.friendly_fire || prev.nightmare != r.nightmare ||
+                    prev.infinity != r.infinity || prev.in_game != r.in_game ||
+                    prev.host_region != r.host_region ||
+                    !members_structural_eq(prev.members, r.members) ||
+                    !members_structural_eq(prev.departed_members, r.departed_members);
+                bool telemetry_changed = (prev.members.size() != r.members.size());
+                if (!telemetry_changed) {
+                    for (std::size_t i = 0; i < r.members.size(); ++i) {
+                        if (!member_card_telemetry_eq(prev.members[i], r.members[i])) {
+                            telemetry_changed = true;
+                            break;
+                        }
+                    }
+                }
+                const std::uint64_t last_push = outbreak_discord_last_push_[key];
+                const bool throttled_refresh_due =
+                    r.in_game && now >= last_push + 20 && (telemetry_changed || best_match >= prev.match_elapsed_s + 15);
+                prev = r;
+                prev.age_s = best_age;
+                prev.match_elapsed_s = best_match;
+                if ((structural_changed || throttled_refresh_due) && !urls.empty()) {
+                    outbreak_discord_last_push_[key] = now;
+                    const std::string payload = build_outbreak_discord_game_payload(gid, prev, false);
+                    for (const auto& url : urls)
+                        discord_notify_(key, DiscordAction::Update, url, payload);
+                }
+            }
+        }
+    };
+
+    process_mod("reobf1", outbreak_snapshot_.reobf1, 0x40000000u);
+    process_mod("reobf2", outbreak_snapshot_.reobf2, 0x60000000u);
+
+    for (auto it = outbreak_tracked_rooms_.begin(); it != outbreak_tracked_rooms_.end();) {
+        if (!seen.count(it->first)) {
+            const std::string& gid = it->second.game_id.empty() ? std::string("reobf1") : it->second.game_id;
+            const auto urls = discord_webhooks_for_module(gid);
+            const std::uint64_t final_dur =
+                (it->second.in_game && it->second.match_elapsed_s > 0) ? it->second.match_elapsed_s : it->second.age_s;
+            if (!urls.empty()) {
+                const std::string payload = build_outbreak_discord_game_payload(gid, it->second, true, final_dur, "Completed");
+                for (const auto& url : urls)
+                    discord_notify_(it->first, DiscordAction::End, url, payload);
+            }
+            outbreak_discord_last_push_.erase(it->first);
+            it = outbreak_tracked_rooms_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void OmegaServer::notify_discord_game_created(const ServerGame& g) {
     const std::string gid = game_id_for_app(g.app_id);
     if (!discord_notify_ || gid.empty()) return;
     const auto urls = discord_webhooks_for_module(gid);
     if (urls.empty()) return;
+    g.discord_runtime_updated_at = clock_ ? clock_() : 0;
     const std::string payload = (gid == "rcuya")
         ? build_uya_discord_game_payload(uya_match_from_game(g), false)
         : build_discord_game_payload(g, false);
@@ -6110,11 +7810,34 @@ void OmegaServer::notify_discord_game_updated(const ServerGame& g) {
     if (!discord_notify_ || gid.empty()) return;
     const auto urls = discord_webhooks_for_module(gid);
     if (urls.empty()) return;
+    g.discord_runtime_updated_at = clock_ ? clock_() : 0;
     const std::string payload = (gid == "rcuya")
         ? build_uya_discord_game_payload(uya_match_from_game(g), false)
         : build_discord_game_payload(g, false);
     for (const auto& url : urls)
         discord_notify_(g.world_id, DiscordAction::Update, url, payload);
+}
+
+void OmegaServer::poll_sfos_discord_runtime(std::uint64_t now) {
+    if (!discord_notify_ || now == 0) return;
+    const auto urls = discord_webhooks_for_module("sfos");
+    if (urls.empty()) return;
+    bool runtime_visible = false;
+    for (const auto& f : config_.discord_card.fields) {
+        if (f.id == "runtime" && f.enabled) {
+            runtime_visible = true;
+            break;
+        }
+    }
+    if (!runtime_visible) return;
+    // Update at most one in-progress SFOS card per tick, and at least 30s apart per match, to respect Discord rate limits.
+    for (const auto& [wid, g] : games_) {
+        (void)wid;
+        if (game_id_for_app(g.app_id) != "sfos" || !g.in_progress || g.mission_started_at == 0) continue;
+        if (g.discord_runtime_updated_at != 0 && now < g.discord_runtime_updated_at + 30) continue;
+        notify_discord_game_updated(g);
+        break;
+    }
 }
 
 void OmegaServer::notify_discord_game_ended(const ServerGame& g, std::uint64_t duration_seconds, std::string_view why) {
@@ -6439,8 +8162,8 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         }
     } else if (cmd == "region" && w.size() >= 2) {
         if (w[1] == "list") {
-            out << "sfos regions: " << kLocationExperimental;
-            for (std::int32_t rid = kLocationUsa; rid <= kLocationExperimental; ++rid) {
+            out << "sfos regions: " << kLocationFuntuna;
+            for (std::int32_t rid = kLocationUsa; rid <= kLocationFuntuna; ++rid) {
                 out << "\n  " << rid << ": " << location_name(rid)
                     << " [" << (sfos_region_enabled(rid) ? "online" : "disabled") << "]";
             }
@@ -6450,7 +8173,13 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
             const int rid = std::atoi(w[1].c_str());
             return manage_sfos_region(rid, w[2], who);
         }
-        return "region: list | <1..7> <enable|disable|shutdown|restart>";
+        if (w.size() == 5 && w[2] == "fix") {
+            const int rid = std::atoi(w[1].c_str());
+            bool on = false;
+            if (!flag_word(w[4], on)) return "region: fix state expects 1/0 or on/off";
+            return set_sfos_region_fix(rid, w[3], on, who);
+        }
+        return "region: list | <1..8> <enable|disable|shutdown|restart> | <1..8> fix <tokyo_hazmat|carthage3_swat|ukraine_ivankov|audio_dialogue> <1|0>";
     } else if (cmd == "mfa" && w.size() >= 3) {
         if (w[2] == "off") {
             if (!accounts_.set_totp(w[1], "")) return "mfa: no account '" + w[1] + "'";
@@ -6649,6 +8378,132 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
                 }
                 payload = build_uya_discord_game_payload(sample, is_ended, sample.age_s,
                                                          is_ended ? "Match Completed" : std::string_view{}, true);
+            } else if (target_gid == "reobf1" || target_gid == "reobf2") {
+                const bool is_f2 = (target_gid == "reobf2");
+                static constexpr const char* kF1Scens[5] = {
+                    "Outbreak", "Below Freezing Point", "The Hive", "Hellfire", "Decisions, Decisions"
+                };
+                static constexpr const char* kF2Scens[11] = {
+                    "Wild Things", "Underbelly", "Flashback", "Desperate Times", "End of the Road",
+                    "Elimination 1", "Elimination 2", "Elimination 3", "Showdown 1", "Showdown 2", "Showdown 3"
+                };
+                const int s_idx = rem >= 4 ? std::clamp(std::atoi(w[arg_off + 3].c_str()), 0, is_f2 ? 10 : 4) : 0;
+                const int d_idx = rem >= 5 ? std::clamp(std::atoi(w[arg_off + 4].c_str()), 0, 3) : 1;
+                OutbreakRoomView sample;
+                sample.room_oid = 1;
+                sample.game_id = target_gid;
+                sample.plaza_id = 1;
+                sample.area_id = 1;
+                sample.name = std::string(clean_who) + "'s Room";
+                sample.town_name = is_f2 ? "FREE AREA 1" : "Down Town";
+                sample.area_name = "Area 1";
+                sample.scenario_id = static_cast<std::uint16_t>(s_idx + 1);
+                sample.scenario_name = is_f2 ? kF2Scens[s_idx] : kF1Scens[s_idx];
+                sample.difficulty = static_cast<std::uint8_t>(d_idx);
+                sample.host_region = (reg == "pal") ? "PAL" : ((reg == "jp") ? "NTSC-J" : "NTSC-U/C");
+                sample.host_name = std::string(clean_who);
+                sample.max_players = 4;
+                const bool is_ended = (st == "ended");
+                const int p_count = (st == "full") ? 4 : ((st == "progress" || st == "in_progress") ? 3 : (is_ended ? 2 : 1));
+                sample.cur_players = static_cast<std::uint32_t>(p_count);
+                sample.launched_players = sample.in_game ? 4u : sample.cur_players;
+                sample.in_game = (st == "progress" || st == "in_progress");
+                sample.age_s = is_ended ? 742 : 95;
+                sample.wait_limit_s = 1800;
+                sample.match_elapsed_s = sample.in_game ? 258 : (is_ended ? 742 : 0);
+                if (sample.in_game) sample.launched_players = 4u;
+                const char* ob_names[4] = {nullptr, "Alyssa", "Yoko", "Mark"};
+                const std::int16_t ob_chars[4] = {0, 5, 6, 1};
+                const char* ob_char_full[4] = {"Kevin Ryman", "Alyssa Ashcroft", "Yoko Suzuki", "Mark Wilkins"};
+                const std::int16_t ob_max_hp[4] = {2300, 2000, 1300, 3000};
+                const std::int16_t ob_cur_hp[4] = {2300, 1340, 1300, 2850};
+                const char* ob_conds[4] = {"Fine", "Caution", "Fine", "Fine"};
+                const char* ob_rooms[4] = {"J's BAR", "Staff Room", "Rooftop", "Liquor Room"};
+                const char* ob_gear_ico[4] = {"personal_kevin", "personal_alyssa", "personal_yoko", "personal_mark"};
+                const char* ob_gear_nm[4] = {"Kevin's .45 Auto", "Picking Tool Set", "Knapsack", "Mark's Handgun"};
+                for (int i = 0; i < p_count; ++i) {
+                    OutbreakRoomMemberView m;
+                    m.user_id = 900001u + static_cast<std::uint32_t>(i);
+                    m.slot_index = static_cast<std::uint8_t>(i);
+                    m.username = (i == 0) ? std::string(clean_who) : std::string(ob_names[i]);
+                    m.nickname = m.username;
+                    m.region = sample.host_region;
+                    m.transport = (reg == "jp") ? "KDDI" : "SNAP";
+                    m.character_id = ob_chars[i];
+                    m.character_kind = 0;
+                    m.is_host = (i == 0);
+                    m.in_game_connected = sample.in_game;
+                    m.telemetry.active = sample.in_game || is_ended;
+                    m.telemetry.slot_index = static_cast<std::uint8_t>(i);
+                    m.telemetry.character_id = ob_chars[i];
+                    m.telemetry.character_name = ob_char_full[i];
+                    m.telemetry.room_id = static_cast<std::uint16_t>(i + 1);
+                    m.telemetry.room_name = m.telemetry.active ? ob_rooms[i] : "Waiting Room";
+                    m.telemetry.max_hp = ob_max_hp[i];
+                    m.telemetry.hp = m.telemetry.active ? ob_cur_hp[i] : ob_max_hp[i];
+                    m.telemetry.condition = ob_conds[i];
+                    m.telemetry.virus_stage = static_cast<std::uint8_t>(i == 1 ? 1 : 0);
+                    m.telemetry.virus_min_pct = i == 1 ? 50 : 0;
+                    m.telemetry.virus_max_pct = i == 1 ? 79 : 49;
+                    m.telemetry.personal_item_icon = ob_gear_ico[i];
+                    m.telemetry.personal_item_name = ob_gear_nm[i];
+                    m.telemetry.has_backpack = (ob_chars[i] == 6);
+                    if (m.telemetry.active) {
+                        if (i == 0) {
+                            m.telemetry.equipped_item_id = 0x190;
+                            m.telemetry.personal_item_id = 0x190;
+                            m.telemetry.equipped_ammo = 7;
+                            m.telemetry.items = {
+                                {1, 0x05, "Shotgun", "shotgun", 6, 0, false, false},
+                                {2, 0x40, "First Aid Spray", "aid_spray", 1, 0, false, false},
+                                {3, 0x12, ".45 Auto Rounds", "ammo", 14, 0, false, false},
+                                {0, -1, "", "empty", -1, 0, false, false},
+                            };
+                        } else if (i == 1) {
+                            m.telemetry.bleeding = true;
+                            m.telemetry.items = {
+                                {4, 0x01, "Handgun", "handgun", 15, 0, true, false},
+                                {5, 0x38, "Green Herb", "herb_green", 1, 0, false, false},
+                                {6, 0x60, "Staff Room Key", "key", 1, 0, false, false},
+                                {0, -1, "", "empty", -1, 0, false, false},
+                            };
+                        } else if (i == 2) {
+                            m.telemetry.items = {
+                                {7, 0x3B, "Mixed Herb (G+R)", "herb_mixed", 1, 0, false, false},
+                                {8, 0x42, "Anti-Virus", "antivirus", 1, 0, false, false},
+                                {0, -1, "", "empty", -1, 0, false, false},
+                                {0, -1, "", "empty", -1, 0, false, false},
+                            };
+                            m.telemetry.pack_items = {
+                                {9, 0x10, "Handgun Rounds", "ammo", 30, 0, false, true},
+                                {10, 0x39, "Blue Herb", "herb_blue", 1, 0, false, true},
+                                {0, -1, "", "empty", -1, 0, false, true},
+                                {0, -1, "", "empty", -1, 0, false, true},
+                            };
+                        }
+                    }
+                    sample.members.push_back(std::move(m));
+                }
+                if (sample.in_game) {
+                    OutbreakRoomMemberView dm;
+                    dm.user_id = 900099u;
+                    dm.slot_index = 3;
+                    dm.username = "Jim";
+                    dm.nickname = "Jim";
+                    dm.region = sample.host_region;
+                    dm.transport = "SNAP";
+                    dm.character_id = 2;
+                    dm.disconnected = true;
+                    dm.depart_reason = "died";
+                    dm.died_elapsed_s = 194;
+                    dm.departed_elapsed_s = 205;
+                    dm.telemetry.character_id = 2;
+                    dm.telemetry.character_name = "Jim Chapman";
+                    dm.telemetry.dead = true;
+                    sample.departed_members.push_back(std::move(dm));
+                }
+                payload = build_outbreak_discord_game_payload(target_gid, sample, is_ended, sample.age_s,
+                                                              is_ended ? "Scenario Cleared" : std::string_view{}, true);
             } else {
                 const int m_idx = rem >= 4 ? std::clamp(std::atoi(w[arg_off + 3].c_str()), 0, 17) : 2;
                 const int f_idx = rem >= 5 ? std::clamp(std::atoi(w[arg_off + 4].c_str()), 0, 4) : 0;

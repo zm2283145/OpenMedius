@@ -384,6 +384,20 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
                 active_matches += static_cast<std::size_t>(uya_snap->matches);
             }
         }
+        const auto& ob_snap = server_->outbreak_snapshot();
+        if (ob_snap.running) {
+            auto add_ob = [&](const OmegaServer::OutbreakModuleView& ov) {
+                game_players[ov.module_id] += ov.online_players;
+                const std::size_t rooms = ov.open_rooms + ov.active_matches;
+                game_matches[ov.module_id] += rooms;
+                online_count += ov.online_players;
+                for (const auto& p : ov.players)
+                    if (p.in_game) ++in_game_count;
+                active_matches += rooms;
+            };
+            add_ob(ob_snap.reobf1);
+            add_ob(ob_snap.reobf2);
+        }
         w.key("server").begin_object()
             .key("name").str(server_->config().server_name)
             .key("online_players").num(online_count)
@@ -604,7 +618,20 @@ std::string WebPlayers::activity_json() const {
             if (s.world_id != 0) ++in_game_players;
         }
     }
-    const std::size_t active_matches = server_->games().size();
+    const auto& ob_snap = server_->outbreak_snapshot();
+    if (ob_snap.running) {
+        auto count_ob = [&](const OmegaServer::OutbreakModuleView& ov) {
+            online_players += ov.online_players;
+            for (const auto& p : ov.players)
+                if (p.in_game) ++in_game_players;
+        };
+        count_ob(ob_snap.reobf1);
+        count_ob(ob_snap.reobf2);
+    }
+    const std::size_t active_matches = server_->games().size() +
+        (ob_snap.running ? (ob_snap.reobf1.open_rooms + ob_snap.reobf1.active_matches +
+                            ob_snap.reobf2.open_rooms + ob_snap.reobf2.active_matches)
+                         : 0);
     w.key("server").begin_object()
         .key("name").str(server_->config().server_name)
         .key("online_players").num(online_players)
@@ -627,7 +654,7 @@ std::string WebPlayers::activity_json() const {
                 .key("app_id").num(g.app_id == 10683 ? 10683u : 10684u)
                 .key("name").str(ug.name)
                 .key("status").str(is_open ? "open" : (is_full ? "full" : "in_progress"))
-                .key("status_label").str(is_open ? "Open to join" : (is_full ? "Full (In Staging)" : "In Progress"))
+                .key("status_label").str(is_open ? "Open to join" : (is_full ? "Full (In Staging)" : "Playing"))
                 .key("mission").str(title)
                 .key("map").str(ug.map)
                 .key("mode").str(ug.mode)
@@ -666,7 +693,7 @@ std::string WebPlayers::activity_json() const {
             .key("game_id").str(server_->game_id_for_app(g.app_id))
             .key("app_id").num(static_cast<std::uint64_t>(g.app_id > 0 ? g.app_id : 10411))
             .key("status").str(is_open ? "open" : (is_full ? "full" : "in_progress"))
-            .key("status_label").str(is_open ? "Open to join" : (is_full ? "Full (In Loadout)" : "In Progress"))
+            .key("status_label").str(is_open ? "Open to join" : (is_full ? "Full (In Loadout)" : "Playing"))
             .key("mission").str(online_mission_name(mission_idx))
             .key("filter").str(online_filter_name(filter_idx))
             .key("region").str(OmegaServer::location_name(g.location_id))
@@ -718,7 +745,7 @@ std::string WebPlayers::activity_json() const {
                 .key("app_id").num(ug.region.find("PAL") != std::string::npos ? 10683u : 10684u)
                 .key("name").str(ug.name)
                 .key("status").str(is_open ? "open" : (is_full ? "full" : "in_progress"))
-                .key("status_label").str(is_open ? "Open to join" : (is_full ? "Full (In Staging)" : "In Progress"))
+                .key("status_label").str(is_open ? "Open to join" : (is_full ? "Full (In Staging)" : "Playing"))
                 .key("mission").str(title)
                 .key("map").str(ug.map)
                 .key("mode").str(ug.mode)
@@ -739,6 +766,220 @@ std::string WebPlayers::activity_json() const {
             }
             w.end_array().key("chat").begin_array().end_array().end_object();
         }
+    }
+    auto write_ob_slots = [&](const std::vector<OmegaServer::OutbreakInventorySlotView>& items) {
+        w.begin_array();
+        for (const auto& it : items) {
+            w.begin_object()
+                .key("slot_index").num(it.slot_index)
+                .key("item_id").num(it.item_id)
+                .key("item_name").str(it.item_name)
+                .key("item_category").str(it.item_category)
+                .key("count").num(it.count)
+                .key("uses_observed").num(it.uses_observed)
+                .key("equipped").boolean(it.equipped)
+                .key("is_pack_slot").boolean(it.is_pack_slot)
+                .end_object();
+        }
+        w.end_array();
+    };
+    auto write_ob_telemetry = [&](const OmegaServer::OutbreakTelemetryView& t) {
+        w.begin_object()
+            .key("active").boolean(t.active)
+            .key("slot_index").num(t.slot_index)
+            .key("character_id").num(t.character_id)
+            .key("costume").num(t.costume)
+            .key("npc_model").num(t.npc_model)
+            .key("character_name").str(t.character_name)
+            .key("room_id").num(t.room_id)
+            .key("room_name").str(t.room_name)
+            .key("pos_x").real(t.pos_x)
+            .key("pos_y").real(t.pos_y)
+            .key("pos_z").real(t.pos_z)
+            .key("hp").num(t.hp)
+            .key("max_hp").num(t.max_hp)
+            .key("status_flags").num(t.status_flags)
+            .key("condition").str(t.condition)
+            .key("bleeding").boolean(t.bleeding)
+            .key("poisoned").boolean(t.poisoned)
+            .key("dying").boolean(t.dying)
+            .key("down").boolean(t.down)
+            .key("dead").boolean(t.dead)
+            .key("zombified").boolean(t.zombified)
+            .key("virus_stage").num(t.virus_stage)
+            .key("virus_min_pct").num(t.virus_min_pct)
+            .key("virus_max_pct").num(t.virus_max_pct)
+            .key("action").num(t.action)
+            .key("hand_slot").num(t.hand_slot)
+            .key("equipped_item_id").num(t.equipped_item_id)
+            .key("equipped_weapon").str(t.equipped_weapon)
+            .key("equipped_category").str(t.equipped_category)
+            .key("equipped_ammo").num(t.equipped_ammo)
+            .key("personal_item_id").num(t.personal_item_id)
+            .key("personal_item_name").str(t.personal_item_name)
+            .key("personal_item_icon").str(t.personal_item_icon)
+            .key("personal_item_note").str(t.personal_item_note)
+            .key("has_backpack").boolean(t.has_backpack)
+            .key("items");
+        write_ob_slots(t.items);
+        w.key("pack_items");
+        write_ob_slots(t.pack_items);
+        w.end_object();
+    };
+    auto write_ob_member = [&](const OmegaServer::OutbreakRoomMemberView& m) {
+        w.begin_object()
+            .key("user_id").num(m.user_id)
+            .key("slot_index").num(m.slot_index)
+            .key("username").str(m.username)
+            .key("nickname").str(m.nickname)
+            .key("region").str(m.region)
+            .key("transport").str(m.transport)
+            .key("character_id").num(m.character_id)
+            .key("character_kind").num(m.character_kind)
+            .key("is_host").boolean(m.is_host)
+            .key("in_game_connected").boolean(m.in_game_connected)
+            .key("disconnected").boolean(m.disconnected)
+            .key("depart_reason").str(m.depart_reason)
+            .key("departed_elapsed_s").num(m.departed_elapsed_s)
+            .key("died_elapsed_s").num(m.died_elapsed_s)
+            .key("telemetry");
+        write_ob_telemetry(m.telemetry);
+        w.end_object();
+    };
+    if (ob_snap.running) {
+        auto emit_ob_rooms = [&](const OmegaServer::OutbreakModuleView& ov) {
+            static const char* const kDiffs[] = {"Easy", "Normal", "Hard", "Very Hard"};
+            for (const auto& rm : ov.rooms) {
+                const bool is_full = !rm.in_game && rm.cur_players >= rm.max_players;
+                const bool is_open = !rm.in_game && !is_full;
+                const char* diff_str = rm.difficulty < 4 ? kDiffs[rm.difficulty] : "Normal";
+                std::string host_name = !rm.host_name.empty() ? rm.host_name : "Host";
+                if (host_name == "Host") {
+                    for (const auto& p : ov.players) {
+                        if (p.room_oid == rm.room_oid) {
+                            host_name = p.nickname.empty() ? p.username : p.nickname;
+                            break;
+                        }
+                    }
+                }
+                const std::string scen = !rm.scenario_name.empty()
+                    ? rm.scenario_name
+                    : (rm.name.empty() ? ("Scenario #" + std::to_string(rm.scenario_id)) : rm.name);
+                const std::string area_lbl = !rm.area_name.empty() ? rm.area_name : ("Area " + std::to_string(rm.area_id));
+                w.begin_object()
+                    .key("world_id").num(rm.room_oid)
+                    .key("game_id").str(ov.module_id)
+                    .key("app_id").num(ov.module_id == "reobf2" ? 51737u : 51936u)
+                    .key("name").str(rm.name.empty() ? ("Room #" + std::to_string(rm.room_oid)) : rm.name)
+                    .key("status").str(is_open ? "open" : (is_full ? "full" : "in_progress"))
+                    .key("status_label").str(is_open ? "Open to join" : (is_full ? "Full" : "Playing"))
+                    .key("mission").str(scen)
+                    .key("filter").str(diff_str)
+                    .key("region").str(rm.town_name.empty() ? area_lbl : (rm.town_name + " / " + area_lbl))
+                    .key("host").str(host_name)
+                    .key("player_count").num(rm.cur_players)
+                    .key("max_players").num(rm.max_players ? rm.max_players : 4u)
+                    .key("password").boolean(rm.has_password)
+                    .key("age_s").num(rm.in_game ? rm.match_elapsed_s : rm.age_s)
+                    .key("players").begin_array();
+                if (!rm.members.empty()) {
+                    for (const auto& m : rm.members) {
+                        w.begin_object().key("id").num(m.user_id)
+                            .key("name").str(m.nickname.empty() ? m.username : m.nickname)
+                            .key("platform").str(m.transport + " · " + m.region)
+                            .key("codename").null().key("cell").null()
+                            .key("rank").null().key("kills").null().key("deaths").null().end_object();
+                    }
+                } else {
+                    for (const auto& p : ov.players) {
+                        if (p.room_oid != rm.room_oid) continue;
+                        w.begin_object().key("id").num(p.user_id)
+                            .key("name").str(p.nickname.empty() ? p.username : p.nickname)
+                            .key("platform").str(p.transport + " · " + p.region)
+                            .key("codename").null().key("cell").null()
+                            .key("rank").null().key("kills").null().key("deaths").null().end_object();
+                    }
+                }
+                w.end_array().key("chat").begin_array().end_array().end_object();
+            }
+        };
+        emit_ob_rooms(ob_snap.reobf1);
+        emit_ob_rooms(ob_snap.reobf2);
+    }
+    w.end_array();
+    w.key("outbreak_rooms").begin_array();
+    if (ob_snap.running) {
+        auto emit_ob_full_rooms = [&](const OmegaServer::OutbreakModuleView& ov) {
+            for (const auto& rm : ov.rooms) {
+                w.begin_object()
+                    .key("room_oid").num(rm.room_oid)
+                    .key("game_id").str(ov.module_id)
+                    .key("plaza_id").num(rm.plaza_id)
+                    .key("area_id").num(rm.area_id)
+                    .key("slot_id").num(rm.slot_id)
+                    .key("name").str(rm.name)
+                    .key("town_name").str(rm.town_name)
+                    .key("area_name").str(rm.area_name)
+                    .key("scenario_name").str(rm.scenario_name)
+                    .key("host_region").str(rm.host_region)
+                    .key("host_name").str(rm.host_name)
+                    .key("cur_players").num(rm.cur_players)
+                    .key("launched_players").num(rm.launched_players)
+                    .key("max_players").num(rm.max_players ? rm.max_players : 4u)
+                    .key("scenario_id").num(rm.scenario_id)
+                    .key("difficulty").num(rm.difficulty)
+                    .key("has_password").boolean(rm.has_password)
+                    .key("friendly_fire").boolean(rm.friendly_fire)
+                    .key("nightmare").boolean(rm.nightmare)
+                    .key("infinity").boolean(rm.infinity)
+                    .key("in_game").boolean(rm.in_game)
+                    .key("age_s").num(rm.age_s)
+                    .key("wait_limit_s").num(rm.wait_limit_s)
+                    .key("match_elapsed_s").num(rm.match_elapsed_s)
+                    .key("members").begin_array();
+                for (const auto& m : rm.members) write_ob_member(m);
+                w.end_array().key("departed_members").begin_array();
+                for (const auto& dm : rm.departed_members) write_ob_member(dm);
+                w.end_array().end_object();
+            }
+        };
+        emit_ob_full_rooms(ob_snap.reobf1);
+        emit_ob_full_rooms(ob_snap.reobf2);
+    }
+    w.end_array();
+    w.key("outbreak_players").begin_array();
+    if (ob_snap.running) {
+        auto emit_ob_players = [&](const OmegaServer::OutbreakModuleView& ov) {
+            for (const auto& p : ov.players) {
+                std::string where_str = p.room_oid
+                    ? (!p.room_name.empty() ? p.room_name : ("Room #" + std::to_string(p.room_oid)))
+                    : (!p.channel_name.empty() ? p.channel_name : "Online Lobby");
+                w.begin_object()
+                    .key("game_id").str(ov.module_id)
+                    .key("id").num(p.user_id)
+                    .key("user_id").num(p.user_id)
+                    .key("username").str(p.username)
+                    .key("nickname").str(p.nickname)
+                    .key("name").str(p.nickname.empty() ? p.username : p.nickname)
+                    .key("status").str(p.in_game ? "in_game" : "online")
+                    .key("in_game").boolean(p.in_game)
+                    .key("platform").str("PS2 / PCSX2")
+                    .key("transport").str(p.transport)
+                    .key("region").str(p.region)
+                    .key("channel_oid").num(p.channel_oid)
+                    .key("room_oid").num(p.room_oid)
+                    .key("channel_name").str(p.channel_name)
+                    .key("room_name").str(p.room_name)
+                    .key("scenario_name").str(p.scenario_name)
+                    .key("connected_s").num(p.connected_s)
+                    .key("where").str(where_str)
+                    .key("telemetry");
+                write_ob_telemetry(p.telemetry);
+                w.end_object();
+            }
+        };
+        emit_ob_players(ob_snap.reobf1);
+        emit_ob_players(ob_snap.reobf2);
     }
     w.end_array();
     w.key("uya_channels").begin_array();

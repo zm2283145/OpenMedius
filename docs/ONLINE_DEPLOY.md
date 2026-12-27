@@ -962,6 +962,22 @@ package the same UI as static files. Follow [Set Up Separate Web Hosts](../READM
 serve the files over HTTPS and forward only API requests to the matching loopback listener. The embedded setup
 below still works unchanged for single-host deployments.
 
+For SFOS image cards, install `sfos_cover_us.png`, `sfos_cover_pal.png` and `sfos_cover_jp.png` in
+`/var/lib/omega_server` alongside the corresponding `sfos_right_*.png` fallbacks. After each admin export,
+run `python3 tools/deploy/bundle_sfos_covers.py OUTPUT_DIR/site.js ASSET_DIR` with Pillow and WebP support
+to include previews from those same three cover files. Publish the resulting `site.js`, not the original export.
+Replacing the static portal, cover files or `/opt/omega_server/render_discord_card.py` does not require
+restarting the game server. The next image render uses the new files.
+
+Rendered SFOS webhooks send the DNS code block and image in a single Discord Components V2 container.
+Discord controls its display width. Use **Send Test Card** to check the layout in the target channel.
+The webhook sender is part of `omega_server`; changing the message structure requires a binary update.
+
+The SFOS card border defaults to green for open, amber for full or in progress, and gray for ended.
+Select **Keep Left Border Green** in the card editor to override the border without changing the status
+text or icons. The rendered footer shows the date and time in UTC.
+For **Cell Only** matches, **Agency Cell** shows the host's cell or **No cell** if the host has none.
+
 ### 14.1 Turning it on
 
 It is **off by default**. In the config (§4):
@@ -1007,8 +1023,9 @@ Refreshed every 3 seconds (the log every 2):
   the finished games kept, the loop's work (p99), the process's CPU and memory, a pending shutdown / restart.
 - **Players:** every connection, logged in or not: name, **platform** (ONLINE.md §7.1), connection kind (port /
   original), address, where (lobby, an original client's channel, in a game), the game, how long it has been connected.
-  - Platform: "PS2 (original disc)" for an original (SCE-RT) session, with its RT connect line as a note. A real PS2
-    and PCSX2 send the same bytes, so the server cannot tell them apart (ONLINE.md §7.1 lists what was checked).
+  - Original (SCE-RT) sessions: PS2 (hardware), PCSX2, PS3 (BC), or "Original disc (platform unknown)"
+    (determined via the `VIF0_MARK` 32-bit latch probe at `0x10003830` and `ROMDIR` -> `ROMVER` lookup in `rom0:`,
+    ONLINE.md §7.1).
   - "PC (Windows)", "PC (Linux)", "PS Vita", "PS5" for a port client that sends the Hello's `os` (134web1 and later).
   - "port (unknown)" for an older port client.
 - **Open games:** world id, name, mission / filter (from the host's own statistics record, ONLINE.md §3.6; until it

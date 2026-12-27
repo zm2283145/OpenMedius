@@ -27,6 +27,15 @@ inline const char* const kDnasHostNames[] = {
     "gate1.us.dnas.playstation.org", "gate1.eu.dnas.playstation.org", "gate1.jp.dnas.playstation.org",
     "gate1.us.dnas.playstaion.org",  "gate1.eu.dnas.playstaion.org",  "gate1.jp.dnas.playstaion.org",
 };
+// Resident Evil Outbreak File #1 & File #2 PS2 hostnames across NTSC-U/C, PAL (SNAP + app01 + regweb), and NTSC-J (KDDI MMBB).
+inline const char* const kOutbreakHostNames[] = {
+    "app01.reo.capcom.sf.yav4.com",
+    "snap01.reo.capcom.sf.yav4.com",
+    "snap01.capcom.client.sf.yav4.com",
+    "regweb.reo.capcom.sf.yav4.com",
+    "www01.kddi-mmbb.jp",
+    "kddi-mmbb.jp",
+};
 
 class DnsResponder {
 public:

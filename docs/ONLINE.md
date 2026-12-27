@@ -837,7 +837,7 @@ The client reports its platform in Hello:
 
 The web admin page (ONLINE_DEPLOY.md §14) shows a platform per connection. It shows only what the server is told.
 
-**Original sessions (the SCE-RT listener, §8.4): "PS2 (original disc)".** Everything the original client sends was
+**Original sessions (the SCE-RT listener, §8.4).** The original login data was
 checked against the decoded code; none of it tells a real PS2 from PCSX2:
 - the RT connect (`0x002fea88`): the client version 1.8.132 (`rt_msg_client_get_client_version 0x003017f8`, a
   library constant), the target, the software id 10411 (`KM_GetSoftwareID`, the AppID word at `00497e50`), a 64-byte
@@ -849,8 +849,14 @@ checked against the decoded code; none of it tells a real PS2 from PCSX2:
   player typed, the localization, GetMyIP's request);
 - the network adapter's MAC address is an Ethernet field: it never reaches a TCP server.
 
-So the page labels both "PS2 (original disc)" and shows the RT connect line ("RT client 1.8.132, target 1, software id
-10411") as the session's note. Differences that exist below the application data are not used: in PCSX2's "Sockets"
+The hardware probe uses RT `MemoryPoke` (`0x1e`) and `CheatQuery` (`0x1d`) on two deterministic hardware behaviors:
+- **`VIF0_MARK` (`0x10003830`):** mapped uncached/writable in user mode (`TLB[3] Lo1`). On real PS2 silicon,
+  `VIF0_MARK` is a 16-bit register (`MARK[15:0]`) whose upper 16 bits (`16..31`) are hardwired to `0`; on PCSX2,
+  `vifWrite32<0>` stores all 32 bits into `eeHw[0x3830]` and `vifRead32<0>` returns all 32 bits (`0x50430000`).
+  Because `0x10003830` is uncached hardware register space, it is unaffected by `FlushCache(0)` or D-Cache eviction.
+- **`ROMDIR` (`0x1FC02700`) -> `ROMVER`:** locates the `ROMVER` entry inside `rom0:` and reads its 14-byte version
+  string (`0210...` on PS3 backwards-compatibility firmware). A fresh login does not inherit a previous device label.
+Differences that exist below the application data are not used: in PCSX2's "Sockets"
 network mode the host system opens the TCP connection itself, while a real PS2 (and PCSX2's pcap / TAP mode) uses the
 console's own TCP/IP stack, so a TCP fingerprint (TTL, window, options) could hint at an emulator [U]. That is a guess
 about a stack, not something the game says, and the server does not do it.
@@ -865,7 +871,7 @@ build `OMEGA_PS5`, so every target reported `pc`. 134web1:
 
 | Hello | The page shows |
 |---|---|
-| none (an original session) | PS2 (original disc) |
+| none (an original session) | PS2 (hardware), PCSX2, PS3 (BC), or Original disc (platform unknown) |
 | a port client before 134web1 (no `os`; its `pc` byte cannot be trusted) or no Hello | port (unknown) |
 | `os` windows / linux / macos | PC (Windows) / PC (Linux) / PC (macOS) |
 | `os` vita | PS Vita |

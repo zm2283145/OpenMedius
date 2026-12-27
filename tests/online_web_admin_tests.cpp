@@ -722,6 +722,7 @@ void test_web_policy_editor() {
     // Discord card layout editor: custom image URLs per game version, platform icons, field checkboxes & ordering.
     ServerConfig::DiscordCardConfig custom_card = ServerConfig::default_discord_card_config();
     custom_card.bot_username = "Agency Dispatch";
+    custom_card.always_green_border = true;
     custom_card.image_us = "https://cdn.discordapp.com/attachments/1/2/ntsc_custom.png";
     custom_card.image_pal = "https://cdn.discordapp.com/attachments/1/2/pal_custom.png";
     custom_card.image_jp = "https://cdn.discordapp.com/attachments/1/2/jp_custom.png";
@@ -751,6 +752,7 @@ void test_web_policy_editor() {
     require(has(status_after_card, "\"discord\":{\"webhook\":\"\",\"webhooks\":[],\"card\":{") &&
                 !has(status_after_card, "\"discord_card\":") &&
                 has(status_after_card, "\"bot_username\":\"Agency Dispatch\"") &&
+                has(status_after_card, "\"always_green_border\":true") &&
                 has(status_after_card, "\"image_pal\":\"https://cdn.discordapp.com/attachments/1/2/pal_custom.png\"") &&
                 has(status_after_card, "\"icon_xbox\":\"\\u003c:xbox:888\\u003e\"") &&
                 has(status_after_card, "\"player_show_platform\":true"),
@@ -806,13 +808,13 @@ void test_web_policy_editor() {
     uya_g.players = {{"Ratchet", "PS2"}, {"Clank", "PCSX2"}};
     h.server.sync_uya_discord_games({uya_g});
     require(uya_notifies.size() == 2 && has(uya_notifies[0].second, "Full") &&
-                !has(uya_notifies[0].second, "In Progress") && has(uya_notifies[0].second, "[PCSX2] **Clank**"),
-            "UYA staging lobby filling up broadcasts Full (not In Progress) with platform badges");
+                !has(uya_notifies[0].second, "Playing") && has(uya_notifies[0].second, "[PCSX2] **Clank**"),
+            "UYA staging lobby filling up broadcasts Full (not Playing) with platform badges");
     uya_notifies.clear();
     uya_g.status = "in_progress";
     h.server.sync_uya_discord_games({uya_g});
-    require(uya_notifies.size() == 2 && has(uya_notifies[0].second, "In Progress"),
-            "UYA match launch broadcasts In Progress to all UYA webhooks");
+    require(uya_notifies.size() == 2 && has(uya_notifies[0].second, "Playing"),
+            "UYA match launch broadcasts Playing to all UYA webhooks");
     uya_notifies.clear();
     h.server.sync_uya_discord_games({});
     require(uya_notifies.size() == 2 && has(uya_notifies[0].second, "Ended"),
@@ -828,12 +830,15 @@ void test_web_policy_editor() {
             "Omega Strain can clear its match webhooks");
 
     std::ifstream input(file, std::ios::binary);
+    const bool input_opened = input.is_open();
     std::ostringstream buffer;
     buffer << input.rdbuf();
+    const bool input_good = input.good() || input.eof();
+    input.close();
     const auto saved = buffer.str();
     ServerConfig reloaded;
     parse_policy_file(saved, reloaded);
-    require(input.is_open() && (input.good() || input.eof()) && reloaded.policy_version == 4 &&
+    require(input_opened && input_good && reloaded.policy_version == 4 &&
                 reloaded.usage_policy == h.server.config().usage_policy &&
                 reloaded.privacy_policy == h.server.config().privacy_policy &&
                 reloaded.announcements == h.server.config().announcements &&
@@ -844,16 +849,52 @@ void test_web_policy_editor() {
     require(has(h.act("action=discord&operation=reset_card").body, "\"ok\":true") &&
                 h.server.config().discord_card == ServerConfig::default_discord_card_config(),
             "reset_card restores default Discord card config");
+    {
+        OmegaServer::OutbreakSnapshot ob;
+        ob.running = true;
+        ob.reobf1.module_id = "reobf1";
+        ob.reobf1.enabled = true;
+        ob.reobf1.online_players = 1;
+        ob.reobf1.active_matches = 1;
+        OmegaServer::OutbreakRoomView rm;
+        rm.room_oid = 12;
+        rm.game_id = "reobf1";
+        rm.name = "RPD Patrol";
+        rm.scenario_name = "Outbreak";
+        rm.in_game = true;
+        rm.match_elapsed_s = 125;
+        rm.cur_players = 1;
+        rm.launched_players = 2;
+        OmegaServer::OutbreakRoomMemberView m;
+        m.user_id = 501;
+        m.username = "alyssa";
+        m.nickname = "Alyssa";
+        m.character_id = 5;
+        m.is_host = true;
+        m.telemetry.active = true;
+        m.telemetry.character_id = 5;
+        m.telemetry.character_name = "Alyssa Ashcroft";
+        m.telemetry.room_name = "Staff Room";
+        m.telemetry.hp = 1600;
+        m.telemetry.max_hp = 2000;
+        m.telemetry.personal_item_icon = "personal_alyssa";
+        rm.members.push_back(m);
+        ob.reobf1.rooms.push_back(rm);
+        h.server.set_outbreak_snapshot(ob);
+        const auto st_ob = h.http("GET", "/api/status").body;
+        require(has(st_ob, "\"outbreak\":{\"running\":true") &&
+                    has(st_ob, "\"RPD Patrol\"") &&
+                    has(st_ob, "\"Staff Room\"") &&
+                    has(st_ob, "\"personal_alyssa\""),
+                "web admin status exposes Outbreak room and Stage-1 survivor telemetry");
+    }
     const std::string legacy = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz";
     parse_server_config("discord_webhook=" + legacy, reloaded);
     require(reloaded.discord_webhook_url == legacy, "legacy startup webhook is loaded before policy");
     parse_policy_file(saved, reloaded);
     require(reloaded.discord_webhook_url.empty(), "an empty saved webhook does not restore a legacy config webhook");
-    input.close();
-    std::filesystem::remove(file);
-    std::filesystem::remove(file.string() + ".bak.1");
-    std::filesystem::remove(file.string() + ".bak.2");
-    std::filesystem::remove(dir);
+    std::error_code rm_ec;
+    std::filesystem::remove_all(dir, rm_ec);
 }
 
 void test_uya_web_control() {

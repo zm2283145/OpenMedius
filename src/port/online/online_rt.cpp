@@ -96,7 +96,10 @@ std::vector<std::uint8_t> RtSession::seal(std::span<const std::uint8_t> rt_bytes
     while (rt_bytes.size() - at >= 3) {
         const std::uint8_t type = rt_bytes[at];
         const std::size_t len = static_cast<std::size_t>(rt_bytes[at + 1]) | static_cast<std::size_t>(rt_bytes[at + 2]) << 8;
-        if (rt_bytes.size() - at - 3 < len || (type & rtmsg::kEncrypted) || !len) {  // not ours to encrypt: copy
+        // Bulk ELF streaming via rt::MemoryPoke (len >= 512) uses unencrypted 0x1E frames so the PS2 client
+        // (rt_msg_client_process_message 0x002FF4D8) skips per-frame KM_Decrypt and copies directly to RAM.
+        if (rt_bytes.size() - at - 3 < len || (type & rtmsg::kEncrypted) || !len ||
+            (type == rtmsg::ServerMemoryPoke && len >= 512)) {  // not ours to encrypt: copy
             const std::size_t n = std::min(rt_bytes.size() - at, 3 + len);
             out.insert(out.end(), rt_bytes.begin() + static_cast<std::ptrdiff_t>(at),
                        rt_bytes.begin() + static_cast<std::ptrdiff_t>(at + n));

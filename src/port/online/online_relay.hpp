@@ -23,11 +23,14 @@
 //   DataFrom   [hdr code 0][src vip u32][payload]         server -> client
 //   Refused    [hdr code: RefuseCode]                     server -> client (an unknown token's Register only)
 
+#include "online_tcp.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -144,5 +147,78 @@ private:
 };
 
 std::string relay_vip_text(std::uint32_t vip);  // "198.18.0.1"
+
+// Transparent server-side UDP relay for unpatched retail PS2 / PCSX2 (SCE-RT rt_p2p / rt_udp) matches where at least
+// one participant is behind CGNAT / Symmetric NAT.
+//
+// Each participant slot i (0 = Host, 1..3 = Joiners) in a relayed world gets an ephemeral UDP socket S_i bound on the
+// server. Every other peer in the match is told participant i's address is (public_ip, port(S_i)). When a datagram
+// arrives on S_dst from participant src, the relay records slot[src]'s observed source (from_ip, from_port) for S_dst
+// and transmits the datagram out of S_src to slot[dst]'s observed endpoint for S_src. Participant dst therefore
+// receives the packet from (public_ip, port(S_src)), satisfying rt_udp_find_connection (0x0030a9d8) and Symmetric NAT.
+class P2pMatchRelay {
+public:
+    using LogFn = std::function<void(const std::string& line)>;
+
+    explicit P2pMatchRelay(LogFn log = {});
+
+    void set_bind_ip(std::uint32_t bind_ip) { bind_ip_ = bind_ip; }
+    void set_udp_base_port(std::uint16_t base_port) { udp_base_port_ = base_port; }
+
+    // Allocates (or updates) the participant's relay UDP socket in `world_id` and returns its bound UDP port (0 on error).
+    std::uint16_t ensure_player(std::uint32_t world_id, std::uint32_t account_id, bool is_host,
+                                std::uint32_t peer_ip, std::uint16_t default_port);
+    std::uint16_t player_port(std::uint32_t world_id, std::uint32_t account_id) const;
+    void remove_player(std::uint32_t world_id, std::uint32_t account_id);
+    void close_world(std::uint32_t world_id);
+    void close_all();
+
+    // Polls all active relay UDP sockets and forwards pending gameplay datagrams.
+    std::size_t poll();
+
+    struct Stats {
+        std::uint64_t packets_forwarded = 0;
+        std::uint64_t bytes_forwarded = 0;
+        std::uint64_t packets_dropped = 0;
+        std::uint64_t worlds_relayed = 0;
+    };
+    const Stats& stats() const { return stats_; }
+    std::size_t active_world_count() const { return worlds_.size(); }
+    std::string status() const;
+
+private:
+    static constexpr std::size_t kMaxSlots = 4;
+    struct PeerAddr {
+        std::uint32_t ip = 0;
+        std::uint16_t port = 0;
+        bool learned = false;
+    };
+    struct Slot {
+        bool active = false;
+        std::uint32_t account_id = 0;
+        std::uint32_t peer_ip = 0;
+        std::uint16_t default_port = 0;
+        std::unique_ptr<UdpSocket> sock;
+        std::array<PeerAddr, kMaxSlots> observed_on_slot{};
+        std::array<std::vector<std::uint8_t>, kMaxSlots> pending_init{};
+        std::uint64_t sent = 0;
+        std::uint64_t received = 0;
+    };
+    struct WorldRelay {
+        std::uint32_t world_id = 0;
+        std::array<Slot, kMaxSlots> slots{};
+    };
+
+    void handle_datagram(WorldRelay& w, std::size_t dst_idx, std::uint32_t from_ip, std::uint16_t from_port,
+                         std::span<const std::uint8_t> bytes);
+    void log(const std::string& line) const;
+
+    std::uint32_t bind_ip_ = 0;
+    std::uint16_t udp_base_port_ = 0;
+    std::uint16_t udp_port_cursor_ = 0;
+    LogFn log_;
+    std::map<std::uint32_t, WorldRelay> worlds_;
+    Stats stats_;
+};
 
 }  // namespace omega::online

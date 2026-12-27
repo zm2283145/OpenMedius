@@ -68,6 +68,10 @@
 #include "online_web_admin.hpp"
 #include "online_web_players.hpp"
 #include "online_web_players_page.hpp"
+#include "online_web_uya.hpp"
+#ifdef OPENMEDIUS_UMBRELLANET
+#include <umbrellanet/openmedius_adapter.hpp>
+#endif
 #include "online_workers.hpp"
 
 #ifdef _WIN32
@@ -151,20 +155,17 @@ std::string run_dnas_helper(const std::string& action) {
 }
 #endif
 
-// Extracts the first snowflake `"id":"<digits>"` from Discord's `?wait=true` response JSON.
+// Attachments and component children can have their own IDs before the message ID.
 std::string extract_discord_message_id(std::string_view json) {
-    std::size_t pos = 0;
-    while ((pos = json.find("\"id\"", pos)) != std::string_view::npos) {
-        pos += 4;
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == ':')) ++pos;
-        if (pos < json.size() && json[pos] == '"') {
-            ++pos;
-            const std::size_t start = pos;
-            while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') ++pos;
-            const std::size_t len = pos - start;
-            if (pos < json.size() && json[pos] == '"' && len >= 15 && len <= 22)
-                return std::string(json.substr(start, len));
+    try {
+        const auto message = web_uya::JsonReader(json).parse();
+        if (const auto it = message.object.find("id"); it != message.object.end()) {
+            const auto& id = it->second.text;
+            if (id.size() >= 15 && id.size() <= 22 && id.find_first_not_of("0123456789") == std::string::npos)
+                return id;
         }
+    } catch (const std::runtime_error&) {
+        return {};
     }
     return {};
 }
@@ -207,12 +208,76 @@ std::vector<std::uint8_t> decode_data_uri_bytes(std::string_view uri) {
     return out;
 }
 
-std::string run_discord_http(const std::string& method, const std::string& base_url, const std::string& suffix,
-                             const std::string& payload, const ServerConfig::DiscordCardConfig& card,
-                             std::string* out_body) {
-    if (!valid_discord_webhook_url(base_url)) return "invalid webhook URL";
-    const std::string url = base_url + suffix;
+struct DiscordMessage {
+    std::string id;
+    bool container = false;
+};
+
+std::string extract_discord_json_field(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\":\"";
+    const auto pos = json.find(needle);
+    if (pos == std::string_view::npos) return {};
+    std::string out;
+    for (std::size_t i = pos + needle.size(); i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '"') return out;
+        if (c == '\\' && i + 1 < json.size()) {
+            const char n = json[++i];
+            if (n == 'n') out.push_back('\n');
+            else if (n == 'r') out.push_back('\r');
+            else if (n == 't') out.push_back('\t');
+            else if (n == '"' || n == '\\' || n == '/') out.push_back(n);
+            else if (n == 'u' && i + 4 < json.size()) {
+                unsigned code = 0;
+                bool ok = true;
+                for (int k = 1; k <= 4; ++k) {
+                    const char hc = json[i + k];
+                    int hv = (hc >= '0' && hc <= '9') ? (hc - '0')
+                           : (hc >= 'a' && hc <= 'f') ? (hc - 'a' + 10)
+                           : (hc >= 'A' && hc <= 'F') ? (hc - 'A' + 10) : -1;
+                    if (hv < 0) { ok = false; break; }
+                    code = (code << 4) | static_cast<unsigned>(hv);
+                }
+                if (ok) {
+                    i += 4;
+                    if (code < 0x80) out.push_back(static_cast<char>(code));
+                    else if (code < 0x800) {
+                        out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+                        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    } else {
+                        out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+                        out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                    }
+                }
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return {};
+}
+
 #ifndef _WIN32
+std::string strip_outbreak_card_extension(const std::string& payload) {
+    const auto pos = payload.rfind(",\"outbreak_card\":{");
+    if (pos != std::string::npos && !payload.empty() && payload.back() == '}') {
+        return payload.substr(0, pos) + "}";
+    }
+    return payload;
+}
+#endif
+
+std::string run_discord_http_once(const std::string& base_url, DiscordMessage& message,
+                                  const std::string& payload, const ServerConfig::DiscordCardConfig& card,
+                                  const std::string& game_id, const std::string& dns_content, std::string* out_body) {
+    if (!valid_discord_webhook_url(base_url)) return "invalid webhook URL";
+#ifndef _WIN32
+    const bool is_uya = (game_id == "rcuya");
+    const bool is_outbreak = (game_id == "reobf1" || game_id == "reobf2");
+    const bool edit = !message.id.empty();
+    const std::string method = edit ? "PATCH" : "POST";
+    std::string url = base_url + (edit ? "/messages/" + message.id : "?wait=true");
     struct TempAttach {
         std::string path;
         std::string form_arg;
@@ -235,16 +300,15 @@ std::string run_discord_http(const std::string& method, const std::string& base_
         attaches.push_back({tmpl, "files[" + std::to_string(idx) + "]=@" + std::string(tmpl) +
                                       ";filename=" + filename + ";type=image/png"});
     };
-    std::string effective_payload = payload;
+    std::string effective_payload = strip_outbreak_card_extension(payload);
     bool rendered_card_ok = false;
+    const char* renderer_script = std::filesystem::exists("/opt/omega_server/render_discord_card.py")
+        ? "/opt/omega_server/render_discord_card.py"
+        : (std::filesystem::exists("tools/deploy/render_discord_card.py") ? "tools/deploy/render_discord_card.py" : nullptr);
     const bool use_card_renderer =
-        (card.render_card_image || card.thumbnail_mode == "right_bottom" || card.thumbnail_mode == "right_both") &&
-        std::filesystem::exists("/opt/omega_server/render_discord_card.py");
-    std::string dns_content;
-    if (const auto dpos = payload.find("**DNS:** `"); dpos != std::string::npos) {
-        const auto end_tick = payload.find('`', dpos + 10);
-        if (end_tick != std::string::npos) dns_content = payload.substr(dpos, end_tick - dpos + 1);
-    }
+        renderer_script != nullptr &&
+        (is_outbreak || message.container || card.render_card_image ||
+         card.thumbnail_mode == "right_bottom" || card.thumbnail_mode == "right_both");
     if (use_card_renderer) {
         char in_tmpl[] = "/tmp/omega_dc_in_XXXXXX";
         char out_tmpl[] = "/tmp/omega_dc_out_XXXXXX";
@@ -252,7 +316,8 @@ std::string run_discord_http(const std::string& method, const std::string& base_
         const int out_fd_tmp = mkstemp(out_tmpl);
         if (in_fd >= 0 && out_fd_tmp >= 0) {
             close(out_fd_tmp);
-            const std::string input_blob = omega::online::format_discord_card_config(card) + "\n---PAYLOAD---\n" + payload;
+            const std::string input_blob = "game_id=" + game_id + ";" +
+                                           format_discord_card_config(card) + "\n---PAYLOAD---\n" + payload;
             std::size_t off = 0;
             while (off < input_blob.size()) {
                 const ssize_t n = write(in_fd, input_blob.data() + off, input_blob.size() - off);
@@ -262,7 +327,7 @@ std::string run_discord_http(const std::string& method, const std::string& base_
             close(in_fd);
             const pid_t rpid = fork();
             if (rpid == 0) {
-                execl("/usr/bin/python3", "python3", "/opt/omega_server/render_discord_card.py",
+                execl("/usr/bin/python3", "python3", renderer_script,
                       in_tmpl, out_tmpl, static_cast<char*>(nullptr));
                 _exit(127);
             } else if (rpid > 0) {
@@ -272,16 +337,22 @@ std::string run_discord_http(const std::string& method, const std::string& base_
                 if (WIFEXITED(rstatus) && WEXITSTATUS(rstatus) == 0 &&
                     std::filesystem::file_size(out_tmpl, ec) > 100 && !ec) {
                     attaches.push_back({out_tmpl, std::string("files[0]=@") + out_tmpl + ";filename=card.png;type=image/png"});
-                    if (method == "PATCH") {
-                        effective_payload = "{\"content\":\"" + dns_content + "\",\"embeds\":[],\"attachments\":[{\"id\":0,\"filename\":\"card.png\"}]}";
+                    // Discord cannot switch a Components V2 message back to plain content.
+                    if (!is_uya && (!edit || message.container)) {
+                        message.container = true;
+                        url += edit ? "?with_components=true" : "&with_components=true";
+                        const std::string bot_fallback = is_outbreak ? "UmbrellaNet" : "Omega Server";
+                        const std::string bot_name = card.bot_username.empty() ? bot_fallback : card.bot_username;
+                        effective_payload = discord_sfos_image_payload(dns_content, bot_name, edit);
+                    } else if (edit) {
+                        effective_payload = "{\"content\":" + json_escape(dns_content) +
+                                            ",\"embeds\":[],\"attachments\":[{\"id\":0,\"filename\":\"card.png\"}]}";
                     } else {
-                        const std::string bot_name = card.bot_username.empty() ? "Omega Server" : card.bot_username;
-                        std::string esc_name;
-                        for (char c : bot_name) {
-                            if (c == '"' || c == '\\') esc_name.push_back('\\');
-                            esc_name.push_back(c);
-                        }
-                        effective_payload = "{\"username\":\"" + esc_name + "\",\"content\":\"" + dns_content + "\"}";
+                        const std::string bot_name = card.bot_username.empty()
+                            ? (is_outbreak ? "UmbrellaNet" : "Omega Server")
+                            : card.bot_username;
+                        effective_payload = "{\"username\":" + json_escape(bot_name) +
+                                            ",\"content\":" + json_escape(dns_content) + "}";
                     }
                     rendered_card_ok = true;
                 }
@@ -293,7 +364,8 @@ std::string run_discord_http(const std::string& method, const std::string& base_
             if (out_fd_tmp >= 0) { close(out_fd_tmp); unlink(out_tmpl); }
         }
     }
-    if (!rendered_card_ok && method == "POST") {
+    if (!rendered_card_ok && message.container) return "card render failed; kept existing Discord container";
+    if (!rendered_card_ok && !edit) {
         for (const auto& [tag, disk_path, fname] : std::array<std::tuple<const char*, const char*, const char*>, 3>{{
                  {"attachment://right_us.png", "/var/lib/omega_server/sfos_right_us.png", "right_us.png"},
                  {"attachment://right_pal.png", "/var/lib/omega_server/sfos_right_pal.png", "right_pal.png"},
@@ -374,8 +446,9 @@ std::string run_discord_http(const std::string& method, const std::string& base_
                 if (n <= 0) break;
                 off += static_cast<std::size_t>(n);
             }
-            close(jfd);
-            json_temp_path = jtmpl;
+            const bool saved = close(jfd) == 0 && off == effective_payload.size();
+            if (saved) json_temp_path = jtmpl;
+            else unlink(jtmpl);
         }
     }
     auto cleanup_attaches = [&]() {
@@ -383,6 +456,10 @@ std::string run_discord_http(const std::string& method, const std::string& base_
             if (!a.path.empty()) unlink(a.path.c_str());
         if (!json_temp_path.empty()) unlink(json_temp_path.c_str());
     };
+    if (!attaches.empty() && json_temp_path.empty()) {
+        cleanup_attaches();
+        return "could not write Discord attachment metadata";
+    }
 
     int in_pipe[2]{-1, -1};
     if (pipe(in_pipe) != 0) {
@@ -405,13 +482,13 @@ std::string run_discord_http(const std::string& method, const std::string& base_
         close(in_pipe[0]);
         dup2(out_fd, STDOUT_FILENO);
         dup2(out_fd, STDERR_FILENO);
-        if (attaches.empty() || json_temp_path.empty()) {
-            execl("/usr/bin/curl", "curl", "-sS", "--max-time", "8", "-X", method.c_str(),
+        if (attaches.empty()) {
+            execl("/usr/bin/curl", "curl", "-sS", "--fail-with-body", "--max-time", "8", "-X", method.c_str(),
                   "-H", "Content-Type: application/json", "--data-binary", "@-", url.c_str(),
                   static_cast<char*>(nullptr));
         } else {
             std::vector<const char*> argv = {
-                "curl", "-sS", "--max-time", "8", "-X", method.c_str(),
+                "curl", "-sS", "--fail-with-body", "--max-time", "8", "-X", method.c_str(),
                 "-F", payload_form_arg.c_str()
             };
             for (const auto& a : attaches) {
@@ -432,7 +509,7 @@ std::string run_discord_http(const std::string& method, const std::string& base_
         return "fork failed";
     }
     std::size_t written = 0;
-    while (written < effective_payload.size()) {
+    while (attaches.empty() && written < effective_payload.size()) {
         const ssize_t n = write(in_pipe[1], effective_payload.data() + written, effective_payload.size() - written);
         if (n <= 0) {
             if (errno == EINTR) continue;
@@ -450,19 +527,50 @@ std::string run_discord_http(const std::string& method, const std::string& base_
     }
     cleanup_attaches();
     std::rewind(output);
-    char bytes[4096]{};
+    char bytes[65536]{};
     const auto size = std::fread(bytes, 1, sizeof(bytes) - 1, output);
     std::fclose(output);
     if (out_body) out_body->assign(bytes, size);
+    if (WIFEXITED(code) && WEXITSTATUS(code) == 22) {
+        const std::string_view resp(bytes, size);
+        if (const auto pos = resp.find("\"retry_after\""); pos != std::string_view::npos) {
+            const auto colon = resp.find(':', pos);
+            if (colon != std::string_view::npos) {
+                const double sec = std::strtod(resp.data() + colon + 1, nullptr);
+                if (sec > 0.0 && sec <= 30.0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int>(sec * 1000.0) + 150));
+                }
+            }
+            return "Discord rate-limited " + method;
+        }
+        return "Discord rejected " + method;
+    }
     if (!WIFEXITED(code) || WEXITSTATUS(code) != 0) return "curl exited with error";
     return "ok";
 #else
-    (void)method;
+    (void)message;
     (void)payload;
     (void)card;
+    (void)game_id;
+    (void)dns_content;
     (void)out_body;
     return "ok";
 #endif
+}
+
+std::string run_discord_http(const std::string& base_url, DiscordMessage& message,
+                             const std::string& payload, const ServerConfig::DiscordCardConfig& card,
+                             const std::string& game_id, const std::string& dns_content, std::string* out_body) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const DiscordMessage saved = message;
+        std::string res = run_discord_http_once(base_url, message, payload, card, game_id, dns_content, out_body);
+        if (res.rfind("Discord rate-limited ", 0) == 0 && attempt == 0) {
+            message = saved;
+            continue;
+        }
+        return res;
+    }
+    return "Discord rate-limited";
 }
 
 // 132on2h (the `status` command's "process:" line): this process's CPU time and memory.
@@ -580,6 +688,9 @@ int usage() {
                  "               [--data-dir DIR] [--parent-pid N] [--service] [--original-port N|any]\n"
                  "               [--original-rt-key FILE] [--original-rt-elf FILE] [--dns PORT] [--dns-upstream IP]\n"
                  "               [--nat-port N|any|off] [--web-admin] [--web-port N] [--web-bind IP]\n"
+                 "               [--umbrellanet-http-port N] [--umbrellanet-https-port N]\n"
+                 "               [--umbrellanet-tls-cert FILE] [--umbrellanet-tls-key FILE]\n"
+                 "               [--umbrellanet-f1-patch FILE] [--umbrellanet-verbose-wire]\n"
                  "  omega_server check [the server's options]   (validate the config and the stores, change nothing)\n"
                  "  omega_server uya-transport-probe --bind IP --original-port N --original-rt-key FILE [--run-seconds N]\n"
                  "  omega_server shared-transport-probe --bind IP --original-port N --original-rt-key FILE [--run-seconds N]\n"
@@ -634,6 +745,7 @@ struct Settings {
     WebAdminConfig web;
     WebPlayersConfig player_web;
     bool dnas_control = false;  // optional Linux helper; off unless dnas_control=1
+    std::uint16_t umbrellanet_http_port = 8085;
 };
 
 struct CommandLine {
@@ -650,6 +762,10 @@ struct CommandLine {
     std::optional<std::string> web_bind;
     bool player_web = false;
     int player_web_port_override = -1;
+    int umbrellanet_http_port_override = -1;
+    int umbrellanet_https_port_override = -1;
+    std::optional<std::string> umbrellanet_tls_cert, umbrellanet_tls_key, umbrellanet_f1_patch;
+    std::optional<bool> umbrellanet_verbose_wire;
 };
 
 Settings load_settings(const CommandLine& cl, bool write_policy = true) {
@@ -740,6 +856,12 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
             s.player_web.port = static_cast<std::uint16_t>(std::stoul(value));
         }
         if (auto it = extra.find("player_web_bind"); it != extra.end()) s.player_web.bind = it->second;
+        if (auto it = extra.find("umbrellanet_http_port"); it != extra.end()) {
+            const auto& value = it->second;
+            if (value.empty() || value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos ||
+                std::stoul(value) > 65535) throw std::runtime_error("bad umbrellanet_http_port");
+            s.umbrellanet_http_port = static_cast<std::uint16_t>(std::stoul(value));
+        }
         if (!is_loopback_bind(s.player_web.bind)) throw std::runtime_error("player_web_bind must be loopback; use an HTTPS proxy");
         if (auto it = extra.find("dnas_control"); it != extra.end()) {
             if (it->second != "0" && it->second != "1") throw std::runtime_error("bad dnas_control (0 or 1)");
@@ -761,6 +883,18 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
     if (cl.web_bind) s.web.bind = *cl.web_bind;
     if (cl.player_web) s.player_web.enabled = true;
     if (cl.player_web_port_override >= 0) s.player_web.port = static_cast<std::uint16_t>(cl.player_web_port_override);
+    if (cl.umbrellanet_http_port_override >= 0) {
+        s.umbrellanet_http_port = static_cast<std::uint16_t>(cl.umbrellanet_http_port_override);
+        cfg.umbrellanet_http_port = s.umbrellanet_http_port;
+    } else {
+        s.umbrellanet_http_port = cfg.umbrellanet_http_port;
+    }
+    if (cl.umbrellanet_https_port_override >= 0)
+        cfg.umbrellanet_https_port = static_cast<std::uint16_t>(cl.umbrellanet_https_port_override);
+    if (cl.umbrellanet_tls_cert) cfg.umbrellanet_tls_cert = *cl.umbrellanet_tls_cert;
+    if (cl.umbrellanet_tls_key) cfg.umbrellanet_tls_key = *cl.umbrellanet_tls_key;
+    if (cl.umbrellanet_f1_patch) cfg.umbrellanet_f1_patch_file = *cl.umbrellanet_f1_patch;
+    if (cl.umbrellanet_verbose_wire) cfg.umbrellanet_verbose_wire_log = *cl.umbrellanet_verbose_wire;
     if (s.role == "web") {
         s.web.enabled = true;
         s.player_web.enabled = true;
@@ -901,6 +1035,21 @@ DnsSetup make_dns(const Settings& s) {
         d.summary += ", gate1.{us,eu,jp}.dnas.playstation.org -> " + s.dns_dnas_ip;
     } else {
         d.summary += ", DNAS names not answered (dns_dnas_ip unset)";
+    }
+    bool outbreak_dns_enabled = false;
+    for (const auto& gm : s.cfg.game_modules) {
+        if ((gm.id == "reobf1" || gm.id == "reobf2") && gm.status == "online" && gm.pool_mode == "local") {
+            outbreak_dns_enabled = true;
+            break;
+        }
+    }
+    if (outbreak_dns_enabled) {
+#ifdef OPENMEDIUS_UMBRELLANET
+        umbrellanet::openmedius::register_dns_hosts(d.rules, own);
+#else
+        for (const char* n : kOutbreakHostNames) d.rules.add(n, own);
+#endif
+        d.summary += ", Outbreak (app01/snap01/regweb/kddi-mmbb) -> " + own_text;
     }
     std::stringstream names(s.dns_names);
     for (std::string item; std::getline(names, item, ',');) {
@@ -1116,6 +1265,22 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             cl.player_web_port_override = std::atoi(v.c_str());
             if (v.empty() || cl.player_web_port_override < 0 || cl.player_web_port_override > 65535) return usage();
         }
+        else if (a == "--umbrellanet-http-port") {
+            const std::string v = next();
+            cl.umbrellanet_http_port_override = std::atoi(v.c_str());
+            if (v.empty() || cl.umbrellanet_http_port_override < 0 || cl.umbrellanet_http_port_override > 65535)
+                return usage();
+        }
+        else if (a == "--umbrellanet-https-port") {
+            const std::string v = next();
+            cl.umbrellanet_https_port_override = std::atoi(v.c_str());
+            if (v.empty() || cl.umbrellanet_https_port_override < 0 || cl.umbrellanet_https_port_override > 65535)
+                return usage();
+        }
+        else if (a == "--umbrellanet-tls-cert") cl.umbrellanet_tls_cert = next();
+        else if (a == "--umbrellanet-tls-key") cl.umbrellanet_tls_key = next();
+        else if (a == "--umbrellanet-f1-patch") cl.umbrellanet_f1_patch = next();
+        else if (a == "--umbrellanet-verbose-wire") cl.umbrellanet_verbose_wire = true;
         else if (a == "--role") cl.role = next();
         else if (a == "--web-only") cl.role = "web";
         else if (a == "--game-only") cl.role = "game";
@@ -1487,7 +1652,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         cfg.port = s.role == "web" ? s.cfg.port : tcp.port();
         cfg.relay_port = udp.is_open() ? udp.port() : 0;
         cfg.original_port = s.original_port >= 0 ? original.port() : 0;
-        cfg.nat_port = nat_socket.is_open() ? nat_socket.port() : 0;
+        cfg.nat_port = nat_socket.is_open() ? nat_socket.port()
+                                            : (s.nat_port > 0 ? static_cast<std::uint16_t>(s.nat_port) : 0);
         if (rt_key) cfg.uya_rsa_public_key = rt_key->n;
         std::optional<UyaDmeServer> uya_dme;
         if (s.original_port >= 0 && !uya_mas_gateway) {
@@ -1547,7 +1713,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
 
         WorkerPool discord_workers(1);
         std::mutex discord_map_mutex;
-        std::map<std::pair<std::uint32_t, std::string>, std::string> discord_world_messages;
+        std::map<std::pair<std::uint32_t, std::string>, DiscordMessage> discord_world_messages;
+        std::map<std::pair<std::uint32_t, std::string>, std::uint64_t> discord_latest_seq;
         std::map<std::uint32_t, std::string> discord_world_cdn_urls;
 #ifndef _WIN32
         std::string dnas_state = "checking";
@@ -1587,8 +1754,10 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                         bytes = rs->second.seal(bytes);  // 134on5: encrypted after the key exchange
                     if (!note.empty()) log("rt conn " + std::to_string(conn & ~kOriginalConn) + ": " + note);
                     if (!bytes.empty()) {
-                        log("rt conn " + std::to_string(conn & ~kOriginalConn) + " <- Medius " + std::to_string(f->type) +
-                            " (" + std::to_string(f->body.size()) + " bytes): " + hex_preview(f->body, 32));
+                        if (!(f->type == rt::MemoryPoke && f->body.size() >= 512)) {
+                            log("rt conn " + std::to_string(conn & ~kOriginalConn) + " <- Medius " + std::to_string(f->type) +
+                                " (" + std::to_string(f->body.size()) + " bytes): " + hex_preview(f->body, 32));
+                        }
                         original.send(conn & ~kOriginalConn, std::move(bytes));
                     }
                 }
@@ -1598,6 +1767,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 else tcp.close(conn);
             },
             log, unix_now);
+        server.set_p2p_relay_bind_ip(*bind_ip);
         // Socket callbacks enqueue replies; commit before the poller can put them on the wire.
         auto update_player_data = [&](const auto& action) {
             if (!s.postgres_shared) {
@@ -1620,6 +1790,71 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 throw;
             }
         };
+#ifdef OPENMEDIUS_UMBRELLANET
+        std::unique_ptr<umbrellanet::openmedius::EmbeddedHost> outbreak_host;
+        auto outbreak_next_sync = std::chrono::steady_clock::now();
+        if (s.role != "web" && s.original_port >= 0 && server.config().umbrellanet_http_port > 0) {
+            auto resolve_store_path = [](const std::string& p) -> std::string {
+                if (p.empty()) return {};
+                const std::filesystem::path fp(p);
+                return fp.is_absolute() ? fp.string() : (std::filesystem::current_path() / fp).string();
+            };
+            umbrellanet::ServerOptions unet_opts;
+            unet_opts.bind_ip = first_bind;
+            unet_opts.public_ip = cfg.public_ip;
+            unet_opts.http_port = server.config().umbrellanet_http_port;
+            unet_opts.https_port = server.config().umbrellanet_https_port;
+            unet_opts.enable_https = (unet_opts.https_port > 0);
+            unet_opts.tls_cert_file = resolve_store_path(server.config().umbrellanet_tls_cert);
+            unet_opts.tls_key_file = resolve_store_path(server.config().umbrellanet_tls_key);
+            unet_opts.state_file_path = resolve_store_path(server.config().umbrellanet_state_file);
+            unet_opts.rankings_json_path = resolve_store_path(server.config().umbrellanet_rankings_file);
+            unet_opts.f1_patch_file = resolve_store_path(server.config().umbrellanet_f1_patch_file);
+            unet_opts.app01_tcp_port = server.config().umbrellanet_app01_port;
+            unet_opts.snap_udp_port = server.config().umbrellanet_snap_port;
+            unet_opts.f1_lbs_tcp_port = server.config().umbrellanet_f1_lbs_port;
+            unet_opts.f1_gs_tcp_port = server.config().umbrellanet_f1_gs_port;
+            unet_opts.f2_lbs_tcp_port = server.config().umbrellanet_f2_lbs_port;
+            unet_opts.f2_gs_tcp_port = server.config().umbrellanet_f2_gs_port;
+            unet_opts.f1_top_infor = server.config().outbreak_f1_motd;
+            unet_opts.f2_top_infor = server.config().outbreak_f2_motd;
+            unet_opts.dnas_ip = s.dns_dnas_ip;
+            unet_opts.auto_register_on_login = true;
+            unet_opts.verbose_wire_log = server.config().umbrellanet_verbose_wire_log;
+            unet_opts.admin_token = !server.config().umbrellanet_admin_token.empty()
+                ? server.config().umbrellanet_admin_token
+                : (!server.config().admin_token.empty() ? server.config().admin_token : to_hex(random_bytes(32)));
+            unet_opts.account_db_callback = [&](std::string_view user, std::string_view pass, bool is_reg) {
+                bool ok = false;
+                update_player_data([&] {
+                    ok = server.register_or_verify_outbreak_account(user, pass, is_reg);
+                });
+                return ok;
+            };
+            outbreak_host = std::make_unique<umbrellanet::openmedius::EmbeddedHost>(
+                unet_opts, [&](const std::string& line) { log("[umbrellanet] " + line); });
+            outbreak_host->sync_from_modules(server.config().game_modules);
+            std::string unet_err;
+            if (outbreak_host->start(&unet_err)) {
+                server.set_outbreak_motd_hook([&outbreak_host](std::string_view f1, std::string_view f2) {
+                    if (outbreak_host && outbreak_host->raw_server()) {
+                        outbreak_host->raw_server()->set_top_infor(std::string(f1), std::string(f2));
+                    }
+                });
+                const auto bp = outbreak_host->bound_ports();
+                log("UmbrellaNet (Outbreak F1/F2): HTTP :" + std::to_string(bp.http_port) +
+                    (bp.https_port ? (", HTTPS :" + std::to_string(bp.https_port)) : std::string{}) +
+                    ", app01 :" + std::to_string(bp.app01_tcp_port) +
+                    ", SNAP UDP :" + std::to_string(bp.snap_udp_port) +
+                    ", JP F1 :" + std::to_string(bp.f1_lbs_tcp_port) + "/" + std::to_string(bp.f1_gs_tcp_port) +
+                    ", JP F2 :" + std::to_string(bp.f2_lbs_tcp_port) + "/" + std::to_string(bp.f2_gs_tcp_port) +
+                    (unet_opts.state_file_path.empty() ? std::string{} : (", state=" + unet_opts.state_file_path)));
+            } else {
+                log("UmbrellaNet start failed: " + unet_err);
+                outbreak_host.reset();
+            }
+        }
+#endif
         WorkerPool passwords(s.password_threads > 0
                                  ? static_cast<unsigned>(s.password_threads)
                                  : std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u));
@@ -1648,45 +1883,74 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         });
         server.set_discord_notify([&](std::uint32_t world_id, OmegaServer::DiscordAction action,
                                       const std::string& webhook_url, const std::string& payload) -> std::string {
-            bool is_uya = (world_id & 0x80000000u) != 0;
-            if (!is_uya && world_id != 0) {
+            std::string game_id = "sfos";
+            if ((world_id & 0xE0000000u) == 0x40000000u) {
+                game_id = "reobf1";
+            } else if ((world_id & 0xE0000000u) == 0x60000000u) {
+                game_id = "reobf2";
+            } else if ((world_id & 0x80000000u) != 0) {
+                game_id = "rcuya";
+            } else if (world_id != 0) {
                 if (const auto git = server.games().find(world_id); git != server.games().end())
-                    is_uya = (server.game_id_for_app(git->second.app_id) == "rcuya");
-            }
-            if (!is_uya && world_id == 0) {
-                const auto sfos_urls = server.discord_webhooks_for_module("sfos");
-                const auto uya_urls = server.discord_webhooks_for_module("rcuya");
-                if (std::find(uya_urls.begin(), uya_urls.end(), webhook_url) != uya_urls.end() &&
-                    std::find(sfos_urls.begin(), sfos_urls.end(), webhook_url) == sfos_urls.end()) {
-                    is_uya = true;
-                }
-            }
-            const auto card_snap = is_uya ? server.config().uya_discord_card : server.config().discord_card;
-            discord_workers.submit([&, world_id, action, url = webhook_url, body = payload, card_snap]() -> std::function<void()> {
-                std::string existing_msg_id;
-                const auto key = std::make_pair(world_id, url);
-                if (world_id != 0 && (action == OmegaServer::DiscordAction::Update || action == OmegaServer::DiscordAction::End)) {
-                    std::lock_guard<std::mutex> lock(discord_map_mutex);
-                    if (const auto it = discord_world_messages.find(key); it != discord_world_messages.end()) {
-                        existing_msg_id = it->second;
-                        if (action == OmegaServer::DiscordAction::End) discord_world_messages.erase(it);
+                    game_id = server.game_id_for_app(git->second.app_id);
+            } else {
+                if (payload.find("\"outbreak_card\":{\"game_id\":\"reobf2\"") != std::string::npos) {
+                    game_id = "reobf2";
+                } else if (payload.find("\"outbreak_card\":{\"game_id\":\"reobf1\"") != std::string::npos) {
+                    game_id = "reobf1";
+                } else {
+                    for (const char* cand : {"reobf1", "reobf2", "rcuya"}) {
+                        const auto c_urls = server.discord_webhooks_for_module(cand);
+                        const auto sfos_urls = server.discord_webhooks_for_module("sfos");
+                        if (std::find(c_urls.begin(), c_urls.end(), webhook_url) != c_urls.end() &&
+                            std::find(sfos_urls.begin(), sfos_urls.end(), webhook_url) == sfos_urls.end()) {
+                            game_id = cand;
+                            break;
+                        }
                     }
                 }
-                std::string response_body;
-                std::string status;
-                if (!existing_msg_id.empty()) {
-                    status = run_discord_http("PATCH", url, "/messages/" + existing_msg_id, body, card_snap, &response_body);
-                } else {
-                    status = run_discord_http("POST", url, "?wait=true", body, card_snap, &response_body);
-                    if (status == "ok" && world_id != 0 && action != OmegaServer::DiscordAction::End &&
-                        action != OmegaServer::DiscordAction::Test) {
-                        const std::string new_id = extract_discord_message_id(response_body);
-                        if (!new_id.empty()) {
-                            std::lock_guard<std::mutex> lock(discord_map_mutex);
-                            discord_world_messages[key] = new_id;
-                        } else if (!response_body.empty()) {
-                            status = "discord rejected POST: " + response_body.substr(0, 200);
+            }
+            const auto card_snap = server.discord_card_for_module(game_id);
+            const bool is_ob = (game_id == "reobf1" || game_id == "reobf2");
+            std::string dns_content = is_ob ? extract_discord_json_field(payload, "content") : std::string();
+            if (dns_content.empty()) {
+                dns_content = discord_dns_content(server.config().public_ip, game_id == "rcuya" || is_ob);
+            }
+            std::uint64_t seq_num = 0;
+            if (world_id != 0) {
+                std::lock_guard<std::mutex> lock(discord_map_mutex);
+                seq_num = ++discord_latest_seq[std::make_pair(world_id, webhook_url)];
+            }
+            discord_workers.submit([&, world_id, action, seq_num, url = webhook_url, body = payload, card_snap, game_id, dns_content]() -> std::function<void()> {
+                DiscordMessage message;
+                const auto key = std::make_pair(world_id, url);
+                if (world_id != 0) {
+                    std::lock_guard<std::mutex> lock(discord_map_mutex);
+                    if (action == OmegaServer::DiscordAction::Update) {
+                        const auto sit = discord_latest_seq.find(key);
+                        if (sit != discord_latest_seq.end() && sit->second > seq_num) return {};
+                    }
+                    if (action == OmegaServer::DiscordAction::Update || action == OmegaServer::DiscordAction::End) {
+                        if (const auto it = discord_world_messages.find(key); it != discord_world_messages.end()) {
+                            message = it->second;
+                            if (action == OmegaServer::DiscordAction::End) discord_world_messages.erase(it);
                         }
+                    }
+                    if (action == OmegaServer::DiscordAction::End) discord_latest_seq.erase(key);
+                }
+                std::string response_body;
+                std::string status = run_discord_http(url, message, body, card_snap, game_id, dns_content, &response_body);
+                if (status == "ok" && message.id.empty()) {
+                    message.id = extract_discord_message_id(response_body);
+                    if (message.id.empty()) {
+                        status = "Discord POST returned no valid message ID";
+                    } else if (action == OmegaServer::DiscordAction::Test) {
+                        return [&, id = message.id, container = message.container] {
+                            log("discord test delivered: " + id + (container ? " (container)" : " (standard)"));
+                        };
+                    } else if (world_id != 0 && action != OmegaServer::DiscordAction::End) {
+                        std::lock_guard<std::mutex> lock(discord_map_mutex);
+                        discord_world_messages[key] = std::move(message);
                     }
                 }
                 return [&, world_id, status] {
@@ -1884,10 +2148,16 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             // sessions are still closed and the stores saved).
             const bool pending_now = server.lifecycle_pending() == OmegaServer::Lifecycle::Shutdown;
             if (g_stop && !pending_now) request_shutdown("the server is stopping");
-            tcp.poll(passwords.outstanding() ? 2 : (s.original_port >= 0 ? 20 : 50), events, relay ? &udp : nullptr);
+            const int poll_ms = (passwords.outstanding() || server.p2p_relay().active_world_count() > 0)
+                                    ? 1
+                                    : (s.original_port >= 0 ? 20 : 50);
+            tcp.poll(poll_ms, events, relay ? &udp : nullptr);
             if (s.original_port >= 0) {
                 original.poll(0, rt_events);
                 if (uya_dme) uya_dme->poll(0);
+#ifdef OPENMEDIUS_UMBRELLANET
+                if (outbreak_host) outbreak_host->poll(0);
+#endif
                 const std::uint64_t now_ms = steady_ms();
                 for (auto& [conn, lv] : rt_live) {
                     if (lv.closing || now_ms - lv.last_ms < kRtIdleMs) continue;
@@ -1953,6 +2223,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                     auto d = nat_socket.receive();
                     if (!d) break;
                     if (const auto answer = nat_service_answer(d->bytes, d->ip, d->port)) {
+                        server.on_nat_probe(d->ip, d->port);
                         nat_socket.send_to(d->ip, d->port, *answer);
                         log("nat: " + ip_text(d->ip) + ":" + std::to_string(d->port) + " resolved (" + hex_preview(d->bytes) + ")");
                     } else if (!(d->bytes.size() == 4 && d->bytes[3] == 0xd4)) {  // the 5 s heartbeat: not logged
@@ -1961,6 +2232,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                     }
                 }
             }
+            server.poll_p2p_relay();
             if (relay) {
                 for (int n = 0; n < 4096; ++n) {
                     auto d = udp.receive();
@@ -2014,12 +2286,160 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 server.flush_stats();
                 last_flush = now;
             }
+#ifdef OPENMEDIUS_UMBRELLANET
+            if (outbreak_host && now >= outbreak_next_sync) {
+                outbreak_next_sync = now + std::chrono::seconds(1);
+                const auto src = outbreak_host->snapshot();
+                OmegaServer::OutbreakSnapshot dst;
+                dst.running = src.running;
+                dst.registered_accounts = src.registered_accounts;
+                auto copy_mod = [](const umbrellanet::GameModuleSnapshot& in, OmegaServer::OutbreakModuleView& out) {
+                    out.module_id = in.module_id;
+                    out.enabled = in.enabled;
+                    out.online_players = in.online_players;
+                    out.open_rooms = in.open_rooms;
+                    out.active_matches = in.active_matches;
+                    auto reg_str = [](umbrellanet::ClientRegion r) -> const char* {
+                        return r == umbrellanet::ClientRegion::Pal   ? "PAL"
+                             : r == umbrellanet::ClientRegion::NtscJ ? "NTSC-J"
+                                                                     : "NTSC-U/C";
+                    };
+                    auto tr_str = [](umbrellanet::TransportKind t) -> const char* {
+                        return t == umbrellanet::TransportKind::SnapUdp ? "SNAP" : "KDDI";
+                    };
+                    auto copy_slots = [](const std::vector<umbrellanet::InventorySlotTelemetry>& src_items) {
+                        std::vector<OmegaServer::OutbreakInventorySlotView> dst_items;
+                        dst_items.reserve(src_items.size());
+                        for (const auto& s : src_items) {
+                            dst_items.push_back({s.slot_index, s.item_id, s.item_name, s.item_category,
+                                                 s.count, s.uses_observed, s.equipped, s.is_pack_slot});
+                        }
+                        return dst_items;
+                    };
+                    auto copy_telemetry = [&](const umbrellanet::LivePlayerTelemetry& t) {
+                        OmegaServer::OutbreakTelemetryView tv;
+                        tv.active = t.active;
+                        tv.slot_index = t.slot_index;
+                        tv.character_id = t.character_id;
+                        tv.costume = t.costume;
+                        tv.npc_model = t.npc_model;
+                        tv.character_name = t.character_name;
+                        tv.room_id = t.room_id;
+                        tv.room_name = t.room_name;
+                        tv.pos_x = t.pos_x;
+                        tv.pos_y = t.pos_y;
+                        tv.pos_z = t.pos_z;
+                        tv.hp = t.hp;
+                        tv.max_hp = t.max_hp;
+                        tv.status_flags = t.status_flags;
+                        tv.condition = t.condition;
+                        tv.bleeding = t.bleeding;
+                        tv.poisoned = t.poisoned;
+                        tv.dying = t.dying;
+                        tv.down = t.down;
+                        tv.dead = t.dead;
+                        tv.zombified = t.zombified;
+                        tv.virus_stage = t.virus_stage;
+                        tv.virus_min_pct = t.virus_min_pct;
+                        tv.virus_max_pct = t.virus_max_pct;
+                        tv.action = t.action;
+                        tv.hand_slot = t.hand_slot;
+                        tv.equipped_item_id = t.equipped_item_id;
+                        tv.equipped_weapon = t.equipped_weapon;
+                        tv.equipped_category = t.equipped_category;
+                        tv.equipped_ammo = t.equipped_ammo;
+                        tv.personal_item_id = t.personal_item_id;
+                        tv.personal_item_name = t.personal_item_name;
+                        tv.personal_item_icon = t.personal_item_icon;
+                        tv.personal_item_note = t.personal_item_note;
+                        tv.has_backpack = t.has_backpack;
+                        tv.items = copy_slots(t.items);
+                        tv.pack_items = copy_slots(t.pack_items);
+                        return tv;
+                    };
+                    auto copy_member = [&](const umbrellanet::RoomMemberSummary& m) {
+                        OmegaServer::OutbreakRoomMemberView mv;
+                        mv.user_id = m.user_id;
+                        mv.slot_index = m.slot_index;
+                        mv.username = m.username;
+                        mv.nickname = m.nickname;
+                        mv.region = reg_str(m.region);
+                        mv.transport = tr_str(m.transport);
+                        mv.character_id = m.character_id;
+                        mv.character_kind = m.character_kind;
+                        mv.is_host = m.is_host;
+                        mv.in_game_connected = m.in_game_connected;
+                        mv.disconnected = m.disconnected;
+                        mv.depart_reason = m.depart_reason;
+                        mv.departed_elapsed_s = m.departed_elapsed_s;
+                        mv.died_elapsed_s = m.died_elapsed_s;
+                        mv.telemetry = copy_telemetry(m.telemetry);
+                        return mv;
+                    };
+                    for (const auto& p : in.players) {
+                        OmegaServer::OutbreakPlayerView pv;
+                        pv.user_id = p.user_id;
+                        pv.username = p.username;
+                        pv.nickname = p.nickname;
+                        pv.jp_handle_id = p.jp_handle_id;
+                        pv.region = reg_str(p.region);
+                        pv.transport = tr_str(p.transport);
+                        pv.channel_oid = p.channel_oid;
+                        pv.room_oid = p.room_oid;
+                        pv.channel_name = p.channel_name;
+                        pv.room_name = p.room_name;
+                        pv.scenario_name = p.scenario_name;
+                        pv.peer_ip = p.peer_ip;
+                        pv.connected_s = p.connected_s;
+                        pv.in_game = p.in_game;
+                        pv.telemetry = copy_telemetry(p.telemetry);
+                        out.players.push_back(std::move(pv));
+                    }
+                    for (const auto& r : in.rooms) {
+                        OmegaServer::OutbreakRoomView rv;
+                        rv.room_oid = r.room_oid;
+                        rv.game_id = std::string(umbrellanet::game_module_id(r.game));
+                        rv.plaza_id = r.plaza_id;
+                        rv.area_id = r.area_id;
+                        rv.slot_id = r.slot_id;
+                        rv.name = r.name;
+                        rv.town_name = r.town_name;
+                        rv.area_name = r.area_name;
+                        rv.scenario_name = r.scenario_name;
+                        rv.host_region = reg_str(r.host_region);
+                        rv.host_name = r.host_name;
+                        rv.cur_players = r.cur_players;
+                        rv.launched_players = r.launched_players;
+                        rv.max_players = r.max_players;
+                        rv.scenario_id = r.scenario_id;
+                        rv.difficulty = r.difficulty;
+                        rv.has_password = r.has_password;
+                        rv.friendly_fire = r.friendly_fire;
+                        rv.nightmare = r.nightmare;
+                        rv.infinity = r.infinity;
+                        rv.in_game = r.in_game;
+                        rv.age_s = r.age_s;
+                        rv.wait_limit_s = r.wait_limit_s;
+                        rv.match_elapsed_s = r.match_elapsed_s;
+                        for (const auto& m : r.members) rv.members.push_back(copy_member(m));
+                        for (const auto& dm : r.departed_members) rv.departed_members.push_back(copy_member(dm));
+                        out.rooms.push_back(std::move(rv));
+                    }
+                };
+                copy_mod(src.reobf1, dst.reobf1);
+                copy_mod(src.reobf2, dst.reobf2);
+                server.set_outbreak_snapshot(std::move(dst));
+            }
+#endif
             const auto spent = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tick_start).count());
             server.note_tick(spent > tcp.last_wait_us() ? spent - tcp.last_wait_us() : 0, frames_this_tick);
         }
         const bool restart = ending == OmegaServer::Lifecycle::Restart;
         const std::string reason = server.stop_reason();
+#ifdef OPENMEDIUS_UMBRELLANET
+        if (outbreak_host) outbreak_host->stop();
+#endif
         update_player_data([&] {
             server.shutdown_sessions(std::string(restart ? "The server is restarting now" : "The server is shutting down now") +
                                      (reason.empty() ? "." : ": " + reason));

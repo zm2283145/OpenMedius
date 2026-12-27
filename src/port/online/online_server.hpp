@@ -103,9 +103,36 @@ struct ServerConfig {
     int relay_packet_rate = 200;
     int relay_byte_rate = 256 * 1024;
     std::uint64_t relay_idle = 60;
+    // Server-side transparent UDP relay for original PS2 / PCSX2 (SCE-RT rt_p2p / rt_udp) matches with CGNAT peers:
+    // "experimental" (default: active only in SFOS Region 7 EXPERIMENTAL), "auto" (all regions when CGNAT detected),
+    // "always", or "off".
+    std::string p2p_relay_mode = "experimental";
+    std::uint16_t p2p_relay_udp_base = 0;
     // Checkpoint 132on2g (online_social.hpp): the chat filter's default (TextFilter / ChatMessage); a port client can
     // turn it off for itself (ext::ChatFilter); an original session always gets this.
     bool chat_filter = true;
+    // UmbrellaNet (Resident Evil Outbreak F1/F2) ports, TLS, persistence & MOTDs
+    std::uint16_t umbrellanet_http_port = 8085;
+    std::uint16_t umbrellanet_https_port = 0;  // >0 enables built-in SSL 3.0 / TLS 1.0-1.2 listener
+    std::string umbrellanet_tls_cert;
+    std::string umbrellanet_tls_key;
+    std::string umbrellanet_state_file = "umbrellanet_state.json";
+    std::string umbrellanet_rankings_file = "umbrellanet_rankings.json";
+    std::string umbrellanet_f1_patch_file;
+    std::string umbrellanet_admin_token;
+    bool umbrellanet_verbose_wire_log = false;
+    std::uint16_t umbrellanet_app01_port = 10127;
+    std::uint16_t umbrellanet_snap_port = 9090;
+    std::uint16_t umbrellanet_f1_lbs_port = 8300;
+    std::uint16_t umbrellanet_f1_gs_port = 8690;
+    std::uint16_t umbrellanet_f2_lbs_port = 8200;
+    std::uint16_t umbrellanet_f2_gs_port = 8590;
+    std::string outbreak_f1_motd =
+        "<BODY><LF=1><SIZE=3><COLOR=3><CENTER>UmbrellaNet - Resident Evil Outbreak<BR>"
+        "<SIZE=2><COLOR=2>US SNAP & JP Cross-Region Server Online.<END>";
+    std::string outbreak_f2_motd =
+        "<BODY><LF=1><SIZE=3><COLOR=3><CENTER>UmbrellaNet - Outbreak File #2<BR>"
+        "<SIZE=2><COLOR=2>US / PAL SNAP & JP Cross-Region Server Online.<END>";
     std::string discord_webhook_url;  // legacy config key for the Omega Strain match webhook
     struct DiscordCardField {
         std::string id;
@@ -129,9 +156,10 @@ struct ServerConfig {
         std::string image_us = "https://images-ext-1.discordapp.net/external/-0jKlpw2qUpF8Yj4Q3j9h8bPPeFb9NFC5SchRZu4XjU/https/i.imgur.com/SMpqpLz.jpeg?format=webp&width=724&height=1024";
         std::string image_pal = "https://images-ext-1.discordapp.net/external/VO-eds_0mOuJSI48ONG8VATHmPB4QqbcNvA7VAPobfs/https/i.imgur.com/poniM5R.jpeg?format=webp&width=724&height=1024";
         std::string image_jp = "https://images-ext-1.discordapp.net/external/-0jKlpw2qUpF8Yj4Q3j9h8bPPeFb9NFC5SchRZu4XjU/https/i.imgur.com/SMpqpLz.jpeg?format=webp&width=724&height=1024";
-        std::string logo_url;  // top-right game logo (empty uses built-in SFOS logo attachment)
+        std::string logo_url;  // top-right game logo for modules that support it
         bool show_title_region = true;
         bool show_title_status_prefix = true;
+        bool always_green_border = false;
         bool show_mission_subtitle = true;
         bool show_top_logo = true;
         std::string mission_subtitle_prefix = "Mission: ";
@@ -148,14 +176,14 @@ struct ServerConfig {
         std::string section_order = "title,subtitle,fields";
         std::string status_open = "\xF0\x9F\x91\xA5 Open to join";
         std::string status_full = "\xF0\x9F\x9A\xAB Full";
-        std::string status_in_progress = "\xF0\x9F\x8E\xAE In Progress";
+        std::string status_in_progress = "\xF0\x9F\x8E\xAE Playing";
         std::string status_ended = "\xF0\x9F\x8F\x81 Ended";
         std::string rank_separator = " - ";
         std::string host_prefix = "Host: ";
         bool player_show_codename = true;      // Cobra / Python / Viper / Dragon slot prefix (on by default)
         bool player_show_host_prefix = false;  // optional Host: prefix toggle
         bool player_show_cell = false;
-        bool player_show_rank = true;
+        bool player_show_rank = false;
         bool player_show_full_rank = false;
         bool player_show_platform = false;  // off by default; can be enabled with custom/uploaded icons
         bool player_show_kd = false;
@@ -213,12 +241,24 @@ struct ServerConfig {
     };
     std::vector<GameModuleConfig> game_modules = default_game_modules();
     std::set<std::int32_t> disabled_sfos_regions;
+    // Per-region SFOS server-delivered game fixes (region_id 1..7 -> set of fix IDs:
+    // "tokyo_hazmat", "carthage3_swat", "ukraine_ivankov"). Enabled by default in Region 7 (EXPERIMENTAL).
+    std::map<std::int32_t, std::set<std::string>> sfos_region_fixes = default_sfos_region_fixes();
+    static std::map<std::int32_t, std::set<std::string>> default_sfos_region_fixes();
+    // Per-region SFOS worker TCP ports (region_id 1..8 -> worker original_port, e.g. 7:10078).
+    // When a region maps to a worker port != original_port, AccountLoginResponse and MgclAuthenticationResponse
+    // hand the client's ConnectInfo off to that worker process and persist session state in handoff_path.
+    std::map<std::int32_t, std::uint16_t> sfos_region_ports;
+    std::string handoff_path = "omega_handoff.txt";
+    std::string sfos_funtuna_elf_path = "FunTuna-Fork_Installer.ELF";
     static std::vector<GameModuleConfig> default_game_modules();
 };
 
 bool valid_discord_webhook_url(std::string_view url);
 std::vector<std::string> parse_discord_webhook_list(std::string_view text);
 std::string join_discord_webhook_list(const std::vector<std::string>& urls);
+std::string discord_dns_content(std::string_view public_ip, bool is_uya);
+std::string discord_sfos_image_payload(std::string_view dns_content, std::string_view bot_name, bool edit);
 std::string_view default_discord_logo_data_uri();
 std::string_view default_discord_field_label(std::string_view id);
 std::string_view default_module_discord_field_label(std::string_view game_id, std::string_view id);
@@ -253,6 +293,7 @@ static constexpr std::int32_t kLocationUsaCheats = 4;
 static constexpr std::int32_t kLocationEuropeCheats = 5;
 static constexpr std::int32_t kLocationAsiaCheats = 6;
 static constexpr std::int32_t kLocationExperimental = 7;
+static constexpr std::int32_t kLocationFuntuna = 8;
 
 struct ServerGame {
     std::uint32_t world_id = 0;
@@ -284,6 +325,8 @@ struct ServerGame {
     // entry and the last one received in the game (AccountUpdateStats / PlayerReport), becomes the game's result
     // when it closes; the host's last WorldReport.
     std::uint64_t created = 0;
+    std::uint64_t mission_started_at = 0;
+    mutable std::uint64_t discord_runtime_updated_at = 0;
     bool reported = false;  // a PlayerReport or WorldReport arrived (the game was played; a result is kept)
     std::map<std::uint32_t, GameResultPlayer> results;
     std::optional<WorldReportFields> world_report;
@@ -295,6 +338,8 @@ struct ServerGame {
     std::vector<std::uint8_t> game_stats;
     std::string host_internal_ip;
     std::uint16_t host_internal_port = 0;
+    bool host_cgnat = false;
+    bool p2p_relayed = false;
     std::array<std::uint8_t, 0x40> host_rsa_key{};
     struct ChatLine {
         std::uint64_t when = 0;
@@ -367,8 +412,14 @@ public:
     static constexpr std::int32_t kLocationEuropeCheats = 5;
     static constexpr std::int32_t kLocationAsiaCheats = 6;
     static constexpr std::int32_t kLocationExperimental = 7;
+    static constexpr std::int32_t kLocationFuntuna = 8;
     static const char* location_name(std::int32_t location_id);
     bool sfos_region_enabled(std::int32_t location_id) const;
+    bool sfos_region_fix_enabled(std::int32_t location_id, std::string_view fix_id) const;
+    std::set<std::string> sfos_region_fixes_for(std::int32_t location_id) const;
+    std::string set_sfos_region_fix(std::int32_t location_id, std::string_view fix_id, bool enabled, std::string_view who);
+    std::uint16_t sfos_region_worker_port(std::int32_t location_id) const;
+    std::pair<std::size_t, std::size_t> sfos_region_worker_counts(std::int32_t location_id) const;
     std::string manage_sfos_region(std::int32_t location_id, std::string_view op, std::string_view who);
 
     using SendFn = std::function<void(std::uint32_t conn, std::vector<std::uint8_t> frame)>;
@@ -457,6 +508,149 @@ public:
     std::string build_uya_discord_game_payload(const UyaMatchState& g, bool ended, std::uint64_t duration_seconds = 0,
                                                std::string_view end_reason = {}, bool is_test = false) const;
     void sync_uya_discord_games(const std::vector<UyaMatchState>& live_games);
+
+    // Live UmbrellaNet (Resident Evil Outbreak File #1 & File #2) snapshot mirrored into OpenMedius for
+    // the Admin Portal, Player Portal, and Discord webhook notifications:
+    struct OutbreakInventorySlotView {
+        std::uint8_t slot_index = 0;
+        std::int32_t item_id = -1;
+        std::string item_name;
+        std::string item_category = "empty";
+        std::int16_t count = -1;
+        std::int16_t uses_observed = 0;
+        bool equipped = false;
+        bool is_pack_slot = false;
+        bool operator==(const OutbreakInventorySlotView&) const = default;
+    };
+    struct OutbreakTelemetryView {
+        bool active = false;
+        std::uint8_t slot_index = 0;
+        std::int16_t character_id = -1;
+        std::uint8_t costume = 0;
+        std::uint8_t npc_model = 0;
+        std::string character_name;
+        std::uint16_t room_id = 0;
+        std::string room_name = "Waiting Room";
+        float pos_x = 0.0f;
+        float pos_y = 0.0f;
+        float pos_z = 0.0f;
+        std::int16_t hp = 0;
+        std::int16_t max_hp = 0;
+        std::uint32_t status_flags = 0;
+        std::string condition = "Unknown";
+        bool bleeding = false;
+        bool poisoned = false;
+        bool dying = false;
+        bool down = false;
+        bool dead = false;
+        bool zombified = false;
+        std::uint8_t virus_stage = 0;
+        std::uint8_t virus_min_pct = 0;
+        std::uint8_t virus_max_pct = 49;
+        std::uint8_t action = 0;
+        std::uint8_t hand_slot = 0;
+        std::int32_t equipped_item_id = -1;
+        std::string equipped_weapon = "Unarmed";
+        std::string equipped_category = "unarmed";
+        std::int16_t equipped_ammo = -1;
+        std::int32_t personal_item_id = -1;
+        std::string personal_item_name;
+        std::string personal_item_icon = "personal_none";
+        std::string personal_item_note;
+        bool has_backpack = false;
+        std::vector<OutbreakInventorySlotView> items;
+        std::vector<OutbreakInventorySlotView> pack_items;
+        bool operator==(const OutbreakTelemetryView&) const = default;
+    };
+    struct OutbreakPlayerView {
+        std::uint32_t user_id = 0;
+        std::string username;
+        std::string nickname;
+        std::string jp_handle_id;
+        std::string region;
+        std::string transport;
+        std::uint32_t channel_oid = 0;
+        std::uint32_t room_oid = 0;
+        std::string channel_name;
+        std::string room_name;
+        std::string scenario_name;
+        std::uint32_t peer_ip = 0;
+        std::uint64_t connected_s = 0;
+        bool in_game = false;
+        OutbreakTelemetryView telemetry;
+    };
+    struct OutbreakRoomMemberView {
+        std::uint32_t user_id = 0;
+        std::uint8_t slot_index = 0;
+        std::string username;
+        std::string nickname;
+        std::string region;
+        std::string transport;
+        std::int16_t character_id = -1;
+        std::int16_t character_kind = 0;
+        bool is_host = false;
+        bool in_game_connected = false;
+        bool disconnected = false;
+        std::string depart_reason;
+        std::uint64_t departed_elapsed_s = 0;
+        std::uint64_t died_elapsed_s = 0;
+        OutbreakTelemetryView telemetry;
+        bool operator==(const OutbreakRoomMemberView&) const = default;
+    };
+    struct OutbreakRoomView {
+        std::uint32_t room_oid = 0;
+        std::string game_id;  // "reobf1" or "reobf2"
+        std::uint16_t plaza_id = 0;
+        std::uint16_t area_id = 0;
+        std::uint16_t slot_id = 0;
+        std::string name;
+        std::string town_name;
+        std::string area_name;
+        std::string scenario_name;
+        std::string host_region;
+        std::string host_name;
+        std::uint32_t cur_players = 0;
+        std::uint32_t launched_players = 0;
+        std::uint32_t max_players = 4;
+        std::uint16_t scenario_id = 0;
+        std::uint8_t difficulty = 0;
+        bool has_password = false;
+        bool friendly_fire = false;
+        bool nightmare = false;
+        bool infinity = false;
+        bool in_game = false;
+        std::uint64_t age_s = 0;
+        std::uint64_t wait_limit_s = 1800;
+        std::uint64_t match_elapsed_s = 0;
+        std::vector<OutbreakRoomMemberView> members;
+        std::vector<OutbreakRoomMemberView> departed_members;
+    };
+    std::string build_outbreak_discord_game_payload(std::string_view game_id, const OutbreakRoomView& g, bool ended,
+                                                    std::uint64_t duration_seconds = 0,
+                                                    std::string_view end_reason = {}, bool is_test = false) const;
+    struct OutbreakModuleView {
+        std::string module_id;
+        bool enabled = false;
+        std::size_t online_players = 0;
+        std::size_t open_rooms = 0;
+        std::size_t active_matches = 0;
+        std::vector<OutbreakPlayerView> players;
+        std::vector<OutbreakRoomView> rooms;
+    };
+    struct OutbreakSnapshot {
+        bool running = false;
+        std::size_t registered_accounts = 0;
+        OutbreakModuleView reobf1{"reobf1", false, 0, 0, 0, {}, {}};
+        OutbreakModuleView reobf2{"reobf2", false, 0, 0, 0, {}, {}};
+    };
+    void set_outbreak_snapshot(OutbreakSnapshot snap) { outbreak_snapshot_ = std::move(snap); }
+    const OutbreakSnapshot& outbreak_snapshot() const { return outbreak_snapshot_; }
+
+    using OutbreakMotdHook = std::function<void(std::string_view f1_motd, std::string_view f2_motd)>;
+    void set_outbreak_motd_hook(OutbreakMotdHook hook) { outbreak_motd_hook_ = std::move(hook); }
+    bool set_outbreak_motd(std::string_view game_id, std::string_view motd);
+    bool register_or_verify_outbreak_account(std::string_view name, std::string_view password, bool is_register);
+
     bool set_account_staff_role(std::string_view name, std::string_view role, std::string_view game,
                                 std::string_view who, std::string& error);
     ServerConfig::GameModuleConfig* find_game_module_mutable(std::string_view game_id);
@@ -522,6 +716,14 @@ public:
     void set_relay(RelayCore* relay, std::uint16_t udp_port);
     std::uint32_t world_of(std::uint32_t conn) const;
     RelayLimits relay_limits() const;
+
+    // Transparent server-side CGNAT UDP relay for original PS2 / PCSX2 (SCE-RT rt_p2p / rt_udp) matches:
+    void on_nat_probe(std::uint32_t ip, std::uint16_t port);
+    void set_p2p_relay_bind_ip(std::uint32_t bind_ip) { p2p_relay_.set_bind_ip(bind_ip); }
+    std::size_t poll_p2p_relay() { return p2p_relay_.poll(); }
+    const P2pMatchRelay& p2p_relay() const { return p2p_relay_; }
+    P2pMatchRelay& p2p_relay() { return p2p_relay_; }
+    bool is_account_cgnat(std::uint32_t account_id) const { return cgnat_accounts_.contains(account_id); }
 
     // Checkpoint 132on2g: the contacts, invitations and recent players (saved at each change when it has a file), and
     // the chat filter's word list.
@@ -630,6 +832,9 @@ private:
         std::uint8_t hud_slot = 0;                      // rotating cInfoBar slot 0..7
         bool hw_probed = false;
         bool hw_dcache_coherent = false;
+        std::uint32_t applied_fixes_mask = 0;
+        std::uint32_t loaded_caves_mask = 0;
+        std::uint32_t chat_kbd_init_world = 0;
         Platform platform() const { return kind == ClientKind::Original ? Platform::Ps2 : hello.platform; }
         bool has(std::uint32_t c) const { return kind == ClientKind::Port && helloed && (hello.caps & c) == c; }
     };
@@ -644,6 +849,11 @@ private:
     void push_ps2_chat_overlay(Conn& c, std::int32_t app_id,
                                const std::vector<ServerGame::OverlayLine>& lines);
     void send_ps2_hardware_probe(Conn& c);
+    void send_memory_poke_u32(std::uint32_t conn_id, std::uint32_t addr, std::uint32_t val, bool also_uncached = false);
+    void send_memory_poke_words(std::uint32_t conn_id, std::uint32_t base_addr, std::span<const std::uint32_t> words);
+    void send_memory_poke_bytes(std::uint32_t conn_id, std::uint32_t base_addr, std::span<const std::uint8_t> bytes);
+    bool stream_ps2_elf_and_exec(Conn& c, std::span<const std::uint8_t> req);
+    void apply_sfos_region_fixes(Conn& c, bool force_hooks = false);
     void log(const std::string& line);
     std::vector<std::uint8_t> response(std::span<const std::uint8_t> request, std::size_t size) const;
     void save_policy();
@@ -811,6 +1021,8 @@ private:
 
     AccountStore& accounts_;
     ServerConfig config_;
+    OutbreakSnapshot outbreak_snapshot_;
+    OutbreakMotdHook outbreak_motd_hook_;
     SendFn send_;
     CloseFn close_;
     LogFn log_;
@@ -825,8 +1037,37 @@ private:
         bool banned_login = false;
         std::uint64_t ban_until = 0;
         std::string ban_reason;
+        std::int32_t app_id = 0;
     };
     std::map<std::string, Resumable> resumable_;
+    struct HandoffLogin {
+        std::uint32_t account = 0;
+        std::int32_t location_id = 0;
+        std::int32_t app_id = 0;
+        std::uint64_t until = 0;
+        bool banned_login = false;
+        std::uint64_t ban_until = 0;
+        std::string hw_os;
+        std::string ban_reason;
+        std::uint32_t channel_id = 0;
+        std::string channel_name;
+    };
+    struct HandoffMgcl {
+        std::int32_t location = 0;
+        std::int32_t app_id = 0;
+        std::uint16_t host_port = 0;
+        std::uint64_t until = 0;
+        std::string host_addr;
+    };
+    std::map<std::string, HandoffLogin> handoff_logins_;
+    std::map<std::string, HandoffMgcl> handoff_mgcl_;
+    std::set<std::string> consumed_handoffs_;
+    void save_handoff_login(const Conn& c);
+    void save_handoff_mgcl(std::string_view key, const MgclSession& s);
+    void write_handoff_file(std::uint64_t now);
+    void load_handoff_sessions(std::uint64_t now);
+    void sync_worker_region_state(std::uint64_t now);
+    std::uint64_t worker_state_synced_at_ = 0;
     bool resume_original(Conn& c, std::span<const std::uint8_t> body, std::size_t key_offset = kSessionKeyOffset);
     std::map<std::uint32_t, ServerGame> games_;
     std::uint32_t next_world_ = 1;
@@ -838,6 +1079,8 @@ private:
     std::map<std::uint32_t, std::int32_t> account_location_;
     std::map<std::uint32_t, LobbyWorldFilter> account_lobby_filter_;
     std::map<std::uint32_t, std::string> account_hw_os_;
+    std::map<std::uint32_t, std::uint32_t> account_sfos_fixes_mask_;
+    std::map<std::uint32_t, std::uint32_t> account_sfos_caves_mask_;
     std::uint32_t next_channel_ = 1;
     static constexpr std::size_t kMaxChannels = 512;
     std::uint32_t channel_of(const Conn& c) const;
@@ -897,12 +1140,29 @@ private:
     std::map<std::uint32_t, UyaMatchState> uya_tracked_games_;
     std::uint64_t uya_discord_polled_at_ = 0;
     void poll_uya_discord_games(std::uint64_t now);
+    std::map<std::uint32_t, OutbreakRoomView> outbreak_tracked_rooms_;
+    std::map<std::uint32_t, std::uint64_t> outbreak_discord_last_push_;
+    std::uint64_t outbreak_discord_polled_at_ = 0;
+    void poll_outbreak_discord_games(std::uint64_t now);
+    void poll_sfos_discord_runtime(std::uint64_t now);
     HashRunner hash_runner_;
     std::size_t hash_pending_ = 0;
     std::uint64_t hash_jobs_ = 0;
     RelayCore* relay_ = nullptr;
     std::uint16_t relay_port_ = 0;
     std::uint64_t relay_now_ms() const;
+    struct NatObservation {
+        std::uint16_t first_port = 0;
+        std::uint16_t last_port = 0;
+        std::uint64_t updated_at = 0;
+        bool port_rotated = false;
+    };
+    std::map<std::uint32_t, NatObservation> nat_observations_;
+    std::map<std::uint32_t, std::uint64_t> last_p2p_join_at_;
+    std::set<std::uint32_t> cgnat_accounts_;
+    P2pMatchRelay p2p_relay_;
+    bool detect_cgnat(std::uint32_t peer_ip, std::uint32_t account_id, std::string_view req_ext_ip,
+                      std::uint16_t req_ext_port, std::string_view req_int_ip, std::uint16_t req_int_port);
     std::uint64_t started_at_ = 0;  // 132on2f: clock_() at construction (the `status` command's uptime)
     std::string status_text(std::uint64_t now) const;
     SocialStore social_;

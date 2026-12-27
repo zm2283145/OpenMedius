@@ -43,6 +43,15 @@ set(OPENMEDIUS_ONLINE_SOURCES
 add_library(omega_online STATIC ${OPENMEDIUS_ONLINE_SOURCES})
 target_include_directories(omega_online PUBLIC src/port/online src/games)
 
+set(UMBRELLANET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../UmbrellaNet" CACHE PATH "Path to UmbrellaNet checkout")
+if(EXISTS "${UMBRELLANET_DIR}/CMakeLists.txt")
+    set(UMBRELLANET_BUILD_STANDALONE OFF CACHE BOOL "" FORCE)
+    set(UMBRELLANET_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${UMBRELLANET_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/umbrellanet")
+    target_link_libraries(omega_online PUBLIC umbrellanet)
+    target_compile_definitions(omega_online PUBLIC OPENMEDIUS_UMBRELLANET=1)
+endif()
+
 if(OPENMEDIUS_POSTGRES)
     find_package(PostgreSQL REQUIRED)
     target_compile_definitions(omega_online PRIVATE OPENMEDIUS_POSTGRES=1)

@@ -119,6 +119,26 @@ form.row input[type=text]{flex:1 1 220px}
 .dc-free-item{box-shadow:0 2px 8px rgba(0,0,0,.35);border-color:rgba(88,101,242,.45)!important;background:rgba(43,45,49,.92)!important}
 .dc-embed-foot{color:#949ba4;font-size:11px;margin-top:8px;padding-top:4px}
 .dc-inl-ico{width:15px;height:15px;vertical-align:-2px;margin-right:4px;border-radius:2px;object-fit:contain}
+.dc-discord-chat:has(.dc-sfos){background:#29292d;color:#efeff1}
+.dc-dns{margin:0 0 8px 46px;max-width:660px;font-size:16px;user-select:text}
+.dc-dns-block{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:4px;padding:6px 10px;border-radius:5px;background:#282939}
+.dc-dns-block code{font-size:15px;user-select:all}
+.dc-sfos{background:#000000;width:660px;padding:12px 16px 12px 14px}
+.dc-sfos .dc-embed-title,.dc-sfos .dc-pf-name{color:#fbfbfb}
+.dc-sfos .dc-embed-desc,.dc-sfos .dc-pf-val,.dc-sfos .dc-embed-foot{color:#efeff1}
+.dc-sfos .dc-embed-body{gap:16px}
+.dc-sfos #dcPrevTopTitle{display:flex;flex-direction:column;gap:6px}
+.dc-sfos #dcPrevTopTitle:not(:empty){margin-bottom:8px}
+.dc-sfos .dc-psec,.dc-sfos .dc-pfield{padding:0;border:0;background:transparent}
+.dc-sfos .dc-psec:hover,.dc-sfos .dc-pfield:hover{outline:1px dashed #ffffff50}
+.dc-sfos .dc-pf-tools{position:absolute;right:0;top:0;pointer-events:none}
+.dc-sfos .dc-pfield:hover .dc-pf-tools{pointer-events:auto}
+.dc-sfos .dc-embed-title{font-size:20px;line-height:28px;white-space:normal}
+.dc-sfos .dc-embed-desc,.dc-sfos .dc-pf-val{font-size:17px;line-height:24px}
+.dc-sfos .dc-pf-name{font-size:17px;line-height:21px}
+.dc-sfos .dc-inl-ico{width:auto;max-width:48px;height:24px;vertical-align:-6px;border-radius:0}
+.dc-sfos .dc-free-item{background:#000000!important}
+.dc-sfos #dcPrevThumbWrap{padding-top:4px}
 :root{color-scheme:dark;--bg:#0a101a;--panel:#121d2a;--ink:#edf4fc;--mute:#a9b9cb;--line:#2d4156;--accent:#85c9ff;--warn:#f4cf82;--bad:#ff9e99;--ok:#9ae4bb;--chip:#1b2c40}
 body{background:radial-gradient(ellipse at 75% 0,#19324d,transparent 42rem),var(--bg)}
 header{padding:18px max(20px,calc((100vw - 1240px)/2));background:#101926}
@@ -139,7 +159,7 @@ button{padding:6px 11px}button.primary{color:#091929}button:disabled{opacity:.55
 .module-open .module-metrics{margin:12px 0 8px;font-variant-numeric:tabular-nums}
 .module-tabs{margin-top:14px}.module-actions{display:flex;flex-wrap:wrap;gap:8px}
 #login section{padding:24px}#login form{display:grid;gap:12px}#login input{width:100%}
-@media(max-width:520px){main{padding:14px 12px 32px}header,.control-hero{padding:16px}.dc-embed{margin-left:0}.dc-grid2{grid-template-columns:1fr}}
+@media(max-width:520px){main{padding:14px 12px 32px}header,.control-hero{padding:16px}.dc-embed,.dc-dns{margin-left:0}.dc-grid2{grid-template-columns:1fr}}
 </style>
 </head>
 )HTML";
@@ -202,8 +222,25 @@ constexpr const char* kBody = R"HTML(<body>
   <section id="nativeModuleSettings" class="hidden"><h2>Module configuration</h2><div id="moduleConfig"></div></section>
   <section id="secSfosRegions" class="hidden">
     <h2>SFOS Server Regions &amp; Experimental Sandbox</h2>
-    <p class="mute">Enable or disable individual SFOS regions in the in-game Region Select list, or restart/shut down a single region (such as <b>EXPERIMENTAL</b> for testing server-side memory patches like Ukraine Ivankov / Hazmat fixes) without interrupting players in other regions.</p>
+    <p class="mute">Enable or disable individual SFOS regions in the in-game Region Select list, or restart/shut down a single region without interrupting players in other regions. Click <b>Manage Fixes…</b> on any region to open the Server Game Fixes window.</p>
     <div class="scroll"><table id="sfosRegionsTable"></table></div>
+    <div id="sfosFixesModal" class="hidden" style="position:fixed;inset:0;background:rgba(0,0,0,0.72);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px">
+      <div style="background:var(--panel,#161b22);border:1px solid var(--line,#30363d);border-radius:10px;max-width:720px;width:100%;max-height:86vh;display:flex;flex-direction:column;box-shadow:0 16px 48px rgba(0,0,0,0.6)">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid var(--line,#30363d)">
+          <div>
+            <h3 id="sfosFixesModalTitle" style="margin:0;font-size:16px">Server Game Fixes</h3>
+            <div class="mute" style="font-size:12px;margin-top:3px">Automatically matched to each player's disc build (NTSC-U/C, PAL, NTSC-J/KR), role (Host vs. Client), and active mission.</div>
+          </div>
+          <button type="button" id="sfosFixesModalClose">Close ✕</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;padding:10px 18px;border-bottom:1px solid var(--line,#30363d)">
+          <input type="search" id="sfosFixesFilter" placeholder="Filter fixes by name, mission, or category…" style="flex:1;margin:0">
+          <button type="button" id="sfosFixesEnableAll" class="primary">Enable All</button>
+          <button type="button" id="sfosFixesDisableAll" class="danger">Disable All</button>
+        </div>
+        <div id="sfosFixesModalList" style="padding:14px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:10px"></div>
+      </div>
+    </div>
   </section>
   <section id="secPolicy" class="hidden"><h2>Omega Strain policies <span class="mute" id="policyVersion"></span></h2>
     <form id="fUsage"><label>EULA / Terms of Use<textarea id="usageEdit" maxlength="8192"></textarea></label><button type="submit">Save EULA</button></form>
@@ -262,17 +299,18 @@ constexpr const char* kBodyDiscord = R"HTML(
           <div class="dc-checks">
             <label><input type="checkbox" id="dcShowTitleRegion" checked> Show Game Region next to Title</label>
             <label><input type="checkbox" id="dcShowTitlePrefix"> Show Status Prefix in Title</label>
+            <label title="By default the border is green for open, amber for full or in progress, and gray for ended."><input type="checkbox" id="dcAlwaysGreenBorder"> Keep Left Border Green</label>
             <label><input type="checkbox" id="dcShowMissionSub" checked> <span id="dcLblMissionSub">Show Mission under Game Name</span></label>
             <label><input type="checkbox" id="dcShowTopLogo" checked> Show Top-Right Game Logo</label>
             <label><input type="checkbox" id="dcShowTimestamp" checked> Show Timestamp Footer</label>
-            <label><input type="checkbox" id="dcShowRuntimeEnd" checked> <span id="dcLblRuntimeEnd">Show Session Time when Mission Ends</span></label>
+            <label><input type="checkbox" id="dcShowRuntimeEnd" checked> <span id="dcLblRuntimeEnd">Show Session Duration when Mission Ends</span></label>
           </div>
           <div class="dc-grid2">
             <label>Webhook Bot Username (empty = Server Name)<input type="text" id="dcBotUser" maxlength="80" placeholder="Omega Server"></label>
-            <label>Logo &amp; Cover Art Placement<select id="dcThumbMode"><option value="right_bottom">Right Side: Logo Top + Game Art Bottom-Right</option><option value="right_both">Right Side: Logo Top + Game Art Middle-Right</option><option value="right">Right Side: Game Art Only (Top-Right)</option><option value="logo_only">Right Side: Logo Only (Top-Right)</option><option value="logo_top_cover_bottom">Top-Right Logo + Bottom-Left Game Art</option><option value="bottom">Bottom Large Cover Art</option><option value="none">Hidden</option></select></label>
+            <label><span id="dcLblThumbMode">Cover Art Placement</span><select id="dcThumbMode"></select></label>
             <label><span id="dcLblMissionPrefix">Mission Line Prefix (no space before colon, 1 after)</span><input type="text" id="dcMissionPrefix" maxlength="64" value="Mission: "></label>
             <label>Section Order (or drag in preview)<select id="dcSectionOrder"><option value="title,subtitle,fields">Game Title -> Mission -> Fields</option><option value="subtitle,title,fields">Mission -> Game Title -> Fields</option><option value="title,fields,subtitle">Game Title -> Fields -> Mission</option><option value="fields,title,subtitle">Fields -> Game Title -> Mission</option></select></label>
-            <label style="grid-column:1/-1">Top-Right Game Logo (URL or Upload Image)<span class="row" style="gap:4px;margin-top:2px"><input type="text" id="dcLogoUrl" maxlength="12288" placeholder="Built-in SFOS Logo (paste URL or click Upload)" style="flex:1"><button type="button" id="dcLogoUpBtn">Upload</button><button type="button" id="dcLogoClrBtn">Default</button><input type="file" id="dcLogoFile" accept="image/*" class="hidden"></span></label>
+            <label style="grid-column:1/-1">Top-Right Game Logo (URL or Upload Image)<span class="row" style="gap:4px;margin-top:2px"><input type="text" id="dcLogoUrl" maxlength="12288" placeholder="Paste logo URL or click Upload" style="flex:1"><button type="button" id="dcLogoUpBtn">Upload</button><button type="button" id="dcLogoClrBtn">Default</button><input type="file" id="dcLogoFile" accept="image/*" class="hidden"></span></label>
             <label>NTSC-U/C Game Title<input type="text" id="dcTitleUs" maxlength="120"></label>
             <label>NTSC-U/C Cover Image (URL or Upload)<span class="row" style="gap:4px;margin-top:2px"><input type="text" id="dcImageUs" maxlength="12288" placeholder="Cover image URL for NTSC-U/C" style="flex:1"><button type="button" id="dcImgUsUpBtn">Upload</button><input type="file" id="dcImgUsFile" accept="image/*" class="hidden"></span></label>
             <label>PAL Game Title<input type="text" id="dcTitlePal" maxlength="120"></label>
@@ -287,7 +325,7 @@ constexpr const char* kBodyDiscord = R"HTML(
             <div class="dc-grid2">
               <label><span id="dcLblStatusOpen">Open to Join (in Loadout)</span><input type="text" id="dcStatusOpen" maxlength="80"></label>
               <label><span id="dcLblStatusFull">Full (in Loadout, not started)</span><input type="text" id="dcStatusFull" maxlength="80"></label>
-              <label><span id="dcLblStatusProg">In Progress (Mission started)</span><input type="text" id="dcStatusProg" maxlength="80"></label>
+              <label><span id="dcLblStatusProg">Playing (Mission started)</span><input type="text" id="dcStatusProg" maxlength="80"></label>
               <label><span id="dcLblStatusEnded">Mission Ended</span><input type="text" id="dcStatusEnded" maxlength="80"></label>
             </div>
           </div>
@@ -329,28 +367,29 @@ constexpr const char* kBodyDiscord = R"HTML(
         <div class="dc-box">
           <h3><span>Live Discord Card Preview</span><span id="dcDirtyBadge" class="chip">Saved</span></h3>
           <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
-            <label class="dc-lbl">Preview State<select id="dcPrevState"><option value="open">Open to join (1/4 Loadout)</option><option value="full">Full (4/4 Loadout)</option><option value="progress">In Progress (3/4 Active)</option><option value="ended">Mission Ended</option></select></label>
+            <label class="dc-lbl">Preview State<select id="dcPrevState"><option value="open">Open to join (1/4 Loadout)</option><option value="full">Full (4/4 Loadout)</option><option value="progress">Playing (3/4 Active)</option><option value="ended">Mission Ended</option></select></label>
             <label class="dc-lbl">Game Version<select id="dcPrevRegion"><option value="us">NTSC-U/C</option><option value="pal">PAL</option><option value="jp">NTSC-J</option></select></label>
             <label class="dc-lbl"><span id="dcLblPrevMission">Mission</span><select id="dcPrevMission"><option value="0">Carthage 1</option><option value="1">Carthage 2</option><option value="2">Carthage 3</option><option value="3">Belarus 1</option><option value="4">Belarus 2</option><option value="10">Kyrgyzstan</option><option value="11">Yemen 1</option><option value="5">Yemen 2</option><option value="12">Minsk</option><option value="13">Chechnya</option><option value="14">Lorelei</option><option value="6">Tokyo</option><option value="7">Myanmar</option><option value="15">Zurich</option><option value="16">Montenegro</option><option value="8">Ukraine</option><option value="9">Italy</option><option value="17">Training Center</option></select></label>
             <label class="dc-lbl"><span id="dcLblPrevFilter">Join Filter</span><select id="dcPrevFilter"><option value="0">None</option><option value="1">Contacts Only</option><option value="2">Cell Only (shows Agency Cell)</option></select></label>
           </div>
           <div class="row" style="margin-bottom:6px;flex-wrap:wrap;gap:10px;padding:6px 8px;background:var(--chip);border-radius:5px;border:1px solid var(--line)">
             <label style="display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;cursor:pointer" title="When checked, dragging snaps items to the 3-column grid. Uncheck to freely drag ANY item anywhere on the card. Turning Grid Lock back on keeps free-placed items where they are unless dragged again."><input type="checkbox" id="dcGridLock" checked> Grid Lock (Snap to Grid)</label>
-            <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer" title="When unchecked (default), uses crisp live Discord text + dynamic Cover Art sizing. Check to render the entire card as an image so Mobile &amp; PC lock 3 columns identically."><input type="checkbox" id="dcRenderCardImg"> Render Card as Image (Mobile 3-Col Lock)</label>
+            <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer" title="Wide layouts always render as images. For other layouts, check to keep three columns on mobile and desktop."><input type="checkbox" id="dcRenderCardImg"> Render Card as Image (Mobile 3-Col Lock)</label>
             <button type="button" id="dcSnapAllBtn" style="padding:2px 7px;font-size:11px" title="Snap all free-placed items back into their grid slots">Snap All to Grid</button>
           </div>
           <div class="row" style="margin-bottom:8px;flex-wrap:wrap;gap:12px;font-size:11px">
             <label style="display:flex;align-items:center;gap:5px;flex:1;min-width:180px">Cover Art Size: <input type="range" id="dcCoverW" min="48" max="260" value="136" style="flex:1"> <span id="dcCoverWVal" class="mono">136x192px</span></label>
             <label style="display:flex;align-items:center;gap:5px;flex:1;min-width:170px">Logo Size: <input type="range" id="dcLogoW" min="48" max="220" value="104" style="flex:1"> <span id="dcLogoWVal" class="mono">104x50px</span></label>
           </div>
-          <div class="mute" style="font-size:11px;margin-bottom:8px">Tip: Drag the blue <b>&#x25E2;</b> corner handle on the Cover Art or Logo to resize it. Uncheck <b>Grid Lock</b> to freely drag any item (Title, Mission, Fields, Logo, Cover Art) anywhere on the card.</div>
+          <div class="mute" style="font-size:11px;margin-bottom:8px">Tip: Drag the blue <b>&#x25E2;</b> corner handle to resize artwork. Uncheck <b>Grid Lock</b> to drag items anywhere on the card.</div>
           <div class="dc-discord-chat">
             <div class="dc-msg-head">
               <div class="dc-bot-av">Ω</div>
               <div><span id="dcPrevBotName" class="dc-bot-name">Omega Server</span><span class="dc-app-tag">APP</span><span class="dc-msg-time">Today at 7:01 PM</span></div>
             </div>
+            <div id="dcPrevDns" class="dc-dns hidden"><strong>DNS:</strong><div class="dc-dns-block"><code id="dcPrevIp"></code><button type="button" id="dcCopyIp">Copy IP</button></div></div>
             <div id="dcPrevEmbed" class="dc-embed">
-              <div id="dcPrevTopTitle" style="margin-bottom:4px"></div>
+              <div id="dcPrevTopTitle"></div>
               <div id="dcPrevEmbedBody" class="dc-embed-body">
                 <div id="dcPrevMain" class="dc-embed-main"></div>
                 <div id="dcPrevThumbWrap"></div>
@@ -606,6 +645,13 @@ function render(s) {
   lastStatus = s;
   const v = s.server;
   if (v?.public_ip) window.dcServerDnsIp = v.public_ip;
+  if (v?.version) {
+    if (window.omLastServerVersion && window.omLastServerVersion !== v.version) {
+      window.location.reload();
+      return;
+    }
+    window.omLastServerVersion = v.version;
+  }
   $("title").firstChild.textContent = v.name + " ";
   $("subtitle").textContent = v.version;
   if (v.connections) {
@@ -614,6 +660,10 @@ function render(s) {
     const add = (n, l) => { const d = el("div", null, "stat"); d.append(el("b", n), el("span", l)); st.append(d); };
     add(v.logged_in, "players logged in"); add(v.connections.total, "connections (" + v.connections.port + " port, " + v.connections.original + " original)");
     add(v.games, "open games"); add(v.accounts, "accounts (" + v.banned + " banned)"); add(s.stats.results, "finished games kept"); add(v.tick.p99_ms.toFixed(2) + " ms", "loop work p99");
+    if (s.policy && s.policy.outbreak) {
+      const ob = s.policy.outbreak;
+      add(ob.running ? "Online" : "Off", "Outbreak (HTTP " + ob.http_port + ", app01 " + ob.app01_port + ", SNAP " + ob.snap_port + ", F1 " + ob.f1_lbs_port + "/" + ob.f1_gs_port + ", F2 " + ob.f2_lbs_port + "/" + ob.f2_gs_port + ")");
+    }
     $("memory").textContent = v.memory ? "process: " + v.memory : "";
   }
   const modules = s.policy.game_modules || [];
@@ -649,21 +699,151 @@ function render(s) {
     }));
     const card = discord?.card ?? (activeModId === "sfos" ? s.policy.discord_card : null);
     if (card) syncDiscordCard(card, activeModId);
-    table($("sfosRegionsTable"), ["ID", "Region Name", "Status", "Players", "Active Matches", "Actions"],
-      (s.sfos_regions || []).map((r) => [
-        r.id,
-        group(el("strong", r.name), ...(r.experimental ? [chip("Experimental Sandbox")] : [])),
-        chip(r.enabled ? "Online (Visible)" : "Disabled (Hidden)"),
-        r.players || 0,
-        r.games || 0,
-        group(
-          r.enabled
-            ? btn("Disable", "danger", () => act({ action: "sfos_region", region_id: r.id, operation: "disable" }, "Disable SFOS region '" + r.name + "' so it no longer appears to players and close active rooms in it?"))
-            : btn("Enable", "primary", () => act({ action: "sfos_region", region_id: r.id, operation: "enable" })),
-          btn("Restart Region", "", () => act({ action: "sfos_region", region_id: r.id, operation: "restart" }, "Restart SFOS region '" + r.name + "' (closes rooms and disconnects players in this region only)?")),
-          btn("Shutdown Region", "danger", () => act({ action: "sfos_region", region_id: r.id, operation: "shutdown" }, "Shut down SFOS region '" + r.name + "' and hide it from players?"))
-        )
-      ]),
+    const SFOS_FIX_CATALOG = [
+      {
+        id: "audio_dialogue",
+        title: "Audio: Dialogue Manager (Queued Voice Lines + Radio Log Fix)",
+        category: "Global / Audio",
+        role: "Host & Clients",
+        scope: "Global (All Missions)",
+        builds: "US · PAL · KR",
+        desc: "Story and radio lines wait and play back-to-back instead of cutting each other off; pause-menu radio logs replay cut mission dialogue once closed; delays mission end until active/queued lines finish."
+      },
+      {
+        id: "tokyo_hazmat",
+        title: "Tokyo: Co-Op Hazmat Suit Visibility & Take-Off Sync",
+        category: "Mission Fix",
+        role: "Host & Clients",
+        scope: "Mission: Tokyo",
+        builds: "US · PAL · KR",
+        desc: "Fixes 3rd & 4th player hazmat suit visibility and broadcasts network suit take-off across all connected players in Tokyo."
+      },
+      {
+        id: "carthage3_swat",
+        title: "Carthage 3: Officers 1–4 Movement & Spawn Fix",
+        category: "Mission Fix",
+        role: "Host Only",
+        scope: "Mission: Carthage 3",
+        builds: "US · PAL · KR",
+        desc: "Patches TORONTO3 MALL.SO in host RAM so Officers 1 & 2 advance from unlocked doors to their destination nodes and trigger Officers 3 & 4."
+      },
+      {
+        id: "ukraine_ivankov",
+        title: "Ukraine: Restore Cut Boss Encounter",
+        category: "Mission Fix",
+        role: "Host & Clients",
+        scope: "Mission: Ukraine",
+        builds: "US · PAL · KR",
+        desc: "Restores the cut boss encounter, animations, voice lines, HUD objectives, and elevator controls in Ukraine."
+      }
+    ];
+    const renderFixesModal = () => {
+      const modal = $("sfosFixesModal");
+      if (!modal) return;
+      const regions = s.sfos_regions || [];
+      const reg = regions.find(x => x.id === window._openSfosFixesRid);
+      if (!reg) {
+        modal.classList.add("hidden");
+        modal.style.display = "none";
+        return;
+      }
+      modal.classList.remove("hidden");
+      modal.style.display = "flex";
+      $("sfosFixesModalTitle").textContent = "Server Game Fixes — Region #" + reg.id + ": " + reg.name;
+      const q = ($("sfosFixesFilter")?.value || "").trim().toLowerCase();
+      const list = $("sfosFixesModalList");
+      list.replaceChildren();
+      for (const fx of SFOS_FIX_CATALOG) {
+        if (q && !(fx.title.toLowerCase().includes(q) || fx.desc.toLowerCase().includes(q) || fx.scope.toLowerCase().includes(q) || fx.role.toLowerCase().includes(q))) continue;
+        const checked = !!(reg.fixes && reg.fixes[fx.id]);
+        const cardEl = el("label");
+        cardEl.style.display = "flex";
+        cardEl.style.alignItems = "flex-start";
+        cardEl.style.gap = "12px";
+        cardEl.style.padding = "12px 14px";
+        cardEl.style.borderRadius = "8px";
+        cardEl.style.cursor = "pointer";
+        cardEl.style.background = checked ? "rgba(46, 204, 113, 0.08)" : "rgba(255, 255, 255, 0.02)";
+        cardEl.style.border = checked ? "1px solid #2ecc71" : "1px solid var(--line,#30363d)";
+        const cb = el("input");
+        cb.type = "checkbox";
+        cb.checked = checked;
+        cb.style.width = "18px";
+        cb.style.height = "18px";
+        cb.style.marginTop = "2px";
+        cb.addEventListener("change", () => {
+          act({ action: "sfos_region_fix", region_id: reg.id, fix_id: fx.id, enabled: cb.checked ? "1" : "0" });
+        });
+        const body = el("div");
+        body.style.flex = "1";
+        const topRow = el("div");
+        topRow.style.display = "flex";
+        topRow.style.flexWrap = "wrap";
+        topRow.style.alignItems = "center";
+        topRow.style.gap = "6px";
+        topRow.append(el("strong", fx.title), chip(fx.scope), chip("Role: " + fx.role), chip(fx.builds));
+        const descEl = el("div", fx.desc, "mute");
+        descEl.style.fontSize = "12px";
+        descEl.style.marginTop = "4px";
+        body.append(topRow, descEl);
+        cardEl.append(cb, body);
+        list.append(cardEl);
+      }
+      $("sfosFixesEnableAll").onclick = async () => {
+        for (const fx of SFOS_FIX_CATALOG) {
+          if (!reg.fixes?.[fx.id]) await act({ action: "sfos_region_fix", region_id: reg.id, fix_id: fx.id, enabled: "1" });
+        }
+      };
+      $("sfosFixesDisableAll").onclick = async () => {
+        for (const fx of SFOS_FIX_CATALOG) {
+          if (reg.fixes?.[fx.id]) await act({ action: "sfos_region_fix", region_id: reg.id, fix_id: fx.id, enabled: "0" });
+        }
+      };
+    };
+    if ($("sfosFixesModalClose") && !$("sfosFixesModalClose")._bound) {
+      $("sfosFixesModalClose")._bound = true;
+      $("sfosFixesModalClose").addEventListener("click", () => {
+        window._openSfosFixesRid = null;
+        renderFixesModal();
+      });
+      $("sfosFixesModal").addEventListener("click", (ev) => {
+        if (ev.target === $("sfosFixesModal")) {
+          window._openSfosFixesRid = null;
+          renderFixesModal();
+        }
+      });
+      $("sfosFixesFilter").addEventListener("input", () => renderFixesModal());
+    }
+    renderFixesModal();
+    table($("sfosRegionsTable"), ["ID", "Region Name", "Status", "Players", "Active Matches", "Server Game Fixes", "Actions"],
+      (s.sfos_regions || []).map((r) => {
+        const activeCount = SFOS_FIX_CATALOG.filter(fx => r.fixes && r.fixes[fx.id]).length;
+        const badge = chip(activeCount + " / " + SFOS_FIX_CATALOG.length + " Active");
+        if (activeCount > 0) badge.style.borderColor = "#2ecc71";
+        return [
+          r.id,
+          group(el("strong", r.name), ...(r.experimental ? [chip("Experimental Sandbox")] : []), ...(r.funtuna ? [chip("FunTuna / OpenTuna ELF Streamer")] : []), ...(r.worker_port ? [chip("Worker :" + r.worker_port)] : [])),
+          chip(r.enabled ? "Online (Visible)" : "Disabled (Hidden)"),
+          r.players || 0,
+          r.games || 0,
+          r.funtuna
+            ? chip("Streams FunTuna-Fork_Installer.ELF on select")
+            : group(
+                badge,
+                btn("Manage Fixes…", activeCount > 0 ? "primary" : "", () => {
+                  window._openSfosFixesRid = r.id;
+                  renderFixesModal();
+                })
+              ),
+          group(
+            r.enabled
+              ? btn("Disable", "danger", () => act({ action: "sfos_region", region_id: r.id, operation: "disable" }, "Disable SFOS region '" + r.name + "' so it no longer appears to players and close active rooms in it?"))
+              : btn("Enable", "primary", () => act({ action: "sfos_region", region_id: r.id, operation: "enable" })),
+            btn("Restart Region", "", () => act({ action: "sfos_region", region_id: r.id, operation: "restart" }, "Restart SFOS region '" + r.name + "' (closes rooms and disconnects players in this region only)?")),
+            btn("Shutdown Region", "danger", () => act({ action: "sfos_region", region_id: r.id, operation: "shutdown" }, "Shut down SFOS region '" + r.name + "' and hide it from players?"))
+          )
+        ];
+      }),
       "No SFOS regions configured.");
   }
   $("dnasState").textContent = v.dnas || "unavailable";
@@ -698,8 +878,8 @@ function render(s) {
         btn("HUD Chat (Admin :)", "", () => { const t = prompt("Send Admin : message to game " + g.world_id + " (" + g.name + "):"); if (t) act({ action: "game_chat", world: g.world_id, sender: "Admin", text: t }); }),
         btn("Close", "danger", () => act({ action: "close", world: g.world_id }, "Close game " + g.world_id + " (" + g.name + ")? Its players go back to the lobby.")))]),
     "No open games.");
-  table($("results"), ["Ended", "Game", "Host", "Length", "Players"],
-    s.results.map((r) => { const c = el("div"); for (const q of r.players) { c.append(el("div", q.name + ": " + q.change)); } return [when(r.ended), (r.game_display || r.game_name) + " (" + r.why + ")", r.host, dur(r.seconds), c]; }),
+  table($("results"), ["Ended", "Game", "Reason", "Host", "Length", "Players"],
+    s.results.map((r) => { const c = el("div"); for (const q of r.players) { c.append(el("div", q.name + ": " + q.change)); } return [when(r.ended), r.game_display || r.game_name, chip(r.why || "Ended"), r.host, dur(r.seconds), c]; }),
     "No finished games yet.");
   table($("bans"), ["Account", "Until", "Reason", ""],
     s.bans.map((b) => [b.name, b.until === null ? "permanent" : when(b.until), b.reason, btn("Unban", "", () => act({ action: "unban", name: b.name }, "Unban " + b.name + "?"))]),
@@ -889,7 +1069,7 @@ function setView(id, tab, server, focus = false) {
   $("nativeAccounts").classList.toggle("hidden", !serverView && !(hasModule && moduleTab === "users"));
   $("nativeMatches").classList.toggle("hidden", !serverView && !(native && moduleTab === "matches"));
   $("nativeModuleSettings").classList.toggle("hidden", !(admin && hasModule && moduleTab === "settings"));
-  $("secSfosRegions").classList.toggle("hidden", !(admin && (serverView || (currentModule === "sfos" && (moduleTab === "players" || moduleTab === "matches" || moduleTab === "settings")))));
+  $("secSfosRegions").classList.toggle("hidden", !(admin && currentModule === "sfos" && (moduleTab === "regions" || moduleTab === "players" || moduleTab === "matches" || moduleTab === "settings")));
   $("secPolicy").classList.toggle("hidden", !(sfosAdmin && moduleTab === "policies"));
   $("secDiscord").classList.toggle("hidden", !(admin && hasModule && moduleTab === "discord"));
   $("moduleTabs").classList.toggle("hidden", !hasModule);
@@ -898,7 +1078,7 @@ function setView(id, tab, server, focus = false) {
     ...(admin ? [["settings", "Configuration"], ["policies", "Policies & announcements"], ["discord", "Discord"]] : [])
   ] : [
     ["players", "Connected players"], ["users", "Users"], ["matches", "Matches"],
-    ...(admin ? [["settings", "Configuration"]] : []),
+    ...(admin ? [["regions", "Regions & Game Fixes"], ["settings", "Configuration"]] : []),
     ...(sfosAdmin ? [["policies", "Policies & announcements"]] : []),
     ...(admin ? [["discord", "Discord"]] : [])
   ]).map(([key, label]) => {
@@ -944,7 +1124,9 @@ function renderModules(modules) {
   const gm = modules.find(m => m.id === currentModule);
   if (!gm || moduleTab !== "settings") return;
   const config = $("moduleConfig");
-  const signature = JSON.stringify([moduleTab, gm.id, gm.name, gm.status, gm.separate_users, gm.pool_mode, gm.pool_endpoint]);
+  const ob = lastStatus?.policy?.outbreak;
+  const obMotd = gm.id === "reobf1" ? (ob?.f1_motd || "") : gm.id === "reobf2" ? (ob?.f2_motd || "") : "";
+  const signature = JSON.stringify([moduleTab, gm.id, gm.name, gm.status, gm.separate_users, gm.pool_mode, gm.pool_endpoint, ob?.running, obMotd]);
   if (config.dataset.signature === signature) return;
   config.dataset.signature = signature;
   const moduleAction = (operation, options) => ({action:"game_module", operation, game_id:gm.id, ...options});
@@ -962,6 +1144,27 @@ function renderModules(modules) {
       const ep = prompt("Pool endpoint for display (empty for local):", gm.pool_endpoint || "");
       if (ep !== null) act(moduleAction("set_pool", {pool_mode:ep.trim() ? "remote" : "local", pool_endpoint:ep.trim()}));
     }));
+  if ((gm.id === "reobf1" || gm.id === "reobf2") && ob) {
+    const httpsPart = ob.https_port ? ` · HTTPS :${ob.https_port}` : "";
+    const portsLine = gm.id === "reobf1"
+      ? `HTTP :${ob.http_port}${httpsPart} · app01 :${ob.app01_port} · SNAP UDP :${ob.snap_port} · JP cnLBS :${ob.f1_lbs_port} / GS :${ob.f1_gs_port}`
+      : `HTTP :${ob.http_port}${httpsPart} · app01 :${ob.app01_port} · SNAP UDP :${ob.snap_port} · JP cnLBS :${ob.f2_lbs_port} / GS :${ob.f2_gs_port}`;
+    config.append(el("p", `UmbrellaNet (${ob.running ? "Online" : "Offline"}): ${portsLine}`, "mute"));
+    const motdForm = el("form");
+    const motdLabel = el("label", "Outbreak MOTD (app01 TOP_INFOR.HTM markup: <BODY><LF=1><SIZE=3><COLOR=3><CENTER>...<END>)");
+    const motdTa = document.createElement("textarea");
+    motdTa.maxLength = 2048;
+    motdTa.value = obMotd;
+    motdLabel.append(motdTa);
+    const saveBtn = btn("Save MOTD", "primary", null);
+    saveBtn.type = "submit";
+    motdForm.append(motdLabel, saveBtn);
+    motdForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      act({ action: "outbreak_motd", game_id: gm.id, value: motdTa.value });
+    });
+    config.append(motdForm);
+  }
 }
 const uyaPairs = [
   ["eula", "fUyaEula", "uyaEulaTitle", "uyaEulaBody", "UyaEulaTitle", "UyaEulaBody", 255],
@@ -1018,7 +1221,7 @@ function renderUya(uya) {
       g.world_id,
       g.name + (g.password ? " (password)" : ""),
       [g.region, g.city, g.map, g.mode, g.rules].filter(Boolean).join(" · "),
-      chip(g.status === "in_progress" ? "In Progress" : (g.status === "full" ? "Full (Staging)" : "Open to join")),
+      chip(g.status === "in_progress" ? "Playing" : (g.status === "full" ? "Full (Staging)" : "Open to join")),
       g.host + (g.host_address ? " (" + g.host_address + ")" : ""),
       group(...(g.players || []).map(q => chip(q.name + ": " + q.platform)), el("span", (g.player_count || 0) + "/" + (g.max_players || 8), "mute")),
       dur(g.age_s || 0),
@@ -1070,6 +1273,14 @@ const DC_UYA_MAPS = [
   "Blackwater City", "Command Center", "Blackwater Docks", "Aquatos Sewers", "Marcadia Palace"
 ];
 const DC_UYA_MODES = ["Siege", "Capture the Flag", "Deathmatch", "Team Deathmatch"];
+const DC_OB1_SCENARIOS = [
+  "Outbreak", "Below Freezing Point", "The Hive", "Hellfire", "Decisions, Decisions"
+];
+const DC_OB2_SCENARIOS = [
+  "Wild Things", "Underbelly", "Flashback", "Desperate Times", "End of the Road",
+  "Elimination 1", "Elimination 2", "Elimination 3", "Showdown 1", "Showdown 2", "Showdown 3"
+];
+const DC_OB_DIFFS = ["Easy", "Normal", "Hard", "Very Hard"];
 const DC_PLATS = [
   ["ps2", "PS2"], ["pcsx2", "PCSX2"], ["ps3", "PS3"],
   ["pc", "PC"], ["linux", "Linux"], ["macos", "macOS"],
@@ -1099,6 +1310,7 @@ function dcBuildSpec(c) {
   kv("logo_url", c.logo_url || "");
   kb("show_title_region", c.show_title_region);
   kb("show_title_status_prefix", c.show_title_status_prefix);
+  kb("always_green_border", c.always_green_border);
   kb("show_mission_subtitle", c.show_mission_subtitle);
   kb("show_top_logo", c.show_top_logo !== false);
   kv("mission_subtitle_prefix", c.mission_subtitle_prefix);
@@ -1146,6 +1358,7 @@ function dcReadInputs() {
   if (!dcState) return;
   dcState.show_title_region = $("dcShowTitleRegion").checked;
   dcState.show_title_status_prefix = $("dcShowTitlePrefix").checked;
+  dcState.always_green_border = $("dcAlwaysGreenBorder").checked;
   dcState.show_mission_subtitle = $("dcShowMissionSub").checked;
   dcState.show_top_logo = $("dcShowTopLogo").checked;
   dcState.show_timestamp = $("dcShowTimestamp").checked;
@@ -1169,16 +1382,19 @@ function dcReadInputs() {
   dcState.mission_subtitle_prefix = $("dcMissionPrefix").value;
   dcState.section_order = $("dcSectionOrder").value;
   const isUya = dcCurrentGame === "rcuya";
-  dcState.title_us = $("dcTitleUs").value || (isUya ? "Ratchet & Clank: Up Your Arsenal (NTSC-U/C)" : "Syphon Filter: The Omega Strain (NTSC-U/C)");
-  dcState.title_pal = $("dcTitlePal").value || (isUya ? "Ratchet & Clank 3 (PAL)" : "Syphon Filter: The Omega Strain (PAL)");
-  dcState.title_jp = $("dcTitleJp").value || (isUya ? "Ratchet & Clank: Up Your Arsenal (NTSC-J)" : "Syphon Filter: The Omega Virus (NTSC-J)");
+  const isOb1 = dcCurrentGame === "reobf1";
+  const isOb2 = dcCurrentGame === "reobf2";
+  const isOb = isOb1 || isOb2;
+  dcState.title_us = $("dcTitleUs").value || (isUya ? "Ratchet & Clank: Up Your Arsenal (NTSC-U/C)" : (isOb2 ? "Resident Evil Outbreak File #2 (NTSC-U/C)" : (isOb1 ? "Resident Evil Outbreak (NTSC-U/C)" : "Syphon Filter: The Omega Strain (NTSC-U/C)")));
+  dcState.title_pal = $("dcTitlePal").value || (isUya ? "Ratchet & Clank 3 (PAL)" : (isOb2 ? "Resident Evil Outbreak File #2 (PAL)" : (isOb1 ? "Resident Evil Outbreak (PAL)" : "Syphon Filter: The Omega Strain (PAL)")));
+  dcState.title_jp = $("dcTitleJp").value || (isUya ? "Ratchet & Clank: Up Your Arsenal (NTSC-J)" : (isOb2 ? "Biohazard Outbreak File 2 (NTSC-J)" : (isOb1 ? "Biohazard Outbreak (NTSC-J)" : "Syphon Filter: The Omega Virus (NTSC-J)")));
   dcState.image_us = $("dcImageUs").value.trim();
   dcState.image_pal = $("dcImagePal").value.trim();
   dcState.image_jp = $("dcImageJp").value.trim();
   dcState.logo_url = $("dcLogoUrl").value.trim();
   dcState.status_open = $("dcStatusOpen").value || "Open to join";
   dcState.status_full = $("dcStatusFull").value || "Full";
-  dcState.status_in_progress = $("dcStatusProg").value || "In Progress";
+  dcState.status_in_progress = $("dcStatusProg").value || "Playing";
   dcState.status_ended = $("dcStatusEnded").value || "Ended";
   dcState.host_prefix = $("dcHostPrefix").value;
   dcState.rank_separator = $("dcRankSep").value;
@@ -1197,6 +1413,12 @@ function dcReadInputs() {
 )HTML";
 
 constexpr const char* kScriptDiscord2 = R"HTML(
+function dcPlatformIconUrl(tag, imgData) {
+  const emoji = tag && (tag.match(/<a?:[^:>]+:(\d{15,22})>/) || tag.match(/\/emojis\/(\d{15,22})/) || tag.match(/^(\d{15,22})$/));
+  // The card renderer resolves Discord emoji before considering uploaded text badges.
+  if (emoji) return "https" + "://cdn.discordapp.com/emojis/" + emoji[1] + ".png";
+  return imgData && imgData.startsWith("data:image/") ? imgData : "";
+}
 function dcRenderPlatformConfig() {
   const box = $("dcPlatList");
   box.replaceChildren();
@@ -1205,11 +1427,7 @@ function dcRenderPlatformConfig() {
     const icoBox = el("span", null, "dc-plat-ico");
     const imgData = getImg();
     const tagVal = getIco();
-    let previewUrl = (imgData && imgData.startsWith("data:image/")) ? imgData : "";
-    if (!previewUrl && tagVal) {
-      const em = tagVal.match(/<a?:[^:>]+:(\d{15,22})>/) || tagVal.match(/\/emojis\/(\d{15,22})/) || tagVal.match(/^(\d{15,22})$/);
-      if (em) previewUrl = "https" + "://cdn.discordapp.com/emojis/" + em[1] + ".png";
-    }
+    const previewUrl = dcPlatformIconUrl(tagVal, imgData);
     if (previewUrl) {
       const im = el("img"); im.src = previewUrl; im.referrerPolicy = "no-referrer"; im.style.width = "18px"; im.style.height = "18px"; im.style.objectFit = "contain";
       icoBox.append(im);
@@ -1235,10 +1453,11 @@ function dcRenderPlatformConfig() {
         const img = new Image();
         img.onload = () => {
           const cv = document.createElement("canvas");
-          cv.width = 20; cv.height = 20;
+          const scale = Math.min(48 / img.naturalWidth, 20 / img.naturalHeight);
+          cv.width = dcCurrentGame === "sfos" ? Math.max(1, Math.round(img.naturalWidth * scale)) : 20;
+          cv.height = dcCurrentGame === "sfos" ? Math.max(1, Math.round(img.naturalHeight * scale)) : 20;
           const ctx = cv.getContext("2d");
-          ctx.clearRect(0, 0, 20, 20);
-          ctx.drawImage(img, 0, 0, 20, 20);
+          ctx.drawImage(img, 0, 0, cv.width, cv.height);
           setImg(cv.toDataURL("image/png"));
           dcRenderPlatformConfig();
           dcMarkDirty();
@@ -1261,7 +1480,7 @@ function dcRenderPlatformConfig() {
     }
     box.append(item);
   };
-  const visiblePlats = dcCurrentGame === "rcuya"
+  const visiblePlats = (dcCurrentGame === "rcuya" || dcCurrentGame === "reobf1" || dcCurrentGame === "reobf2")
     ? DC_PLATS.filter(([k]) => k === "ps2" || k === "pcsx2" || k === "ps3")
     : DC_PLATS;
   for (const [k, label] of visiblePlats) {
@@ -1339,6 +1558,39 @@ function dcRenderFieldList() {
 )HTML";
 
 constexpr const char* kScriptDiscord3 = R"HTML(
+function dcTrimPlatformIcon(im) {
+  // Match the renderer's alpha crop before fitting the artwork into the player line.
+  const canvas = el("canvas", null, "dc-inl-ico");
+  const w = canvas.width = im.naturalWidth, h = canvas.height = im.naturalHeight;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(im, 0, 0);
+  const pixels = ctx.getImageData(0, 0, w, h);
+  let left = w, top = h, right = -1, bottom = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!pixels.data[4 * (y * w + x) + 3]) continue;
+      left = Math.min(left, x); right = Math.max(right, x);
+      top = Math.min(top, y); bottom = Math.max(bottom, y);
+    }
+  }
+  if (right < 0 || (left === 0 && top === 0 && right === w - 1 && bottom === h - 1)) return;
+  canvas.width = right - left + 1;
+  canvas.height = bottom - top + 1;
+  ctx.putImageData(pixels, -left, -top);
+  im.replaceWith(canvas);
+}
+function dcAppendFormattedText(container, s) {
+  const tokenRe = /(\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  let last = 0, m;
+  while ((m = tokenRe.exec(s)) !== null) {
+    if (m.index > last) container.append(s.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith("**")) container.append(el("strong", tok.slice(2, -2)));
+    else container.append(el("em", tok.slice(1, -1)));
+    last = tokenRe.lastIndex;
+  }
+  if (last < s.length) container.append(s.slice(last));
+}
 function dcAppendRichText(container, text) {
   const lines = String(text || "").split("\n");
   lines.forEach((line, li) => {
@@ -1347,50 +1599,59 @@ function dcAppendRichText(container, text) {
     const allPlatEntries = DC_PLATS.map(([k]) => [dcState["icon_" + k], dcState["icon_img_" + k]])
       .concat((dcState.extra_platforms || []).map((ep) => [ep.icon, ep.icon_img]));
     for (const [tag, imgData] of allPlatEntries) {
-      let icoSrc = (imgData && imgData.startsWith("data:image/")) ? imgData : "";
-      if (!icoSrc && tag) {
-        const em = tag.match(/<a?:[^:>]+:(\d{15,22})>/) || tag.match(/\/emojis\/(\d{15,22})/) || tag.match(/^(\d{15,22})$/);
-        if (em) icoSrc = "https" + "://cdn.discordapp.com/emojis/" + em[1] + ".png";
-      }
+      const icoSrc = dcPlatformIconUrl(tag, imgData);
       if (dcState.player_show_platform && tag && icoSrc && s.includes(tag)) {
         const pos = s.indexOf(tag);
-        const before = s.slice(0, pos);
-        if (before) container.append(before);
+        dcAppendFormattedText(container, s.slice(0, pos));
         const im = el("img", null, "dc-inl-ico");
-        im.src = icoSrc;
+        if (dcCurrentGame === "sfos") {
+          im.crossOrigin = "anonymous";
+          im.onload = () => dcTrimPlatformIcon(im);
+        }
         im.referrerPolicy = "no-referrer";
+        im.src = icoSrc;
         container.append(im);
         s = s.slice(pos + tag.length).replace(/^ /, "");
         break;
       }
     }
-    const tokenRe = /(\*\*[^*]+\*\*|\*[^*]+\*)/g;
-    let last = 0, m;
-    while ((m = tokenRe.exec(s)) !== null) {
-      if (m.index > last) container.append(s.slice(last, m.index));
-      const tok = m[0];
-      if (tok.startsWith("**")) container.append(el("strong", tok.slice(2, -2)));
-      else container.append(el("em", tok.slice(1, -1)));
-      last = tokenRe.lastIndex;
+    if (s.includes("\uD83D\uDEAB")) {
+      const pos = s.indexOf("\uD83D\uDEAB");
+      dcAppendFormattedText(container, s.slice(0, pos));
+      const im = el("img", null, "dc-inl-ico");
+      im.src = "data:image/png;base64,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";
+      container.append(im);
+      s = s.slice(pos + 2).replace(/^ /, "");
     }
-    if (last < s.length) container.append(s.slice(last));
+    dcAppendFormattedText(container, s);
   });
 }
 function dcMakeFallbackBox(reg) {
   const d = el("div");
   const isUya = dcCurrentGame === "rcuya";
+  const isOb1 = dcCurrentGame === "reobf1";
+  const isOb2 = dcCurrentGame === "reobf2";
+  const isOb = isOb1 || isOb2;
   d.style.cssText = isUya
     ? "width:100%;height:100%;background:linear-gradient(145deg,#331c08,#7a3e0d 55%,#1b0f05);display:grid;place-items:center;text-align:center;padding:6px;color:#ffd28a;font-weight:700;font-size:10px;line-height:1.2;user-select:none"
-    : "width:100%;height:100%;background:linear-gradient(145deg,#10261b,#1d4b31 55%,#0c1712);display:grid;place-items:center;text-align:center;padding:6px;color:#a8e4c5;font-weight:700;font-size:10px;line-height:1.2;user-select:none";
+    : isOb
+      ? "width:100%;height:100%;background:linear-gradient(145deg,#2a090d,#66121c 55%,#130608);display:grid;place-items:center;text-align:center;padding:6px;color:#f7c5cc;font-weight:700;font-size:10px;line-height:1.2;user-select:none"
+      : "width:100%;height:100%;background:linear-gradient(145deg,#10261b,#1d4b31 55%,#0c1712);display:grid;place-items:center;text-align:center;padding:6px;color:#a8e4c5;font-weight:700;font-size:10px;line-height:1.2;user-select:none";
   if (isUya) {
     d.append(el("div", "PlayStation 2"), el("div", "RATCHET & CLANK"), el("div", reg === "pal" ? "RATCHET & CLANK 3" : "UP YOUR ARSENAL"), el("div", reg === "pal" ? "PAL" : "NTSC-U/C"));
+  } else if (isOb) {
+    d.append(el("div", "PlayStation 2"), el("div", reg === "jp" ? "BIOHAZARD" : "RESIDENT EVIL"), el("div", isOb2 ? "OUTBREAK FILE #2" : "OUTBREAK"), el("div", reg === "pal" ? "PAL" : (reg === "jp" ? "NTSC-J" : "NTSC-U/C")));
   } else {
     d.append(el("div", "PlayStation 2"), el("div", "SYPHON FILTER"), el("div", reg === "jp" ? "OMEGA VIRUS" : "OMEGA STRAIN"), el("div", reg === "pal" ? "PAL" : (reg === "jp" ? "NTSC-J" : "NTSC-U/C")));
   }
   return d;
 }
 function dcMakeCoverSvg(reg) {
-  const url = reg === "pal" ? dcState.image_pal : (reg === "jp" ? dcState.image_jp : dcState.image_us);
+  let url = reg === "pal" ? dcState.image_pal : (reg === "jp" ? dcState.image_jp : dcState.image_us);
+  const rendered = dcState.render_card_image || ["right_bottom", "right_both"].includes(dcState.thumbnail_mode);
+  if (dcCurrentGame === "sfos" && rendered && !(url || "").startsWith("data:image/")) {
+    url = window.sfosCoverPreviews?.[reg] || url;
+  }
   if (!url) return dcMakeFallbackBox(reg);
   const wrap = el("div");
   wrap.style.cssText = "width:100%;height:100%;display:grid;place-items:center;overflow:hidden;border-radius:4px";
@@ -1407,7 +1668,10 @@ function dcMakeLogoEl() {
   const wrap = el("div");
   wrap.style.cssText = "width:100%;height:100%;display:grid;place-items:center;overflow:hidden;border-radius:4px;background:#111214;padding:3px";
   if (!url) {
-    wrap.append(el("div", dcCurrentGame === "rcuya" ? "RATCHET & CLANK: UP YOUR ARSENAL" : "SYPHON FILTER: THE OMEGA STRAIN"));
+    const fallbackTitle = dcCurrentGame === "rcuya" ? "RATCHET & CLANK: UP YOUR ARSENAL"
+      : (dcCurrentGame === "reobf2" ? "RESIDENT EVIL OUTBREAK FILE #2"
+      : (dcCurrentGame === "reobf1" ? "RESIDENT EVIL OUTBREAK" : "SYPHON FILTER: THE OMEGA STRAIN"));
+    wrap.append(el("div", fallbackTitle));
     return wrap;
   }
   const im = el("img");
@@ -1562,6 +1826,10 @@ function dcBindFreeItem(node, itemId, embed) {
 constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() {
   if (!dcState) return;
   const isUya = dcCurrentGame === "rcuya";
+  const isOb1 = dcCurrentGame === "reobf1";
+  const isOb2 = dcCurrentGame === "reobf2";
+  const isOb = isOb1 || isOb2;
+  const isSfos = dcCurrentGame === "sfos";
   const st = $("dcPrevState").value;
   const reg = $("dcPrevRegion").value;
   const mIdx = Number($("dcPrevMission").value) || 0;
@@ -1569,76 +1837,91 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
   const fltNames = ["None", "Contacts Only", "Cell Only"];
   const fltText = fltNames[fltIdx] || "None";
   const mInfo = DC_MISSIONS[mIdx] || ["Carthage 1", "7:00", "Carthage, Michigan: Quarantine Zone", 1];
-  const mission = isUya ? (DC_UYA_MAPS[mIdx] || "Bakisi Isles") : mInfo[0];
-  const parTime = mInfo[1], missionLoc = mInfo[2], missionNum = isUya ? (mIdx + 1) : mInfo[3];
+  const obScens = isOb2 ? DC_OB2_SCENARIOS : DC_OB1_SCENARIOS;
+  const mission = isUya ? (DC_UYA_MAPS[mIdx] || "Bakisi Isles")
+                : (isOb ? (obScens[mIdx] || obScens[0]) : mInfo[0]);
+  const parTime = mInfo[1], missionLoc = mInfo[2], missionNum = (isUya || isOb) ? (mIdx + 1) : mInfo[3];
   const uyaMode = DC_UYA_MODES[fltIdx] || "Siege";
+  const obDiff = DC_OB_DIFFS[fltIdx] || "Normal";
   const curPlayers = isUya
     ? (st === "open" ? 2 : (st === "full" ? 8 : (st === "progress" ? 6 : 4)))
     : (st === "open" ? 1 : (st === "full" ? 4 : (st === "progress" ? 3 : 2)));
   const maxPlayers = isUya ? 8 : 4;
   const ended = (st === "ended");
-  $("dcPrevBotName").textContent = dcState.bot_username || "Omega Server";
+  $("dcPrevBotName").textContent = dcState.bot_username || (isOb ? "UmbrellaNet" : "Omega Server");
   const embed = $("dcPrevEmbed");
-  embed.style.borderLeftColor = ended ? "#95a5a6" : (st === "open" ? "#2ecc71" : "#e67e22");
+  embed.classList.toggle("dc-sfos", isSfos);
+  embed.querySelectorAll(":scope > [data-free-id]").forEach(node => node.remove());
+  const fixedGreen = isSfos && dcState.always_green_border;
+  embed.style.borderLeftColor = fixedGreen || st === "open" ? "#78b159" : (ended ? "#dd2e44" : (st === "full" ? "#55acee" : "#fdcb58"));
 
   let baseTitle = reg === "pal" ? dcState.title_pal : (reg === "jp" ? dcState.title_jp : dcState.title_us);
   if (!dcState.show_title_region) baseTitle = baseTitle.replace(/\s*\([^)]*\)\s*$/, "");
   const statusBadge = ended ? dcState.status_ended : (st === "progress" ? dcState.status_in_progress : (st === "full" ? dcState.status_full : dcState.status_open));
-  const statusPfx = ended ? "\uD83D\uDD34 " : (st === "progress" ? "\uD83D\uDFE1 " : (st === "full" ? "\uD83D\uDFE1 " : "\uD83D\uDFE2 "));
+  const statusPfx = ended ? "\uD83D\uDD34 " : (st === "progress" ? "\uD83D\uDFE1 " : (st === "full" ? "\uD83D\uDD35 " : "\uD83D\uDFE2 "));
   const fullTitle = (dcState.show_title_status_prefix ? statusPfx : "") + baseTitle;
 
   let missionLine = "";
   if (dcState.show_mission_subtitle) {
     let pfx = dcState.mission_subtitle_prefix;
     if (pfx.includes("{num}")) pfx = missionNum > 0 ? pfx.replace("{num}", String(missionNum)) : pfx.replace("{num}", "").replace(/\s+/g, " ");
+    if (!pfx.includes("**")) pfx = pfx.replace(/^\s*(.+?)\s*$/, "**$1** ");
     missionLine = pfx + mission;
   }
 
   const slotCodenames = ["Cobra", "Python", "Viper", "Dragon"];
   const slotPfx = (sIdx) => {
-    if (!isUya && dcState.player_show_codename && dcState.player_show_host_prefix && sIdx === 0) {
+    if (isSfos && dcState.player_show_codename && dcState.player_show_host_prefix && sIdx === 0) {
       const hp = String(dcState.host_prefix || "Host").replace(/[:\s]+$/, "") || "Host";
-      return slotCodenames[sIdx] + " (" + hp + "): ";
+      return "**" + slotCodenames[sIdx] + " (" + hp + "):** ";
     }
-    if (!isUya && dcState.player_show_codename && sIdx < 4) return slotCodenames[sIdx] + ": ";
-    if (dcState.player_show_host_prefix && sIdx === 0) return dcState.host_prefix || "Host: ";
+    if (isSfos && dcState.player_show_codename && sIdx < 4) return "**" + slotCodenames[sIdx] + ":** ";
+    if (dcState.player_show_host_prefix && sIdx === 0) {
+      const hp = String(dcState.host_prefix || "Host: ");
+      return (isUya || isOb) ? hp : hp.replace(/^\s*(.+?)\s*$/, "**$1** ");
+    }
     return "";
   };
 
-  const fmtAgent = (sIdx, name, cell, rankCode, rankTitle, platKey, kd, acc, delta) => {
+  const fmtAgent = (sIdx, name, cell, rankCode, rankTitle, platKey, kd, acc, delta, charName) => {
     let out = slotPfx(sIdx);
-    if (dcState.player_show_platform) {
-      const ico = dcState["icon_" + platKey] || "";
-      if (ico) out += ico + " ";
-    }
-    out += "**" + name + "**";
-    if (dcState.player_show_cell && cell) out += " [" + cell + "]";
-    if (!isUya && (dcState.player_show_rank || dcState.player_show_full_rank)) {
+    const ico = dcState.player_show_platform ? (dcState["icon_" + platKey] || "").trim() : "";
+    if (ico && (isUya || isOb)) out += ico + " ";
+    out += (isUya || isOb) ? ("**" + name + "**") : name;
+    if (isOb && charName) out += " (" + charName + ")";
+    if (!isOb && dcState.player_show_cell && cell) out += " [" + cell + "]";
+    if (isSfos && (dcState.player_show_rank || dcState.player_show_full_rank)) {
       let rp = "";
       if (dcState.player_show_rank) rp = rankCode;
       if (dcState.player_show_full_rank) rp += (rp ? dcState.rank_separator : "") + rankTitle;
       out += dcState.rank_separator + rp;
     }
-    if (!isUya && dcState.player_show_kd) out += " \u00B7 " + kd;
-    if (!isUya && dcState.player_show_accuracy) out += " \u00B7 " + acc;
-    if (!isUya && ended && dcState.player_show_deltas && delta) out += " (" + delta + ")";
+    if (isSfos && dcState.player_show_kd) out += " \u00B7 " + kd;
+    if (isSfos && dcState.player_show_accuracy) out += " \u00B7 " + acc;
+    if (isSfos && ended && dcState.player_show_deltas && delta) out += " (" + delta + ")";
+    if (ico && isSfos) out += " " + ico;
     return out;
   };
 
   const sampleRoster = (isUya ? [
-    fmtAgent(0, "Ratchet", "QForce", "", "", "ps2", "", "", ""),
-    fmtAgent(1, "Clank", "QForce", "", "", "pcsx2", "", "", ""),
-    fmtAgent(2, "Qwark", "QForce", "", "", "ps3", "", "", ""),
-    fmtAgent(3, "Skidd", "Phoenix", "", "", "ps2", "", "", ""),
-    fmtAgent(4, "Nefarious", "Biobliterator", "", "", "pcsx2", "", "", ""),
-    fmtAgent(5, "Lawrence", "Biobliterator", "", "", "ps2", "", "", ""),
-    fmtAgent(6, "Sasha", "Phoenix", "", "", "pcsx2", "", "", ""),
-    fmtAgent(7, "Al", "Phoenix", "", "", "ps3", "", "", "")
+    fmtAgent(0, "Ratchet", "QForce", "", "", "ps2", "", "", "", ""),
+    fmtAgent(1, "Clank", "QForce", "", "", "pcsx2", "", "", "", ""),
+    fmtAgent(2, "Qwark", "QForce", "", "", "ps3", "", "", "", ""),
+    fmtAgent(3, "Skidd", "Phoenix", "", "", "ps2", "", "", "", ""),
+    fmtAgent(4, "Nefarious", "Biobliterator", "", "", "pcsx2", "", "", "", ""),
+    fmtAgent(5, "Lawrence", "Biobliterator", "", "", "ps2", "", "", "", ""),
+    fmtAgent(6, "Sasha", "Phoenix", "", "", "pcsx2", "", "", "", ""),
+    fmtAgent(7, "Al", "Phoenix", "", "", "ps3", "", "", "", "")
+  ] : isOb ? [
+    "\u2605 " + fmtAgent(0, "Leon", "", "", "", "ps2", "", "", "", st === "open" ? "Kevin Ryman" : "Kevin Ryman \u00B7 J's BAR \u00B7 2300/2300 HP \u00B7 <50%"),
+    fmtAgent(1, "Claire", "", "", "", "pcsx2", "", "", "", "Alyssa Ashcroft \u00B7 Staff Room \u00B7 1340/2000 HP \u00B7 50-79%"),
+    fmtAgent(2, "Ada", "", "", "", "ps2", "", "", "", "Yoko Suzuki \u00B7 Rooftop \u00B7 1300/1300 HP \u00B7 <50%"),
+    fmtAgent(3, "Marvin", "", "", "", "ps2", "", "", "", "Mark Wilkins \u00B7 Liquor Room \u00B7 2850/3000 HP \u00B7 <50%")
   ] : [
-    fmtAgent(0, "Daniel", "IPCA", "T4", "Commander in Chief", "ps2", "142K/18D", "54%", "+12 kills, +45 shots"),
-    fmtAgent(1, "Lian", "IPCA", "O3", "Intelligence Officer", "pc", "88K/14D", "49%", "+8 kills, +31 shots"),
-    fmtAgent(2, "Gabe", "IPCA", "C6", "Intelligence Operations Commander", "ps5", "210K/22D", "61%", "+15 kills, +52 shots"),
-    fmtAgent(3, "Teresa", "IPCA", "R3", "Intelligence Agent", "xbox", "34K/9D", "42%", "+5 kills, +19 shots")
+    fmtAgent(0, "Daniel", "", "T4", "Commander in Chief", "ps2", "142K/18D", "54%", "+12 kills, +45 shots", ""),
+    fmtAgent(1, "Lian", "", "O3", "Intelligence Officer", "pc", "88K/14D", "49%", "+8 kills, +31 shots", ""),
+    fmtAgent(2, "Gabe", "", "C6", "Intelligence Operations Commander", "ps5", "210K/22D", "61%", "+15 kills, +52 shots", ""),
+    fmtAgent(3, "Teresa", "", "R3", "Intelligence Agent", "xbox", "34K/9D", "42%", "+5 kills, +19 shots", "")
   ]).slice(0, curPlayers);
 
   const hostLine = sampleRoster[0];
@@ -1653,9 +1936,15 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
     const name = f.label || f.default_label || f.id;
     const add = (n, v) => builtFields.push({ id: f.id, name: n, value: v, inline: f.inline, idx });
     if (f.id === "status") add(name, statusBadge);
+    else if (f.id === "town") add(name, isOb2 ? "FREE AREA 1" : "Down Town");
+    else if (f.id === "area") add(name, "Area 1");
+    else if (f.id === "scenario") add(name, mission);
+    else if (f.id === "difficulty") add(name, obDiff);
+    else if (f.id === "nightmare") add(name, "Off");
+    else if (f.id === "infinity") add(name, "Off");
     else if (f.id === "game_mode") add(name, uyaMode);
     else if (f.id === "city") add(name, "Aquatos");
-    else if (f.id === "server_region") add(name, isUya ? "Aquatos" : "USA");
+    else if (f.id === "server_region") add(name, isUya ? "Aquatos" : (isOb ? (reg === "jp" ? "JP (cnLBS)" : (reg === "pal" ? "PAL (SNAP)" : "USA (SNAP)")) : "USA"));
     else if (f.id === "filter") add(name, fltText);
     else if (f.id === "time_limit") add(name, "15 min");
     else if (f.id === "score_limit") add(name, uyaScoreLimit);
@@ -1667,16 +1956,16 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
     else if (f.id === "par_time") add(name, parTime);
     else if (f.id === "max_agents") add(name, String(maxPlayers));
     else if (f.id === "platform") add(name, "PS2 / PCSX2 / PS3");
-    else if (f.id === "agency_cell") { if (fltIdx === 2) add(name, "IPCA"); }
+    else if (f.id === "agency_cell") { if (fltIdx === 2) add(name, "\u2205 No cell"); }
     else if (f.id === "roster") add(name + " (" + curPlayers + "/" + maxPlayers + ")", groupedLines);
     else if (f.id === "mission") add(name, mission);
     else if (f.id === "mission_location") add(name, missionLoc);
-    else if (f.id === "game_region") add(name, isUya ? (reg === "pal" ? "PAL (SCES-52456)" : "NTSC-U/C (SCUS-97353)") : (reg === "pal" ? "PAL (SCES-52033)" : (reg === "jp" ? "NTSC-J (SCKA-20032)" : "NTSC-U/C (SCUS-97264)")));
+    else if (f.id === "game_region") add(name, isUya ? (reg === "pal" ? "PAL (SCES-52456)" : "NTSC-U/C (SCUS-97353)") : (isOb2 ? (reg === "pal" ? "PAL (SLES-53319)" : (reg === "jp" ? "NTSC-J (SLPM-65692)" : "NTSC-U/C (SLUS-20984)")) : (isOb1 ? (reg === "pal" ? "PAL (SLES-51589)" : (reg === "jp" ? "NTSC-J (SLPM-65428)" : "NTSC-U/C (SLUS-20765)")) : (reg === "pal" ? "PAL (SCES-52033)" : (reg === "jp" ? "NTSC-J (SCKA-20032)" : "NTSC-U/C (SCUS-97264)")))));
     else if (f.id === "agents_count") add(name, curPlayers + " / " + maxPlayers);
-    else if (f.id === "runtime") add(name, ended ? (isUya ? "8m 12s" : "3m 1s") : "4m 18s");
+    else if (f.id === "runtime") add(name, ended ? (isUya ? "8m 12s" : (isOb ? "12m 22s" : "3m 1s")) : (isOb ? (st === "progress" ? "Started 4 minutes ago (live)" : "Starts in 28 minutes (live)") : "4m 18s"));
     else if (f.id === "host") add(name, hostLine);
     else if (f.id === "players_only") add(name + " (" + curPlayers + "/" + maxPlayers + ")", extraLines);
-    else if (f.id === "room_name") add(name, isUya ? "Ratchet" : "Daniel");
+    else if (f.id === "room_name") add(name, isUya ? "Ratchet" : (isOb ? "Leon's Room" : "Daniel"));
     else if (f.id === "world_id") add(name, "#1");
     else if (f.id === "password") add(name, "None (Open)");
     else if (f.id === "cheats") add(name, "Disabled");
@@ -1693,8 +1982,12 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
   if (footKeep && footKeep.parentNode === main) embed.append(footKeep);
   topTitle.replaceChildren();
   main.replaceChildren();
+)HTML";
+
+constexpr const char* kScriptDiscordPreview2 = R"HTML(
   const order = (dcState.section_order || "title,subtitle,fields").split(",");
   order.forEach((sec, sIdx) => {
+    const sectionParent = isSfos && sIdx < order.indexOf("fields") ? topTitle : main;
     const secEl = el("div", null, "dc-psec");
     secEl.draggable = true;
     secEl.append(el("span", "\u283F drag section", "dc-psec-tag"));
@@ -1727,14 +2020,14 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
     if (sec === "title") {
       secEl.append(el("div", fullTitle, "dc-embed-title"));
       dcBindFreeItem(secEl, "sec_title", embed);
-      main.append(secEl);
+      sectionParent.append(secEl);
     } else if (sec === "subtitle") {
       if (missionLine) {
         const d = el("div", null, "dc-embed-desc");
         dcAppendRichText(d, missionLine);
         secEl.append(d);
         dcBindFreeItem(secEl, "sec_subtitle", embed);
-        main.append(secEl);
+        sectionParent.append(secEl);
       }
     } else if (sec === "fields") {
       const grid = el("div", null, "dc-embed-fields");
@@ -1795,6 +2088,53 @@ constexpr const char* kScriptDiscordPreview = R"HTML(function dcRenderPreview() 
         grid.append(card);
       });
       secEl.append(grid);
+      if (isOb) {
+        const obGrid = el("div");
+        obGrid.style.cssText = "margin-top:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px";
+        const obSample = [
+          { nm: "Leon \u2605", ch: "KEVIN \u00B7 NTSC-U/C", rm: st === "open" ? "Waiting Room" : "J's BAR", hp: "2300", pct: 100, col: "#16a34a", vir: st === "open" ? "0%" : "<50%", vcol: "#38bdf8", gear: ".45", pack: false },
+          { nm: "Claire", ch: "ALYSSA \u00B7 NTSC-U/C", rm: "Staff Room", hp: "1340", pct: 67, col: "#d97706", vir: "50-79%", vcol: "#fbbf24", gear: "PICK", pack: false },
+          { nm: "Ada", ch: "YOKO \u00B7 NTSC-J", rm: "Rooftop", hp: "1300", pct: 100, col: "#16a34a", vir: "<50%", vcol: "#38bdf8", gear: "BAG", pack: true },
+          st === "progress"
+            ? { nm: "Jim", ch: "JIM \u00B7 SNAP", departed: "Died \u00B7 03:14 in" }
+            : { nm: "Marvin", ch: "MARK \u00B7 NTSC-U/C", rm: "Liquor Room", hp: "3000", pct: 100, col: "#16a34a", vir: "<50%", vcol: "#38bdf8", gear: "9MM", pack: false }
+        ];
+        for (let si = 0; si < 4; ++si) {
+          const sc = el("div");
+          const activeSeat = si < curPlayers || (st === "progress" && si === 3);
+          if (!activeSeat) {
+            sc.style.cssText = "border:1px dashed #273a80;border-radius:5px;padding:10px;background:rgba(6,10,36,.45);color:#6c82c4;font-size:11px;display:grid;place-items:center";
+            sc.textContent = "Free seat";
+          } else if (obSample[si].departed) {
+            sc.style.cssText = "border:1px solid #2b3f8c;border-radius:5px;padding:7px;background:rgba(8,12,38,.72);opacity:.7;font-size:11px";
+            sc.append(el("div", obSample[si].nm + " \u00B7 " + obSample[si].ch), el("div", obSample[si].departed));
+          } else {
+            const d = obSample[si];
+            sc.style.cssText = "border:1px solid #2b3f8c;border-radius:5px;padding:7px;background:#091136;display:flex;flex-direction:column;gap:4px;font-size:11px";
+            const top = el("div", d.nm + " \u00B7 " + d.ch);
+            top.style.fontWeight = "700";
+            const loc = el("div", d.rm);
+            loc.style.cssText = "color:#7dd3fc;font-size:10px";
+            const barRow = el("div");
+            barRow.style.cssText = "display:flex;gap:4px;align-items:center";
+            const bar = el("div");
+            bar.style.cssText = "position:relative;flex:1;height:14px;background:#0b1230;border:1px solid #2e4392;border-radius:3px;overflow:hidden";
+            const fill = el("div");
+            fill.style.cssText = "height:100%;width:" + d.pct + "%;background:" + d.col;
+            const hpt = el("div", d.hp);
+            hpt.style.cssText = "position:absolute;inset:0;display:grid;place-items:center;font-size:9px;font-weight:800;color:#fff";
+            bar.append(fill, hpt);
+            const vp = el("span", d.vir);
+            vp.style.cssText = "padding:0 4px;border-radius:3px;border:1px solid " + d.vcol + ";color:" + d.vcol + ";font-size:9px;font-weight:800";
+            barRow.append(bar, vp);
+            const inv = el("div", "[Slot 1] [Slot 2] [Slot 3] [Slot 4] | [" + d.gear + "]" + (d.pack ? " + [4-Slot Pack]" : ""));
+            inv.style.cssText = "color:#93c5fd;font-size:9px";
+            sc.append(top, loc, barRow, inv);
+          }
+          obGrid.append(sc);
+        }
+        secEl.append(obGrid);
+      }
       main.append(secEl);
       $("dcPrevLowerBody").classList.add("hidden");
     }
@@ -1842,16 +2182,16 @@ constexpr const char* kScriptDiscord4 = R"HTML(
     return thLogo;
   };
   if (tmode === "right_bottom" || tmode === "right_both" || tmode === "right") {
-    if ((tmode === "right_bottom" || tmode === "right_both") && dcState.show_top_logo !== false) thumbWrap.append(makeLogoBox());
+    if (!isSfos && tmode !== "right" && dcState.show_top_logo !== false) thumbWrap.append(makeLogoBox());
     const thCov = el("div", null, "dc-thumb");
     thCov.style.cssText = "width:" + covW + "px;height:" + covH + "px;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,.35)";
-    thCov.title = "Game Cover Art (below Game Logo on Right Side). Drag bottom-right corner handle to resize, or uncheck Grid Lock to place anywhere.";
+    thCov.title = "Drag the corner to resize cover art, or uncheck Grid Lock to place it anywhere.";
     thCov.append(dcMakeCoverSvg(reg));
     dcAttachResizeGrip(thCov, "art_cover");
     bindArtDrag(thCov, "art_cover");
     thumbWrap.append(thCov);
   } else if (tmode === "logo_top_cover_bottom" || tmode === "logo_only") {
-    if (dcState.show_top_logo !== false) thumbWrap.append(makeLogoBox());
+    if (!isSfos && dcState.show_top_logo !== false) thumbWrap.append(makeLogoBox());
   }
   if (tmode === "logo_top_cover_bottom" || tmode === "bottom") {
     const bn = el("div", null, "dc-banner");
@@ -1863,30 +2203,35 @@ constexpr const char* kScriptDiscord4 = R"HTML(
   }
   const foot = $("dcPrevFoot");
   foot.replaceChildren();
-  const dnsIp = window.dcServerDnsIp || "40.117.248.140";
-  const dnsRow = el("div");
-  dnsRow.style.cssText = "color:#dbdee1;font-size:12px;margin-bottom:4px;user-select:text";
-  const dnsLbl = el("span", "DNS: ");
-  dnsLbl.style.fontWeight = "700";
-  const ipCode = el("code", dnsIp);
-  ipCode.style.cssText = "background:#1e1f22;color:#f2f3f5;padding:1px 6px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;user-select:all;cursor:pointer;border:1px solid #3f4147";
-  ipCode.title = "Click or highlight to copy server IP";
-  ipCode.addEventListener("click", (ev) => {
-    ev.stopPropagation();
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(dnsIp).then(() => toast("Copied DNS IP: " + dnsIp));
-    }
-  });
-  dnsRow.append(dnsLbl, ipCode);
-  foot.append(dnsRow);
+  const dnsIp = window.dcServerDnsIp || "127.0.0.1";
+  $("dcPrevDns").classList.toggle("hidden", !isSfos);
+  $("dcPrevIp").textContent = dnsIp;
+  if (!isSfos) {
+    const dnsRow = el("div");
+    dnsRow.style.cssText = "color:#dbdee1;font-size:12px;margin-bottom:4px;user-select:text";
+    const ipCode = el("code", dnsIp);
+    ipCode.style.cssText = "background:#1e1f22;color:#f2f3f5;padding:1px 6px;border-radius:4px;font-size:12px;user-select:all;cursor:pointer;border:1px solid #3f4147";
+    ipCode.title = "Click or highlight to copy server IP";
+    ipCode.addEventListener("click", () => dcCopyDns(ipCode));
+    dnsRow.append(el("strong", "DNS: "), ipCode);
+    foot.append(dnsRow);
+  }
   if (dcState.show_timestamp) {
-    const timeRow = el("div", "Today at 7:01 PM");
-    timeRow.style.cssText = "color:#949ba4;font-size:11px";
+    const now = new Date();
+    const date = now.toLocaleDateString("en-US", {timeZone:"UTC", weekday:"short", month:"short", day:"numeric", year:"numeric"});
+    const time = now.toLocaleTimeString("en-US", {timeZone:"UTC", hour:"numeric", minute:"2-digit", hour12:true});
+    const timeRow = el("div");
+    if (isSfos) {
+      timeRow.append(el("strong", "Started: "), `${date} at ${time} UTC`);
+    } else {
+      timeRow.textContent = "Today at 7:01 PM";
+    }
+    timeRow.style.cssText = isSfos ? "font-size:14px;line-height:20px" : "font-size:11px";
     foot.append(timeRow);
   }
   foot.style.marginTop = "auto";
   foot.style.paddingTop = "8px";
-  foot.classList.remove("hidden");
+  foot.classList.toggle("hidden", !foot.childElementCount);
   main.append(foot);
 
   // Apply saved free-hand positions (even when Grid Lock is turned back ON!):
@@ -1910,32 +2255,60 @@ constexpr const char* kScriptDiscord4 = R"HTML(
   }
 }
 
+async function dcCopyDns(code) {
+  try {
+    await navigator.clipboard.writeText(code.textContent);
+    toast("Copied DNS IP: " + code.textContent);
+  } catch {
+    const selection = window.getSelection();
+    selection.selectAllChildren(code);
+    toast("Clipboard unavailable. Copy the selected IP manually.", true);
+  }
+}
+$("dcCopyIp").addEventListener("click", () => dcCopyDns($("dcPrevIp")));
+
 function dcConfigurePreviewControls(gameId) {
   const isUya = gameId === "rcuya";
+  const isOb1 = gameId === "reobf1";
+  const isOb2 = gameId === "reobf2";
+  const isOb = isOb1 || isOb2;
+  const isSfos = gameId === "sfos";
   if ($("dcPrevMission").dataset.game === gameId) return;
   $("dcPrevMission").dataset.game = gameId;
-  $("dcLblMissionSub").textContent = isUya ? "Show Map under Game Name" : "Show Mission under Game Name";
-  $("dcLblRuntimeEnd").textContent = isUya ? "Show Match Time when Match Ends" : "Show Session Time when Mission Ends";
-  $("dcLblMissionPrefix").textContent = isUya ? "Map Line Prefix (no space before colon, 1 after)" : "Mission Line Prefix (no space before colon, 1 after)";
-  $("dcLogoUrl").placeholder = isUya ? "Paste UYA Logo URL or click Upload" : "Built-in SFOS Logo (paste URL or click Upload)";
+  $("dcLblMissionSub").textContent = isUya ? "Show Map under Game Name" : (isOb ? "Show Scenario under Game Name" : "Show Mission under Game Name");
+  $("dcLblRuntimeEnd").textContent = isUya ? "Show Match Time when Match Ends" : "Show Session Time when Match Ends";
+  $("dcLblMissionPrefix").textContent = isUya ? "Map Line Prefix (no space before colon, 1 after)" : (isOb ? "Scenario Line Prefix (no space before colon, 1 after)" : "Mission Line Prefix (no space before colon, 1 after)");
+  for (const id of ["dcShowTopLogo", "dcLogoUrl", "dcLogoW"])
+    $(id).closest("label").classList.toggle("hidden", isSfos);
+  $("dcAlwaysGreenBorder").closest("label").classList.toggle("hidden", !isSfos);
+  $("dcLblThumbMode").textContent = isSfos ? "Cover Art Placement" : "Logo & Cover Art Placement";
+  const placement = isSfos ? [
+    ["right_bottom", "Beside first field row (wide image)"], ["right", "Right thumbnail (native embed)"]
+  ] : [
+    ["right_bottom", "Right Side: Logo Top + Game Art Bottom-Right"],
+    ["right_both", "Right Side: Logo Top + Game Art Middle-Right"], ["right", "Right Side: Game Art Only (Top-Right)"],
+    ["logo_only", "Right Side: Logo Only (Top-Right)"], ["logo_top_cover_bottom", "Top-Right Logo + Bottom-Left Game Art"]
+  ];
+  fillOptions($("dcThumbMode"), [...placement, ["bottom", "Bottom Large Cover Art"], ["none", "Hidden"]], "right_bottom");
   $("dcWrapTitleJp").classList.toggle("hidden", isUya);
   $("dcWrapImageJp").classList.toggle("hidden", isUya);
-  $("dcLblStatusSub").textContent = isUya ? "Staging Lobby vs Active Match" : "Loadout vs In-Match";
-  $("dcLblStatusOpen").textContent = isUya ? "Open to Join (in Staging Lobby)" : "Open to Join (in Loadout)";
-  $("dcLblStatusFull").textContent = isUya ? "Full (in Staging Lobby, not started)" : "Full (in Loadout, not started)";
-  $("dcLblStatusProg").textContent = isUya ? "In Progress (Match started)" : "In Progress (Mission started)";
-  $("dcLblStatusEnded").textContent = isUya ? "Match Ended" : "Mission Ended";
-  $("dcWrapRankSep").classList.toggle("hidden", isUya);
-  $("dcWrapPlCodename").classList.toggle("hidden", isUya);
-  $("dcWrapPlRank").classList.toggle("hidden", isUya);
-  $("dcWrapPlFullRank").classList.toggle("hidden", isUya);
-  $("dcWrapPlKd").classList.toggle("hidden", isUya);
-  $("dcWrapPlAcc").classList.toggle("hidden", isUya);
-  $("dcWrapPlDeltas").classList.toggle("hidden", isUya);
+  $("dcLblStatusSub").textContent = isUya ? "Staging Lobby vs Active Match" : (isOb ? "Staging Room vs Active Match" : "Loadout vs In-Match");
+  $("dcLblStatusOpen").textContent = isUya ? "Open to Join (in Staging Lobby)" : (isOb ? "Open to Join (in Room)" : "Open to Join (in Loadout)");
+  $("dcLblStatusFull").textContent = isUya ? "Full (in Staging Lobby, not started)" : (isOb ? "Full (in Room, not started)" : "Full (in Loadout, not started)");
+  $("dcLblStatusProg").textContent = isUya ? "Playing (Match started)" : (isOb ? "Playing (Scenario started)" : "Playing (Mission started)");
+  $("dcLblStatusEnded").textContent = (isUya || isOb) ? "Match Ended" : "Mission Ended";
+  $("dcWrapRankSep").classList.toggle("hidden", isUya || isOb);
+  $("dcWrapPlCodename").classList.toggle("hidden", isUya || isOb);
+  $("dcWrapPlRank").classList.toggle("hidden", isUya || isOb);
+  $("dcWrapPlFullRank").classList.toggle("hidden", isUya || isOb);
+  $("dcWrapPlKd").classList.toggle("hidden", isUya || isOb);
+  $("dcWrapPlAcc").classList.toggle("hidden", isUya || isOb);
+  $("dcWrapPlDeltas").classList.toggle("hidden", isUya || isOb);
+  $("dcWrapPlCell").classList.toggle("hidden", isOb);
   $("dcLblPlCell").textContent = isUya ? "Inline Clan [Tag] on Player Line" : "Inline Cell [Tag] on Player Line";
-  $("dcLblPrevMission").textContent = isUya ? "Map" : "Mission";
-  $("dcLblPrevFilter").textContent = isUya ? "Game Mode" : "Join Filter";
-  const subName = isUya ? "Map" : "Mission";
+  $("dcLblPrevMission").textContent = isUya ? "Map" : (isOb ? "Scenario" : "Mission");
+  $("dcLblPrevFilter").textContent = isUya ? "Game Mode" : (isOb ? "Difficulty" : "Join Filter");
+  const subName = isUya ? "Map" : (isOb ? "Scenario" : "Mission");
   fillOptions($("dcSectionOrder"), [
     ["title,subtitle,fields", `Game Title -> ${subName} -> Fields`],
     ["subtitle,title,fields", `${subName} -> Game Title -> Fields`],
@@ -1946,7 +2319,7 @@ function dcConfigurePreviewControls(gameId) {
     fillOptions($("dcPrevState"), [
       ["open", "Open to join (2/8 Staging)"],
       ["full", "Full (8/8 Staging)"],
-      ["progress", "In Progress (6/8 Active)"],
+      ["progress", "Playing (6/8 Active)"],
       ["ended", "Match Ended"]
     ], $("dcPrevState").value || "open");
     fillOptions($("dcPrevRegion"), [
@@ -1955,11 +2328,26 @@ function dcConfigurePreviewControls(gameId) {
     ], $("dcPrevRegion").value === "jp" ? "us" : ($("dcPrevRegion").value || "us"));
     fillOptions($("dcPrevMission"), DC_UYA_MAPS.map((m, i) => [String(i), m]), "0");
     fillOptions($("dcPrevFilter"), DC_UYA_MODES.map((m, i) => [String(i), m]), "0");
+  } else if (isOb) {
+    fillOptions($("dcPrevState"), [
+      ["open", "Open to join (1/4 Staging)"],
+      ["full", "Full (4/4 Staging)"],
+      ["progress", "Playing (3/4 Active)"],
+      ["ended", "Match Ended"]
+    ], $("dcPrevState").value || "open");
+    fillOptions($("dcPrevRegion"), [
+      ["us", "NTSC-U/C"],
+      ["pal", "PAL"],
+      ["jp", "NTSC-J"]
+    ], $("dcPrevRegion").value || "us");
+    const scens = isOb2 ? DC_OB2_SCENARIOS : DC_OB1_SCENARIOS;
+    fillOptions($("dcPrevMission"), scens.map((m, i) => [String(i), m]), "0");
+    fillOptions($("dcPrevFilter"), DC_OB_DIFFS.map((m, i) => [String(i), m]), "1");
   } else {
     fillOptions($("dcPrevState"), [
       ["open", "Open to join (1/4 Loadout)"],
       ["full", "Full (4/4 Loadout)"],
-      ["progress", "In Progress (3/4 Active)"],
+      ["progress", "Playing (3/4 Active)"],
       ["ended", "Mission Ended"]
     ], $("dcPrevState").value || "open");
     fillOptions($("dcPrevRegion"), [
@@ -1988,6 +2376,11 @@ function syncDiscordCard(dc, gameId = "sfos") {
   dcState = JSON.parse(JSON.stringify(dc));
   if (dcState.thumbnail_mode === "split_logo" || dcState.thumbnail_mode === "bottom_right")
     dcState.thumbnail_mode = "right_bottom";
+  if (gameId === "sfos") {
+    const legacyModes = {right_both: "right_bottom", logo_top_cover_bottom: "bottom", logo_only: "none"};
+    dcState.thumbnail_mode = legacyModes[dcState.thumbnail_mode] || dcState.thumbnail_mode;
+    dcState.show_top_logo = false;
+  }
   if (dcState.show_top_logo === undefined) dcState.show_top_logo = true;
   if (dcState.grid_lock === undefined) dcState.grid_lock = true;
   if (dcState.render_card_image === undefined) dcState.render_card_image = false;
@@ -1999,6 +2392,7 @@ function syncDiscordCard(dc, gameId = "sfos") {
   dcServerSpec = dcBuildSpec(dcState);
   $("dcShowTitleRegion").checked = Boolean(dcState.show_title_region);
   $("dcShowTitlePrefix").checked = Boolean(dcState.show_title_status_prefix);
+  $("dcAlwaysGreenBorder").checked = Boolean(dcState.always_green_border);
   $("dcShowMissionSub").checked = Boolean(dcState.show_mission_subtitle);
   $("dcShowTopLogo").checked = dcState.show_top_logo !== false;
   $("dcShowTimestamp").checked = Boolean(dcState.show_timestamp);
@@ -2085,7 +2479,7 @@ dcBindImgUpload("dcImgUsUpBtn", "dcImgUsFile", "dcImageUs", 84, 118, "image/jpeg
 dcBindImgUpload("dcImgPalUpBtn", "dcImgPalFile", "dcImagePal", 84, 118, "image/jpeg");
 dcBindImgUpload("dcImgJpUpBtn", "dcImgJpFile", "dcImageJp", 84, 118, "image/jpeg");
 
-for (const id of ["dcShowTitleRegion","dcShowTitlePrefix","dcShowMissionSub","dcShowTopLogo","dcShowTimestamp","dcShowRuntimeEnd",
+for (const id of ["dcShowTitleRegion","dcShowTitlePrefix","dcAlwaysGreenBorder","dcShowMissionSub","dcShowTopLogo","dcShowTimestamp","dcShowRuntimeEnd",
                   "dcGridLock","dcRenderCardImg","dcCoverW","dcLogoW",
                   "dcBotUser","dcThumbMode","dcMissionPrefix","dcSectionOrder","dcTitleUs","dcTitlePal","dcTitleJp",
                   "dcImageUs","dcImagePal","dcImageJp","dcLogoUrl","dcStatusOpen","dcStatusFull","dcStatusProg","dcStatusEnded",
@@ -2145,7 +2539,7 @@ $("dcTestCardBtn2").addEventListener("click", async () => {
 
 std::string WebAdmin::page(std::string_view nonce) {
     std::string out = std::string(kHead) + kBody + kBodyDiscord + kBodyActions + kScript + kScriptStatus + kScriptModules +
-                      kScriptDiscord1 + kScriptDiscord2 + kScriptDiscord3 + kScriptDiscordPreview + kScriptDiscord4;
+                      kScriptDiscord1 + kScriptDiscord2 + kScriptDiscord3 + kScriptDiscordPreview + kScriptDiscordPreview2 + kScriptDiscord4;
     const std::string mark = "{{NONCE}}";
     for (std::size_t pos = out.find(mark); pos != std::string::npos; pos = out.find(mark, pos + nonce.size()))
         out.replace(pos, mark.size(), nonce);

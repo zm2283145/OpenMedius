@@ -800,6 +800,7 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
     }
     if (!is_admin && (act == "delete_account" || act == "shutdown" || act == "restart" || act == "cancel" ||
                       act == "dnas" || act == "policy_text" || act == "policy_announcement" ||
+                      act == "outbreak_motd" ||
                       act == "discord" || act == "set_role" || act == "clear_mfa" ||
                       act == "game_module" || act == "user_game" || act == "mod_game" ||
                       act == "uya_menu" || act == "uya_reset_stale" || act == "uya_kick" ||
@@ -1197,6 +1198,16 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
         } else {
             return bad("announcement: add, set, del or clear expected");
         }
+    } else if (act == "outbreak_motd") {
+        const std::string gid = lower(trim(field("game_id")));
+        const std::string value = field("value");
+        if (gid != "reobf1" && gid != "reobf2") return bad("outbreak_motd: reobf1 or reobf2 expected");
+        if (value.empty() || value.size() > 2048) return bad("outbreak_motd: text must be 1..2048 bytes");
+        if (!server_->set_outbreak_motd(gid, value)) return bad("outbreak_motd: failed");
+        if (log_) log_("web admin: outbreak_motd " + gid);
+        JsonWriter ok;
+        ok.begin_object().key("ok").boolean(true).key("message").str("Outbreak MOTD updated for " + gid).end_object();
+        return ok.text();
     } else if (act == "discord") {
         const std::string gid = field("game_id").empty() ? std::string("sfos") : std::string(trim(field("game_id")));
         if (!server_->find_game_module(gid))
@@ -1250,13 +1261,28 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
         const std::string rid_str = std::string(trim(field("region_id")));
         const std::string op = std::string(trim(field("operation")));
         if (!all_digits(rid_str) || rid_str.empty())
-            return bad("sfos_region: region_id (1..7) expected");
+            return bad("sfos_region: region_id (1..8) expected");
         const int rid = std::atoi(rid_str.c_str());
-        if (rid < kLocationUsa || rid > kLocationExperimental)
-            return bad("sfos_region: region_id must be 1..7");
+        if (rid < kLocationUsa || rid > kLocationFuntuna)
+            return bad("sfos_region: region_id must be 1..8");
         if (op != "enable" && op != "disable" && op != "shutdown" && op != "restart")
             return bad("sfos_region: operation must be enable, disable, shutdown, or restart");
         line = "region " + std::to_string(rid) + " " + op;
+    } else if (act == "sfos_region_fix") {
+        if (!is_admin) return forbidden("sfos_region_fix: administrator required");
+        const std::string rid_str = std::string(trim(field("region_id")));
+        const std::string fix_id = std::string(trim(field("fix_id")));
+        const std::string en_str = std::string(trim(field("enabled")));
+        if (!all_digits(rid_str) || rid_str.empty())
+            return bad("sfos_region_fix: region_id (1..8) expected");
+        const int rid = std::atoi(rid_str.c_str());
+        if (rid < kLocationUsa || rid > kLocationFuntuna)
+            return bad("sfos_region_fix: region_id must be 1..8");
+        if (fix_id != "tokyo_hazmat" && fix_id != "carthage3_swat" && fix_id != "ukraine_ivankov" &&
+            fix_id != "audio_dialogue")
+            return bad("sfos_region_fix: unknown fix_id");
+        const bool on = (en_str == "1" || en_str == "true" || en_str == "on");
+        line = "region " + std::to_string(rid) + " fix " + fix_id + " " + (on ? "1" : "0");
     } else {
         return bad("unknown action '" + one_line(act, 32) + "'");
     }
@@ -1289,8 +1315,8 @@ std::string WebAdmin::accounts_json(std::string_view search, std::string_view ga
     const std::string needle = lower(search);
     std::vector<const Account*> matches;
     for (const auto& a : server_->accounts_view().accounts())
-        if ((scope.empty() || scope.contains(a.game_id.empty() ? "sfos" : a.game_id)) &&
-            (game.empty() || game == (a.game_id.empty() ? "sfos" : a.game_id)) &&
+        if ((scope.empty() || a.game_id == "all" || scope.contains(a.game_id.empty() ? "sfos" : a.game_id)) &&
+            (game.empty() || a.game_id == "all" || game == (a.game_id.empty() ? "sfos" : a.game_id)) &&
             (needle.empty() || lower(a.name).find(needle) != std::string::npos)) matches.push_back(&a);
     std::sort(matches.begin(), matches.end(), [](const Account* a, const Account* b) {
         return a->id < b->id || (a->id == b->id && a->name < b->name);
@@ -1404,9 +1430,11 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
     const OmegaServer& srv = *server_;
     const std::uint64_t now = clock_ ? clock_() : 0;
     const auto sessions = srv.admin_sessions();
+    const auto& ob_snap = srv.outbreak_snapshot();
+    const std::size_t ob_players = ob_snap.running ? (ob_snap.reobf1.online_players + ob_snap.reobf2.online_players) : 0;
     const bool global_scope = games.empty();
     std::map<std::uint32_t, const OmegaServer::AdminSessionView*> by_account;
-    std::size_t port = 0, original = 0, logged_in = 0;
+    std::size_t port = 0, original = ob_players, logged_in = ob_players;
     for (const auto& v : sessions) {
         if (!global_scope && (!v.account_id || !games.contains(v.game_id))) continue;
         (v.kind == ClientKind::Original ? original : port)++;
@@ -1426,7 +1454,7 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
     w.key("name").str(srv.config().server_name).key("version").str(version_).key("public_ip").str(srv.config().public_ip);
     if (global_scope) {
         w.key("now").num(now).key("started_at").num(srv.started_at()).key("uptime_s").num(now > srv.started_at() ? now - srv.started_at() : 0);
-        w.key("connections").begin_object().key("total").num(sessions.size()).key("port").num(port).key("original").num(original).end_object();
+        w.key("connections").begin_object().key("total").num(sessions.size() + ob_players).key("port").num(port).key("original").num(original).end_object();
         w.key("logged_in").num(logged_in).key("games").num(srv.games().size()).key("channels").num(srv.channel_count());
         std::size_t banned = 0;
         for (const auto& a : srv.accounts_view().accounts())
@@ -1476,11 +1504,11 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
         .key("image_pal").str(dc.image_pal)
         .key("image_jp").str(dc.image_jp)
         .key("logo_url").str(dc.logo_url)
-        .key("default_logo").str(gid == "sfos" ? default_discord_logo_data_uri() : std::string_view{})
         .key("show_title_region").boolean(dc.show_title_region)
         .key("show_title_status_prefix").boolean(dc.show_title_status_prefix)
+        .key("always_green_border").boolean(dc.always_green_border)
         .key("show_mission_subtitle").boolean(dc.show_mission_subtitle)
-        .key("show_top_logo").boolean(dc.show_top_logo)
+        .key("show_top_logo").boolean(gid != "sfos" && dc.show_top_logo)
         .key("mission_subtitle_prefix").str(dc.mission_subtitle_prefix)
         .key("thumbnail_mode").str(dc.thumbnail_mode)
         .key("show_timestamp").boolean(dc.show_timestamp)
@@ -1562,8 +1590,17 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
     for (const auto& [wid, g] : srv.games()) {
         mod_worlds[srv.game_id_for_app(g.app_id)].push_back(wid);
     }
+    if (ob_snap.running) {
+        mod_players["reobf1"] += ob_snap.reobf1.online_players;
+        mod_players["reobf2"] += ob_snap.reobf2.online_players;
+    }
     for (const auto& gm : srv.config().game_modules) {
         if (!games.empty() && !games.contains(gm.id)) continue;
+        std::size_t active_m = mod_worlds[gm.id].size();
+        if (ob_snap.running) {
+            if (gm.id == "reobf1") active_m += ob_snap.reobf1.open_rooms + ob_snap.reobf1.active_matches;
+            else if (gm.id == "reobf2") active_m += ob_snap.reobf2.open_rooms + ob_snap.reobf2.active_matches;
+        }
         w.begin_object()
             .key("id").str(gm.id)
             .key("name").str(gm.name)
@@ -1577,7 +1614,7 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
             .key("supported_fields").str(gm.supported_fields)
             .key("online_players").num(mod_players[gm.id])
             .key("authenticated_connections").num(mod_players[gm.id])
-            .key("active_matches").num(mod_worlds[gm.id].size())
+            .key("active_matches").num(active_m)
             .key("world_ids").begin_array();
         for (const auto wid : mod_worlds[gm.id]) w.num(wid);
         w.end_array().key("app_ids").begin_array();
@@ -1588,6 +1625,134 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
     }
     w.end_array();
     if (global_scope) {
+        auto write_ob_slots_admin = [&](const std::vector<OmegaServer::OutbreakInventorySlotView>& items) {
+            w.begin_array();
+            for (const auto& it : items) {
+                w.begin_object()
+                    .key("slot_index").num(it.slot_index)
+                    .key("item_id").num(it.item_id)
+                    .key("item_name").str(it.item_name)
+                    .key("item_category").str(it.item_category)
+                    .key("count").num(it.count)
+                    .key("uses_observed").num(it.uses_observed)
+                    .key("equipped").boolean(it.equipped)
+                    .key("is_pack_slot").boolean(it.is_pack_slot)
+                    .end_object();
+            }
+            w.end_array();
+        };
+        auto write_ob_telemetry_admin = [&](const OmegaServer::OutbreakTelemetryView& t) {
+            w.begin_object()
+                .key("active").boolean(t.active)
+                .key("slot_index").num(t.slot_index)
+                .key("character_id").num(t.character_id)
+                .key("costume").num(t.costume)
+                .key("npc_model").num(t.npc_model)
+                .key("character_name").str(t.character_name)
+                .key("room_id").num(t.room_id)
+                .key("room_name").str(t.room_name)
+                .key("hp").num(t.hp)
+                .key("max_hp").num(t.max_hp)
+                .key("condition").str(t.condition)
+                .key("bleeding").boolean(t.bleeding)
+                .key("poisoned").boolean(t.poisoned)
+                .key("dying").boolean(t.dying)
+                .key("down").boolean(t.down)
+                .key("dead").boolean(t.dead)
+                .key("zombified").boolean(t.zombified)
+                .key("virus_stage").num(t.virus_stage)
+                .key("virus_min_pct").num(t.virus_min_pct)
+                .key("virus_max_pct").num(t.virus_max_pct)
+                .key("equipped_item_id").num(t.equipped_item_id)
+                .key("equipped_weapon").str(t.equipped_weapon)
+                .key("equipped_ammo").num(t.equipped_ammo)
+                .key("personal_item_id").num(t.personal_item_id)
+                .key("personal_item_name").str(t.personal_item_name)
+                .key("personal_item_icon").str(t.personal_item_icon)
+                .key("personal_item_note").str(t.personal_item_note)
+                .key("has_backpack").boolean(t.has_backpack)
+                .key("items");
+            write_ob_slots_admin(t.items);
+            w.key("pack_items");
+            write_ob_slots_admin(t.pack_items);
+            w.end_object();
+        };
+        auto write_ob_mod_admin = [&](const OmegaServer::OutbreakModuleView& mv) {
+            w.begin_object()
+                .key("module_id").str(mv.module_id)
+                .key("enabled").boolean(mv.enabled)
+                .key("online_players").num(mv.online_players)
+                .key("open_rooms").num(mv.open_rooms)
+                .key("active_matches").num(mv.active_matches)
+                .key("rooms").begin_array();
+            for (const auto& rm : mv.rooms) {
+                auto write_m = [&](const OmegaServer::OutbreakRoomMemberView& m) {
+                    w.begin_object()
+                        .key("user_id").num(m.user_id)
+                        .key("slot_index").num(m.slot_index)
+                        .key("username").str(m.username)
+                        .key("nickname").str(m.nickname)
+                        .key("region").str(m.region)
+                        .key("transport").str(m.transport)
+                        .key("character_id").num(m.character_id)
+                        .key("character_kind").num(m.character_kind)
+                        .key("is_host").boolean(m.is_host)
+                        .key("in_game_connected").boolean(m.in_game_connected)
+                        .key("disconnected").boolean(m.disconnected)
+                        .key("depart_reason").str(m.depart_reason)
+                        .key("departed_elapsed_s").num(m.departed_elapsed_s)
+                        .key("died_elapsed_s").num(m.died_elapsed_s)
+                        .key("telemetry");
+                    write_ob_telemetry_admin(m.telemetry);
+                    w.end_object();
+                };
+                w.begin_object()
+                    .key("room_oid").num(rm.room_oid)
+                    .key("name").str(rm.name)
+                    .key("town_name").str(rm.town_name)
+                    .key("area_name").str(rm.area_name)
+                    .key("scenario_name").str(rm.scenario_name)
+                    .key("host_region").str(rm.host_region)
+                    .key("host_name").str(rm.host_name)
+                    .key("cur_players").num(rm.cur_players)
+                    .key("launched_players").num(rm.launched_players)
+                    .key("max_players").num(rm.max_players)
+                    .key("scenario_id").num(rm.scenario_id)
+                    .key("difficulty").num(rm.difficulty)
+                    .key("has_password").boolean(rm.has_password)
+                    .key("friendly_fire").boolean(rm.friendly_fire)
+                    .key("nightmare").boolean(rm.nightmare)
+                    .key("infinity").boolean(rm.infinity)
+                    .key("in_game").boolean(rm.in_game)
+                    .key("age_s").num(rm.age_s)
+                    .key("wait_limit_s").num(rm.wait_limit_s)
+                    .key("match_elapsed_s").num(rm.match_elapsed_s)
+                    .key("members").begin_array();
+                for (const auto& m : rm.members) write_m(m);
+                w.end_array().key("departed_members").begin_array();
+                for (const auto& dm : rm.departed_members) write_m(dm);
+                w.end_array().end_object();
+            }
+            w.end_array().end_object();
+        };
+        w.key("outbreak").begin_object()
+            .key("running").boolean(ob_snap.running)
+            .key("registered_accounts").num(ob_snap.registered_accounts)
+            .key("http_port").num(srv.config().umbrellanet_http_port)
+            .key("https_port").num(srv.config().umbrellanet_https_port)
+            .key("app01_port").num(srv.config().umbrellanet_app01_port)
+            .key("snap_port").num(srv.config().umbrellanet_snap_port)
+            .key("f1_lbs_port").num(srv.config().umbrellanet_f1_lbs_port)
+            .key("f1_gs_port").num(srv.config().umbrellanet_f1_gs_port)
+            .key("f2_lbs_port").num(srv.config().umbrellanet_f2_lbs_port)
+            .key("f2_gs_port").num(srv.config().umbrellanet_f2_gs_port)
+            .key("f1_motd").str(srv.config().outbreak_f1_motd)
+            .key("f2_motd").str(srv.config().outbreak_f2_motd)
+            .key("reobf1");
+        write_ob_mod_admin(ob_snap.reobf1);
+        w.key("reobf2");
+        write_ob_mod_admin(ob_snap.reobf2);
+        w.end_object();
         w.key("announcements").begin_array();
         for (const auto& a : srv.config().announcements) w.str(a);
         w.end_array();
@@ -1811,6 +1976,55 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
         w.key("admin").boolean(v.admin).key("moderator").boolean(v.moderator).key("note").str(v.note);
         w.end_object();
     }
+    if (ob_snap.running) {
+        auto emit_ob_players = [&](std::string_view gid, const OmegaServer::OutbreakModuleView& mv) {
+            if (!games.empty() && !games.contains(std::string(gid))) return;
+            for (const auto& p : mv.players) {
+                std::string where = !p.channel_name.empty() ? p.channel_name
+                                  : (gid == "reobf2" ? "Outbreak File #2 Lobby" : "Outbreak Lobby");
+                if (p.room_oid != 0) {
+                    where += " / ";
+                    where += !p.room_name.empty() ? p.room_name : ("Room " + std::to_string(p.room_oid));
+                }
+                std::string ob_game;
+                if (p.in_game && !p.scenario_name.empty()) {
+                    ob_game = "In Game: " + p.scenario_name;
+                } else if (p.in_game) {
+                    ob_game = "In Game";
+                } else if (!p.scenario_name.empty()) {
+                    ob_game = "Staging: " + p.scenario_name;
+                } else if (p.room_oid != 0) {
+                    ob_game = "In Room";
+                } else {
+                    ob_game = (gid == "reobf2") ? "Outbreak File #2" : "Outbreak";
+                }
+                const std::uint64_t since = now > p.connected_s ? now - p.connected_s : now;
+                std::string note_str = p.nickname;
+                if (!p.telemetry.character_name.empty()) {
+                    if (!note_str.empty()) note_str += " · ";
+                    note_str += p.telemetry.character_name;
+                }
+                if (p.telemetry.active) {
+                    if (!p.telemetry.room_name.empty()) note_str += " @ " + p.telemetry.room_name;
+                    note_str += p.telemetry.dead
+                        ? " (DEAD)"
+                        : (" (" + std::to_string(p.telemetry.hp) + "/" + std::to_string(p.telemetry.max_hp) + " HP)");
+                }
+                w.begin_object();
+                w.key("conn").num(0).key("logged_in").boolean(true).key("name").str(p.username).key("account_id").num(p.user_id);
+                w.key("platform").str("PS2").key("platform_reported").str("PS2").key("os").str("PS2");
+                w.key("build").num(0).key("kind").str(p.transport).key("address").str(p.peer_ip ? ipv4_text(p.peer_ip) : "-");
+                w.key("region").str(p.region);
+                w.key("lobby").str(where).key("world_id").num(p.room_oid);
+                w.key("game").str(ob_game).key("game_display").str(ob_game).key("game_id").str(gid)
+                 .key("connected_since").num(since).key("connected_s").num(p.connected_s);
+                w.key("admin").boolean(false).key("moderator").boolean(false).key("note").str(note_str);
+                w.end_object();
+            }
+        };
+        emit_ob_players("reobf1", ob_snap.reobf1);
+        emit_ob_players("reobf2", ob_snap.reobf2);
+    }
     w.end_array();
     // -- games
     w.key("games").begin_array();
@@ -1854,7 +2068,7 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
     // -- sfos_regions
     w.key("sfos_regions").begin_array();
     if (games.empty() || games.contains("sfos")) {
-        for (std::int32_t rid = kLocationUsa; rid <= kLocationExperimental; ++rid) {
+        for (std::int32_t rid = kLocationUsa; rid <= kLocationFuntuna; ++rid) {
             std::size_t r_players = 0, r_games = 0;
             for (const auto& v : sessions) {
                 const std::string gid = v.game_id.empty() ? "sfos" : v.game_id;
@@ -1864,13 +2078,26 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
                 (void)wid;
                 if (srv.game_id_for_app(g.app_id) == "sfos" && g.location_id == rid) ++r_games;
             }
+            const auto [w_players, w_games] = srv.sfos_region_worker_counts(rid);
+            r_players += w_players;
+            r_games += w_games;
+            const auto w_it = srv.config().sfos_region_ports.find(rid);
+            const std::uint16_t w_port = (w_it != srv.config().sfos_region_ports.end()) ? w_it->second : 0;
             w.begin_object()
                 .key("id").num(rid)
                 .key("name").str(OmegaServer::location_name(rid))
                 .key("enabled").boolean(srv.sfos_region_enabled(rid))
                 .key("experimental").boolean(rid == kLocationExperimental)
+                .key("funtuna").boolean(rid == kLocationFuntuna)
+                .key("worker_port").num(w_port)
                 .key("players").num(r_players)
                 .key("games").num(r_games)
+                .key("fixes").begin_object()
+                    .key("tokyo_hazmat").boolean(srv.sfos_region_fix_enabled(rid, "tokyo_hazmat"))
+                    .key("carthage3_swat").boolean(srv.sfos_region_fix_enabled(rid, "carthage3_swat"))
+                    .key("ukraine_ivankov").boolean(srv.sfos_region_fix_enabled(rid, "ukraine_ivankov"))
+                    .key("audio_dialogue").boolean(srv.sfos_region_fix_enabled(rid, "audio_dialogue"))
+                .end_object()
                 .end_object();
         }
     }

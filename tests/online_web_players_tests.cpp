@@ -193,6 +193,141 @@ void test_online_web_players() {
     require(f.ask("POST", "/api/mfa", "operation=disable&code=" + code4).status == 200 &&
                 !f.accounts.find("Alice")->totp_secret.empty() == false,
             "disable player MFA with current TOTP code");
+
+    // UmbrellaNet (reobf1 / reobf2) module + live snapshot + Stage-1 survivor telemetry exposure
+    {
+        const auto portal_html = f.ask("GET", "/");
+        require(portal_html.status == 200 && has(portal_html.body, "outbreakMonitorSection") &&
+                    has(portal_html.body, "crt-scan-hdr") && has(portal_html.body, "obPortraitSvg") &&
+                    has(portal_html.body, "obItemSvg") && has(portal_html.body, "tickOutbreakLiveClocks"),
+                "player portal page embeds Outbreak CRT status monitor, vector icons, and live clock ticker");
+
+        OmegaServer::OutbreakSnapshot ob;
+        ob.running = true;
+        ob.reobf1.enabled = true;
+        ob.reobf1.online_players = 1;
+        ob.reobf1.open_rooms = 1;
+        OmegaServer::OutbreakPlayerView p1;
+        p1.user_id = 101;
+        p1.username = "kevin";
+        p1.nickname = "Kevin";
+        p1.region = "NTSC-U/C";
+        p1.transport = "SNAP";
+        p1.room_oid = 7;
+        p1.in_game = false;
+        p1.telemetry.character_id = 0;
+        p1.telemetry.character_name = "Kevin Ryman";
+        p1.telemetry.max_hp = 2300;
+        ob.reobf1.players.push_back(p1);
+
+        OmegaServer::OutbreakRoomView r1;
+        r1.room_oid = 7;
+        r1.game_id = "reobf1";
+        r1.plaza_id = 1;
+        r1.area_id = 1;
+        r1.slot_id = 2;
+        r1.name = "J's Bar";
+        r1.town_name = "Down Town";
+        r1.area_name = "Area 1";
+        r1.scenario_name = "Outbreak";
+        r1.cur_players = 1;
+        r1.max_players = 4;
+        r1.scenario_id = 1;
+        r1.difficulty = 1;
+        r1.wait_limit_s = 1800;
+        r1.age_s = 45;
+        OmegaServer::OutbreakRoomMemberView m1;
+        m1.user_id = 101;
+        m1.slot_index = 0;
+        m1.username = "kevin";
+        m1.nickname = "Kevin";
+        m1.region = "NTSC-U/C";
+        m1.transport = "SNAP";
+        m1.character_id = 0;
+        m1.is_host = true;
+        m1.telemetry = p1.telemetry;
+        r1.members.push_back(m1);
+        ob.reobf1.rooms.push_back(r1);
+
+        ob.reobf2.enabled = true;
+        ob.reobf2.online_players = 1;
+        ob.reobf2.active_matches = 1;
+        OmegaServer::OutbreakPlayerView p2;
+        p2.user_id = 202;
+        p2.username = "yoko";
+        p2.nickname = "Yoko";
+        p2.region = "PAL";
+        p2.transport = "SNAP";
+        p2.room_oid = 9;
+        p2.in_game = true;
+        p2.telemetry.active = true;
+        p2.telemetry.character_id = 6;
+        p2.telemetry.character_name = "Yoko Suzuki";
+        p2.telemetry.room_id = 12;
+        p2.telemetry.room_name = "Elephant Stage";
+        p2.telemetry.hp = 1300;
+        p2.telemetry.max_hp = 1300;
+        p2.telemetry.condition = "Fine";
+        p2.telemetry.has_backpack = true;
+        p2.telemetry.personal_item_icon = "personal_yoko";
+        p2.telemetry.personal_item_name = "Knapsack";
+        p2.telemetry.items.push_back({1, 0x38, "Green Herb", "herb_green", 1, 0, false, false});
+        p2.telemetry.pack_items.push_back({2, 0x42, "Anti-Virus", "antivirus", 1, 0, false, true});
+        ob.reobf2.players.push_back(p2);
+
+        OmegaServer::OutbreakRoomView r2;
+        r2.room_oid = 9;
+        r2.game_id = "reobf2";
+        r2.plaza_id = 2;
+        r2.area_id = 1;
+        r2.name = "Wild Things";
+        r2.scenario_name = "Wild Things";
+        r2.cur_players = 1;
+        r2.launched_players = 2;
+        r2.max_players = 4;
+        r2.scenario_id = 1;
+        r2.difficulty = 2;
+        r2.has_password = true;
+        r2.in_game = true;
+        r2.match_elapsed_s = 310;
+        OmegaServer::OutbreakRoomMemberView m2;
+        m2.user_id = 202;
+        m2.slot_index = 0;
+        m2.username = "yoko";
+        m2.nickname = "Yoko";
+        m2.region = "PAL";
+        m2.transport = "SNAP";
+        m2.character_id = 6;
+        m2.is_host = true;
+        m2.in_game_connected = true;
+        m2.telemetry = p2.telemetry;
+        r2.members.push_back(m2);
+        OmegaServer::OutbreakRoomMemberView dm;
+        dm.user_id = 303;
+        dm.slot_index = 1;
+        dm.username = "jim";
+        dm.nickname = "Jim";
+        dm.character_id = 2;
+        dm.disconnected = true;
+        dm.depart_reason = "died";
+        dm.died_elapsed_s = 185;
+        r2.departed_members.push_back(dm);
+        ob.reobf2.rooms.push_back(r2);
+
+        f.server.set_outbreak_snapshot(ob);
+        const auto sess_ob = f.ask("GET", "/api/session");
+        require(sess_ob.status == 200 && has(sess_ob.body, "\"id\":\"reobf1\"") &&
+                    has(sess_ob.body, "\"id\":\"reobf2\"") && has(sess_ob.body, "\"online_players\":2"),
+                "player portal session exposes reobf1 & reobf2 modules and live counts");
+        const auto act_ob = f.ask("GET", "/api/activity");
+        require(act_ob.status == 200 && has(act_ob.body, "\"name\":\"J's Bar\"") &&
+                    has(act_ob.body, "\"name\":\"Wild Things\"") && has(act_ob.body, "\"outbreak_rooms\"") &&
+                    has(act_ob.body, "\"outbreak_players\"") && has(act_ob.body, "\"Elephant Stage\"") &&
+                    has(act_ob.body, "\"has_backpack\":true") && has(act_ob.body, "\"depart_reason\":\"died\"") &&
+                    has(act_ob.body, "\"name\":\"Kevin\"") && has(act_ob.body, "\"name\":\"Yoko\""),
+                "player portal activity exposes live Outbreak rooms, Stage-1 telemetry, backpack items, and departed members");
+    }
+
     f.web.attach(nullptr);
     require(f.ask("GET", "/api/me").status == 503, "server detach invalidates portal sessions");
 }
