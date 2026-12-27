@@ -77,6 +77,11 @@ std::string lower_name(std::string_view name) {
 std::string name_key(std::string_view name, std::uint32_t ip) { return lower_name(name) + "@" + ipv4_text(ip); }
 std::string address_key(std::uint32_t ip) { return "@" + ipv4_text(ip); }
 
+// The port of the lobby listener that a connection of this kind comes back to: a PS2 to the SCE-RT one, a port to its own.
+std::uint16_t lobby_port(const ServerConfig& cfg, ClientKind kind) {
+    return kind == ClientKind::Original && cfg.original_port ? cfg.original_port : cfg.port;
+}
+
 // NetConnectionInfo as the login (+0x28) and join (+0x20) responses carry it: Type, two 24-byte addresses
 // {AddressType, Address[16], Port} (the login callback copies the second one, 0x00467d18), WorldID, ServerKey[64],
 // SessionKey[17], AccessKey[17].
@@ -2104,7 +2109,7 @@ void OmegaServer::on_join_channel(Conn& c, std::span<const std::uint8_t> req) {
                 }
             }
         }
-        put_connect_info(r, 0x1c, config_.public_ip, config_.original_port ? config_.original_port : config_.port, id,
+        put_connect_info(r, 0x1c, config_.public_ip, lobby_port(config_, c.kind), id,
                          c.session_key, c.game_id == "rcuya" ? c.session_key : to_hex(random_bytes(8)));
         if (c.game_id == "rcuya") {
             if (config_.nat_port) {
@@ -2629,7 +2634,7 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
         }
     }
     put_connect_info(r, 0x28, config_.public_ip,
-                     c.kind == ClientKind::Original && config_.original_port ? config_.original_port : config_.port,
+                     lobby_port(config_, c.kind),
                      login_world, c.session_key, conn_gid == "rcuya" ? c.session_key : to_hex(random_bytes(8)));
     if (conn_gid == "rcuya") {
         std::copy(config_.uya_rsa_public_key.begin(), config_.uya_rsa_public_key.end(), r.begin() + 0x60);

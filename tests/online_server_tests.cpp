@@ -3351,10 +3351,25 @@ void test_port_retail_flow() {
     put_str(find, 0x26, 32, "PortChannel");
     h.send(11, mid::FindWorldByName, find);
     require(!h.take(11, mid::FindWorldByNameResponse).empty(), "a port's channel search is answered");
+    std::vector<std::uint8_t> make = original_request(0x94, "1", pc);
+    put_i32(make, 0x2c, 64);
+    put_str(make, 0x30, 64, "PortChannel");
+    h.send(11, mid::CreateGame, make);
+    const std::int32_t channel = get_i32(h.take_one(11, mid::CreateGameResponse).body, 0x1c);
+    const auto joined_port = [&](std::uint32_t c, const std::string& key) {
+        std::vector<std::uint8_t> join = original_request(0x4c, "1", key);
+        put_i32(join, 0x28, channel);
+        h.send(c, mid::JoinChannel, join);
+        const Frame answer = h.take_one(c, mid::JoinChannelResponse);
+        require(get_i32(answer.body, 0x18) == 0, "the channel is joined");
+        return read_connect_info(answer.body, 0x1c).port;
+    };
+    require(joined_port(11, pc) == 10080, "a port that joins a channel comes back to the port listener");
     // The PS2 is not affected: its login still names its own port, and it is logged as a PS2.
     Frame ps2;
     const std::string original = original_login(h, 3, "RealPs2", &ps2);
     require(read_connect_info(ps2.body, 0x28).port == 10075 && logged("login: RealPs2 (id 3, ps2)"), "a PS2 stays a PS2");
+    require(joined_port(3, original) == 10075, "a PS2 that joins it comes back to its own listener");
     // A port's key does not open a PS2's session, nor the other way round.
     h.server.on_disconnect(11);
     h.connect_original(20);
