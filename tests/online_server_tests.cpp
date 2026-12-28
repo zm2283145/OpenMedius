@@ -6496,6 +6496,202 @@ void test_combat_ops_vita_signin_svo_and_dme() {
                     "US host decrypts EU joiner's DME UDP packet with matching RT hash");
         }
     }
+
+    // 7. Live Vita / PPSSPP wire flow through RtSession:
+    //    - MUIS & MAS have HasServerKey == 0 (0x53c5bc -> 0x53c734): client skips 0x12 and runs UNENCRYPTED
+    //      0x24 -> 0x25 -> 0x00 -> 0x21 -> 0x0B / 0x3B, receiving unencrypted server replies.
+    //    - MLS & DME receive the 64-byte server RSA modulus in ConnectInfo (HasServerKey == 1), so they run
+    //      RSA+RC ENCRYPTED 0x24 -> 0x25 -> 0x92 -> 0x93 -> 0x80 -> 0xA1 -> 0x8B, plus RT 3.02 control frames.
+    {
+        std::vector<std::shared_ptr<const rtcrypto::RsaKey>> rt_pool = {
+            std::make_shared<rtcrypto::RsaKey>(key_us),
+            std::make_shared<rtcrypto::RsaKey>(key_eu),
+        };
+        auto make_cert_hello = [](std::span<const std::uint8_t> der) {
+            ExtWriter w;
+            w.u16(1).u16(113).u16(3).u16(0x600).u16(0x400).u16(1).u16(static_cast<std::uint16_t>(der.size()));
+            for (std::uint8_t b : der) w.u8(b);
+            w.u32(0);
+            return rt_message(0x24, w.bytes());
+        };
+        auto wrap_med = [](std::uint16_t med_type, const std::vector<std::uint8_t>& body) {
+            std::vector<std::uint8_t> app;
+            if (med_type >= mid::kClass4ExtBase) {
+                app.push_back(4);
+                app.push_back(static_cast<std::uint8_t>(med_type - mid::kClass4ExtBase));
+            } else if (med_type >= mid::kClass4Base) {
+                app.push_back(4);
+                app.push_back(static_cast<std::uint8_t>(med_type - mid::kClass4Base));
+            } else {
+                app.push_back(1);
+                app.push_back(static_cast<std::uint8_t>(med_type));
+            }
+            app.insert(app.end(), body.begin(), body.end());
+            return app;
+        };
+
+        // 7a. Unencrypted MUIS connection: 0x24 -> 0x25 -> 0x00 -> 0x21 -> 0x0B Universe.
+        RtSession muis_rt(1, 0x0a010160u);
+        muis_rt.set_sfco_keys(rt_pool);
+        auto muis_h = muis_rt.feed(make_cert_hello(cert_us));
+        require(!muis_h.close && muis_h.to_client == std::vector<std::uint8_t>{0x25, 4, 0, 113, 0, 1, 0} &&
+                    !muis_rt.secure() && muis_rt.active_rsa_key() && muis_rt.active_rsa_key()->n == key_us.n,
+                "MUIS ClientHello selects US key while remaining unencrypted before 0x12");
+        std::vector<std::uint8_t> muis_conn(72, 0);
+        put_i32(muis_conn, 0, 1);
+        put_i32(muis_conn, 4, 21064);
+        auto muis_c = muis_rt.feed(rt_message(0x00, muis_conn));
+        require(!muis_c.close && muis_c.connected && !muis_rt.secure() &&
+                    muis_c.to_client.size() == 27 && muis_c.to_client[0] == 0x07,
+                "MUIS accepts unencrypted 0x00 ClientConnectTcp and sends plain 0x07");
+        srv.on_connect(201, 0x0a010160u, ClientKind::Original);
+        srv.set_conn_sfco_rsa_public_key(201, muis_rt.active_rsa_key()->n);
+        require(srv.accept_original_client(201, muis_c.app_id, muis_rt.client_info()), "MUIS conn accepted");
+        auto muis_rdy = muis_rt.feed(rt_message(0x21, std::array<std::uint8_t, 2>{0, 0}));
+        require(!muis_rdy.close && muis_rdy.to_client == std::vector<std::uint8_t>{0x1a, 2, 0, 1, 0},
+                "MUIS accepts unencrypted 0x21 ready and sends plain 0x1A");
+        inbox[201].clear();
+        auto u_req = original_request(0x24, "muis", "");
+        put_i32(u_req, 0x18, 0x37c);
+        auto muis_app = muis_rt.feed(rt_message(0x0b, wrap_med(mid::sfco::Universe, u_req)));
+        require(!muis_app.close && muis_app.medius.size() == 1, "MUIS decodes unencrypted 0x0B Universe");
+        srv.on_frame(201, muis_app.medius[0]);
+        require(inbox[201].size() == 2, "MUIS Universe produces page + universe");
+        const auto sealed_univ = muis_rt.seal(RtSession::from_server_frame(inbox[201][1]));
+        require(!sealed_univ.empty() && sealed_univ[0] == 0x0a && (sealed_univ[0] & 0x80) == 0,
+                "RtSession::seal leaves MUIS replies unencrypted when !secure_");
+        srv.on_disconnect(201);
+
+        // 7b. Unencrypted MAS connection: 0x24 -> 0x25 -> 0x00 -> 0x21 -> SessionBegin + Localization + Policy (via 0x3B MultiApp) + TicketLogin!
+        RtSession mas_rt(2, 0x0a010160u);
+        mas_rt.set_sfco_keys(rt_pool);
+        require(!mas_rt.feed(make_cert_hello(cert_eu)).close &&
+                    mas_rt.active_rsa_key() && mas_rt.active_rsa_key()->n == key_eu.n,
+                "MAS ClientHello selects EU key");
+        std::vector<std::uint8_t> mas_conn(72, 0);
+        put_i32(mas_conn, 0, 1);
+        put_i32(mas_conn, 4, 21074);
+        auto mas_c = mas_rt.feed(rt_message(0x00, mas_conn));
+        require(!mas_c.close && mas_c.connected && !mas_rt.secure(), "MAS unencrypted connect succeeds");
+        srv.on_connect(202, 0x0a010160u, ClientKind::Original);
+        srv.set_conn_sfco_rsa_public_key(202, mas_rt.active_rsa_key()->n);
+        require(srv.accept_original_client(202, mas_c.app_id, mas_rt.client_info()), "MAS conn accepted");
+        require(!mas_rt.feed(rt_message(0x21, std::array<std::uint8_t, 2>{0, 0})).close, "MAS unencrypted ready");
+        inbox[202].clear();
+
+        auto sb_out = mas_rt.feed(rt_message(0x0b, wrap_med(mid::sfco::SessionBegin, original_request(0x28, "msb", ""))));
+        require(!sb_out.close && sb_out.medius.size() == 1, "MAS unencrypted SessionBegin");
+        srv.on_frame(202, sb_out.medius[0]);
+        const std::string eu_skey = get_str(inbox[202].back().body, 0x1c, 17);
+        require((mas_rt.seal(RtSession::from_server_frame(inbox[202].back()))[0] & 0x80) == 0,
+                "MAS SessionBeginResponse sent plain");
+        inbox[202].clear();
+
+        // Bundle Localization (4/7B), Policy (1/47), and OpenPSID (4/0A) inside an RT 3.02 0x3B MultiApp frame!
+        auto loc_req = original_request(0x38, "loc", eu_skey);
+        auto pol_req = request::policy(eu_skey, false);
+        auto eu_psid = original_request(0x4d, "psid", eu_skey);
+        put_i32(eu_psid, 0x28, 32);
+        for (int i = 0; i < 16; ++i) eu_psid[0x2d + i] = static_cast<std::uint8_t>(0x50 + i);
+        std::vector<std::uint8_t> multi_body;
+        for (const auto& sub : {rt_message(0x0b, wrap_med(static_cast<std::uint16_t>(mid::kClass4ExtBase + 0x7b), loc_req)),
+                                rt_message(0x0b, wrap_med(mid::GetPolicy, pol_req)),
+                                rt_message(0x0b, wrap_med(mid::DnasSignature, eu_psid))}) {
+            multi_body.insert(multi_body.end(), sub.begin(), sub.end());
+        }
+        auto multi_out = mas_rt.feed(rt_message(0x3b, multi_body));
+        require(!multi_out.close && multi_out.medius.size() == 3, "MAS unpacks 3 Medius requests from 0x3B MultiApp");
+        for (const auto& mf : multi_out.medius) srv.on_frame(202, mf);
+        inbox[202].clear();
+
+        auto eu_tlogin = original_request(0x2a + ppsspp_ticket.size(), "tlog", eu_skey);
+        put_i32(eu_tlogin, 0x26, static_cast<std::int32_t>(ppsspp_ticket.size()));
+        std::copy(ppsspp_ticket.begin(), ppsspp_ticket.end(), eu_tlogin.begin() + 0x2a);
+        auto tl_out = mas_rt.feed(rt_message(0x0b, wrap_med(mid::sfco::TicketLogin, eu_tlogin)));
+        require(!tl_out.close && tl_out.medius.size() == 1, "MAS unencrypted TicketLogin");
+        srv.on_frame(202, tl_out.medius[0]);
+        const auto& eu_tr = inbox[202].back().body;
+        rtcrypto::Block mls_srv_pub{};
+        std::copy_n(eu_tr.begin() + 0x1d + 0x60, 64, mls_srv_pub.begin());
+        const std::string eu_mls_skey = get_str(eu_tr, 0xbd, 17);
+        require(get_i32(eu_tr, 0x15) == 0 && mls_srv_pub == key_eu.n && eu_mls_skey == eu_skey &&
+                    (mas_rt.seal(RtSession::from_server_frame(inbox[202].back()))[0] & 0x80) == 0,
+                "Unencrypted MAS TicketLogin returns EU 64-byte RSA public key for encrypted MLS reconnect");
+        srv.on_disconnect(202);
+
+        // 7c. Encrypted MLS connection using the 64-byte RSA public key from TicketLoginResponse:
+        //     0x24 -> 0x25 -> 0x92 -> 0x93 -> 0x80 -> 0xA1 -> RT 3.02 control frames -> 0x8B Channel/Create/Join!
+        rtcrypto::Block mls_rc{};
+        mls_rc.fill(0x5c);
+        RtSession mls_rt(3, 0x0a010160u);
+        mls_rt.set_security(nullptr, true, [&] { return mls_rc; });
+        mls_rt.set_sfco_keys(rt_pool);
+        require(!mls_rt.feed(make_cert_hello(cert_eu)).close, "MLS ClientHello");
+        auto kex = mls_rt.feed(encrypted_message(0x12, {key_us.n.begin(), key_us.n.end()}, 7, mls_rc, &mls_srv_pub));
+        require(!kex.close && mls_rt.secure() && !kex.to_client.empty() && kex.to_client[0] == 0x93,
+                "MLS completes RSA 0x92 -> 0x93 key exchange");
+        std::vector<std::uint8_t> mls_conn_b(106, 0);
+        put_i32(mls_conn_b, 0, 1);
+        put_i32(mls_conn_b, 4, 21074);
+        std::copy(key_us.n.begin(), key_us.n.end(), mls_conn_b.begin() + 8);
+        put_str(mls_conn_b, 72, 17, eu_mls_skey);
+        auto mls_c = mls_rt.feed(encrypted_message(0x00, mls_conn_b, 3, mls_rc));
+        const auto mls_acc = open_messages(mls_c.to_client, mls_rc);
+        require(!mls_c.close && mls_c.connected && mls_acc.size() == 1 && mls_acc[0].encrypted && mls_acc[0].type == 0x07,
+                "MLS encrypted 0x80 connect returns encrypted 0x87 accept");
+        srv.on_connect(203, 0x0a010160u, ClientKind::Original);
+        srv.set_conn_sfco_rsa_public_key(203, mls_rt.active_rsa_key()->n);
+        require(srv.accept_original_client(203, mls_c.app_id, mls_rt.client_info(), mls_c.connect_session_key),
+                "MLS session resumed");
+        auto mls_rdy = mls_rt.feed(encrypted_message(0x21, {0, 0}, 3, mls_rc));
+        const auto mls_done = open_messages(mls_rdy.to_client, mls_rc);
+        require(!mls_rdy.close && mls_done.size() == 1 && mls_done[0].encrypted && mls_done[0].type == 0x1a,
+                "MLS encrypted 0xA1 ready returns encrypted 0x9A complete");
+
+        // Verify benign RT 3.02 control frames (0x0E aggtime, 0x1F server echo, 0x2B wallclock, 0x2D timebase, 0x35 maxmsglen) never close MLS!
+        require(!mls_rt.feed(encrypted_message(0x0e, {10, 0}, 3, mls_rc)).close, "0x0E aggtime accepted");
+        const auto e1f = open_messages(mls_rt.feed(encrypted_message(0x1f, {0x55}, 3, mls_rc)).to_client, mls_rc);
+        require(e1f.size() == 1 && e1f[0].type == 0x1f && e1f[0].encrypted, "0x1F echoed encrypted");
+        const auto w2c = open_messages(mls_rt.feed(rt_message(0xab, {})).to_client, mls_rc);
+        require(w2c.size() == 1 && w2c[0].type == 0x2c && w2c[0].data.size() == 8, "0x2B wallclock query answered with 0x2C");
+        const auto t2e = open_messages(mls_rt.feed(encrypted_message(0x2d, {1, 2, 3, 4}, 3, mls_rc)).to_client, mls_rc);
+        require(t2e.size() == 1 && t2e[0].type == 0x2e && t2e[0].data.size() == 8, "0x2D timebase query answered with 0x2E");
+        const auto m36 = open_messages(mls_rt.feed(encrypted_message(0x35, {0x00, 0x10}, 3, mls_rc)).to_client, mls_rc);
+        require(m36.size() == 1 && m36[0].type == 0x36 && m36[0].data == std::vector<std::uint8_t>{0x00, 0x10},
+                "0x35 ClientMaxMsglen answered with 0x36 ServerMaxMsglen");
+
+        inbox[203].clear();
+        auto ch_req = original_request(0x1a, "mch", "");
+        put_i32(ch_req, 0x16, 0x000a0001);
+        auto ch_out = mls_rt.feed(encrypted_message(0x0b, wrap_med(mid::ChannelListExtraInfo, ch_req), 3, mls_rc));
+        srv.on_frame(203, ch_out.medius.at(0));
+        const std::int32_t mls_ch = get_i32(inbox[203].back().body, 0x1c);
+        require((mls_rt.seal(RtSession::from_server_frame(inbox[203].back()))[0] & 0x80) != 0,
+                "RtSession::seal encrypts MLS replies once secure_ == true");
+        auto jch_req = original_request(0x4c, "mjch", eu_mls_skey);
+        put_i32(jch_req, 0x28, mls_ch);
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(mid::JoinChannel, jch_req), 3, mls_rc)).medius.at(0));
+        require(get_i32(inbox[203].back().body, 0x18) == 0, "MLS JoinChannel succeeds");
+
+        auto cg_req = original_request(0xe8, "mcg", eu_mls_skey);
+        put_i32(cg_req, 0x28, 21074);
+        put_i32(cg_req, 0x2c, 1);
+        put_i32(cg_req, 0x30, 4);
+        put_str(cg_req, 0x38, 64, "Ppsspp_EU_1_1");
+        put_i32(cg_req, 0xb8, -1);
+        put_i32(cg_req, 0xe0, 4);
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(mid::sfco::CreateGame, cg_req), 3, mls_rc)).medius.at(0));
+        const std::int32_t eu_game = get_i32(inbox[203].back().body, 0x1c);
+        auto jg_req = request::join_game(eu_mls_skey, static_cast<std::uint32_t>(eu_game), "");
+        put_i32(jg_req, 0x50, 4);
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(mid::JoinGameRequest, jg_req), 3, mls_rc)).medius.at(0));
+        const auto& eu_jgr = inbox[203].back().body;
+        rtcrypto::Block dme_pub{};
+        std::copy_n(eu_jgr.begin() + 0x58, 64, dme_pub.begin());
+        require(get_i32(eu_jgr, 0x18) == 0 && dme_pub == key_eu.n,
+                "Encrypted MLS JoinGameResponse supplies EU 64-byte RSA public key for DME");
+        srv.on_disconnect(203);
+    }
     std::filesystem::remove(acct_file);
 }
 

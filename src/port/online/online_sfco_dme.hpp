@@ -96,6 +96,7 @@ private:
     static constexpr std::uint8_t kRtClientSetRecvFlag = 0x0d;
     static constexpr std::uint8_t kRtClientSetAggTime = 0x0e;
     static constexpr std::uint8_t kRtClientFlushAll = 0x0f;
+    static constexpr std::uint8_t kRtClientFlushSingle = 0x10;
     static constexpr std::uint8_t kRtClientCryptKeyPublic = 0x12;
     static constexpr std::uint8_t kRtServerCryptKeyPeer = 0x13;
     static constexpr std::uint8_t kRtClientConnectTcpAuxUdp = 0x15;
@@ -104,12 +105,21 @@ private:
     static constexpr std::uint8_t kRtServerInfoAuxUdp = 0x18;
     static constexpr std::uint8_t kRtServerConnectAcceptAuxUdp = 0x19;
     static constexpr std::uint8_t kRtServerConnectComplete = 0x1a;
+    static constexpr std::uint8_t kRtServerEchoQuery = 0x1f;
+    static constexpr std::uint8_t kRtClientDisconnectWithReason = 0x20;
     static constexpr std::uint8_t kRtClientConnectReadyTcp = 0x21;
     static constexpr std::uint8_t kRtClientHello = 0x24;
     static constexpr std::uint8_t kRtServerHello = 0x25;
-    static constexpr std::uint8_t kRtClientDisconnectWithReason = 0x2b;
+    static constexpr std::uint8_t kRtClientWallclockQuery = 0x2b;
+    static constexpr std::uint8_t kRtServerWallclockQueryNotify = 0x2c;
     static constexpr std::uint8_t kRtClientTimebaseQuery = 0x2d;
     static constexpr std::uint8_t kRtServerTimebaseQueryNotify = 0x2e;
+    static constexpr std::uint8_t kRtClientAppBroadcastQos = 0x32;
+    static constexpr std::uint8_t kRtClientAppSingleQos = 0x33;
+    static constexpr std::uint8_t kRtClientAppListQos = 0x34;
+    static constexpr std::uint8_t kRtClientMaxMsglen = 0x35;
+    static constexpr std::uint8_t kRtServerMaxMsglen = 0x36;
+    static constexpr std::uint8_t kRtClientMultiApp = 0x3b;
 
     void log(const std::string& line) const {
         if (log_) log_(line);
@@ -268,12 +278,13 @@ private:
                     std::vector<std::uint8_t>& plain_out, bool allow_plain = false) {
         if ((type & rtmsg::kEncrypted) == 0 || raw.empty()) {
             const std::uint8_t base = static_cast<std::uint8_t>(type & 0x7f);
-            if (c.secure && !allow_plain && (type & rtmsg::kEncrypted) == 0 &&
+            if (c.secure && !allow_plain && (type & rtmsg::kEncrypted) == 0 && !raw.empty() &&
                 base != kRtClientDisconnect0 && base != kRtClientDisconnect &&
                 base != kRtClientDisconnectWithReason &&
-                !(c.connected && (base == kRtClientEcho || base == kRtClientSetRecvFlag ||
-                                  base == kRtClientSetAggTime || base == kRtClientFlushAll ||
-                                  base == kRtClientTimebaseQuery))) {
+                !(c.connected && (base == kRtClientEcho || base == kRtServerEchoQuery ||
+                                  (base >= kRtClientSetRecvFlag && base <= kRtClientFlushSingle) ||
+                                  base == kRtClientWallclockQuery || base == kRtClientTimebaseQuery ||
+                                  base == kRtClientMaxMsglen))) {
                 return false;
             }
             plain_out.assign(raw.begin(), raw.end());
@@ -318,20 +329,17 @@ private:
     }
 
     std::shared_ptr<const rtcrypto::RsaKey> select_hello_key(std::span<const std::uint8_t> cert_bytes) const {
-        if (!cert_bytes.empty()) {
-            if (const auto mod = rtcrypto::extract_der_rsa512_modulus(cert_bytes)) {
-                for (const auto& k : sfco_keys_) {
-                    if (k && k->n == *mod) return k;
+            if (!cert_bytes.empty()) {
+                if (const auto mod = rtcrypto::extract_der_rsa512_modulus(cert_bytes)) {
+                    for (const auto& k : sfco_keys_) {
+                        if (k && k->n == *mod) return k;
+                    }
+                    if (fallback_key_ && fallback_key_->n == *mod) return fallback_key_;
                 }
-                if (fallback_key_ && fallback_key_->n == *mod) return fallback_key_;
             }
-            if (sfco_keys_.size() == 1) return sfco_keys_.front();
-            if (sfco_keys_.empty()) return fallback_key_;
-            return nullptr;
+            if (!sfco_keys_.empty()) return sfco_keys_.front();
+            return fallback_key_;
         }
-        if (!sfco_keys_.empty()) return sfco_keys_.front();
-        return fallback_key_;
-    }
 
     void on_tcp_raw(std::uint32_t conn, std::span<const std::uint8_t> bytes) {
         auto it = clients_.find(conn);
@@ -352,6 +360,13 @@ private:
             c.tcp_buf.erase(c.tcp_buf.begin(), c.tcp_buf.begin() + static_cast<std::ptrdiff_t>(3 + wire_len));
             std::vector<std::uint8_t> plain;
             if (!decrypt_rt(c, type, raw, plain)) {
+                char diag[160];
+                std::snprintf(diag, sizeof diag,
+                              "sfco dme: decrypt/frame rejected on conn %u (type=0x%02x base=0x%02x secure=%d "
+                              "connected=%d ready=%d len=%zu), closing",
+                              c.conn, static_cast<unsigned>(type), static_cast<unsigned>(type & 0x7f),
+                              c.secure ? 1 : 0, c.connected ? 1 : 0, c.ready ? 1 : 0, raw.size());
+                log(diag);
                 tcp_.close(conn);
                 return;
             }
@@ -419,10 +434,19 @@ private:
         }
         case kRtClientConnectTcpAuxUdp:
         case kRtClientConnectTcp: {
-            if (!c.secure || c.connected || (p.size() != 72 && p.size() != 89 && p.size() != 106) ||
-                !games::is_sfco(get_i32(p, 4))) {
+            if (!c.hello || c.connected || (c.secure && (wire_type & rtmsg::kEncrypted) == 0) ||
+                (!c.secure && (wire_type & rtmsg::kEncrypted) != 0) ||
+                (p.size() != 72 && p.size() != 89 && p.size() != 106) || !games::is_sfco(get_i32(p, 4))) {
+                char diag[160];
+                std::snprintf(diag, sizeof diag,
+                              "sfco dme: invalid connect on conn %u (type=0x%02x secure=%d len=%zu)",
+                              c.conn, static_cast<unsigned>(wire_type), c.secure ? 1 : 0, p.size());
+                log(diag);
                 tcp_.close(c.conn);
                 return;
+            }
+            if (!c.secure && p.size() >= 8 + rtcrypto::kBlock) {
+                std::copy_n(p.begin() + 8, rtcrypto::kBlock, c.client_rsa_pub.begin());
             }
             c.world_id = static_cast<std::uint32_t>(get_i32(p, 0));
             if (c.world_id == 0) c.world_id = 1;
@@ -485,26 +509,64 @@ private:
         case kRtClientSetRecvFlag:
         case kRtClientSetAggTime:
         case kRtClientFlushAll:
+        case kRtClientFlushSingle:
         case kRtServerEcho:
             return;
         case kRtClientEcho:
             send_tcp_ctrl(c, kRtClientEcho, p);
             return;
+        case kRtServerEchoQuery:
+            send_tcp_ctrl(c, kRtServerEchoQuery, p);
+            return;
+        case kRtClientWallclockQuery: {
+            const std::uint8_t wall[8] = {};
+            send_tcp_ctrl(c, kRtServerWallclockQueryNotify, wall);
+            return;
+        }
         case kRtClientTimebaseQuery: {
-            if (p.size() < 4) return;
+            std::uint8_t reply[8] = {};
+            if (p.size() >= 4) std::copy_n(p.begin(), 4, reply);
             const std::uint64_t start = world_start_ms_.count(c.world_id) ? world_start_ms_[c.world_id] : now_ms();
             const auto elapsed = static_cast<std::uint32_t>(now_ms() - start);
-            std::uint8_t reply[8];
-            std::copy_n(p.begin(), 4, reply);
             put_i32(reply, 4, static_cast<std::int32_t>(elapsed));
             send_tcp_ctrl(c, kRtServerTimebaseQueryNotify, reply);
             return;
         }
-        case kRtClientAppBroadcast:
-        case kRtClientAppSingle:
-        case kRtClientAppList:
-            forward_app(c, base, p, false);
+        case kRtClientMaxMsglen: {
+            if (p.size() >= 2 && p.size() <= 4) {
+                send_tcp_ctrl(c, kRtServerMaxMsglen, p.subspan(0, 2));
+            }
             return;
+        }
+        case kRtClientAppBroadcast:
+        case kRtClientAppBroadcastQos:
+            forward_app(c, kRtClientAppBroadcast, p, false);
+            return;
+        case kRtClientAppSingle:
+        case kRtClientAppSingleQos:
+            forward_app(c, kRtClientAppSingle, p, false);
+            return;
+        case kRtClientAppList:
+        case kRtClientAppListQos:
+            forward_app(c, kRtClientAppList, p, false);
+            return;
+        case kRtClientMultiApp: {
+            std::size_t sub_off = 0;
+            while (sub_off + 3 <= p.size()) {
+                const std::uint8_t sub_type = p[sub_off];
+                const std::uint16_t sub_len = get_u16_le(p, sub_off + 1);
+                const std::size_t sub_wire =
+                    sub_len + (((sub_type & rtmsg::kEncrypted) && sub_len != 0) ? 4u : 0u);
+                if (sub_off + 3 + sub_wire > p.size() || (sub_type & 0x7f) == kRtClientMultiApp) break;
+                std::vector<std::uint8_t> sub_plain;
+                if (decrypt_rt(c, sub_type, p.subspan(sub_off + 3, sub_wire), sub_plain, true)) {
+                    handle_tcp_message(c, sub_type, static_cast<std::uint8_t>(sub_type & 0x7f), sub_plain);
+                    if (!clients_.count(c.conn)) return;
+                }
+                sub_off += 3 + sub_wire;
+            }
+            return;
+        }
         case kRtClientDisconnect0:
         case kRtClientDisconnect:
         case kRtClientDisconnectWithReason:
@@ -542,14 +604,22 @@ private:
                 c.udp->send_to(ip, port, seal_rt(c, kRtServerConnectAcceptAuxUdp, accept));
                 log("sfco dme: Aux UDP connected for world " + std::to_string(c.world_id) + " player " +
                     std::to_string(c.dme_player_id) + " from " + ipv4_text(ip) + ":" + std::to_string(port));
-            } else if (base == kRtClientEcho) {
+            } else if (base == kRtClientEcho || base == kRtServerEchoQuery) {
                 c.udp_peer_ip = ip;
                 c.udp_peer_port = port;
-                c.udp->send_to(ip, port, seal_rt(c, kRtClientEcho, plain));
-            } else if (base == kRtClientAppBroadcast || base == kRtClientAppSingle || base == kRtClientAppList) {
+                c.udp->send_to(ip, port, seal_rt(c, base, plain));
+            } else if (base == kRtClientAppBroadcast || base == kRtClientAppBroadcastQos) {
                 c.udp_peer_ip = ip;
                 c.udp_peer_port = port;
-                forward_app(c, base, plain, true);
+                forward_app(c, kRtClientAppBroadcast, plain, true);
+            } else if (base == kRtClientAppSingle || base == kRtClientAppSingleQos) {
+                c.udp_peer_ip = ip;
+                c.udp_peer_port = port;
+                forward_app(c, kRtClientAppSingle, plain, true);
+            } else if (base == kRtClientAppList || base == kRtClientAppListQos) {
+                c.udp_peer_ip = ip;
+                c.udp_peer_port = port;
+                forward_app(c, kRtClientAppList, plain, true);
             }
         }
     }

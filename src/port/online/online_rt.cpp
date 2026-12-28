@@ -311,9 +311,28 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
                 out.close = true;
                 return;
             }
-        } else if (ctx == rtcrypto::kCtxClientSession && secure_) {
-            rtcrypto::rc_decrypt(rc_key_, h, data);
-            if (rtcrypto::rt_hash(data, ctx) != h) {
+        } else if ((ctx == rtcrypto::kCtxClientSession ||
+                    (sfco_hello_ && (ctx == rtcrypto::kCtxServerSession || ctx == 2))) &&
+                   secure_) {
+            bool rc_ok = false;
+            if (sfco_hello_) {
+                const std::size_t pref = (base == rtmsg::ClientAppSingle || base == 0x33 || base == 0x1b) ? 2 : 0;
+                for (std::size_t sk : {pref, pref == 0 ? std::size_t(2) : std::size_t(0)}) {
+                    if (p.size() < 4 + sk) continue;
+                    std::vector<std::uint8_t> cand(p.begin() + 4, p.end());
+                    std::span<std::uint8_t> sub(cand.data() + sk, cand.size() - sk);
+                    rtcrypto::rc_decrypt(rc_key_, h, sub);
+                    if (rtcrypto::rt_hash(sub, ctx) == h) {
+                        plain = std::move(cand);
+                        rc_ok = true;
+                        break;
+                    }
+                }
+            } else {
+                rtcrypto::rc_decrypt(rc_key_, h, data);
+                rc_ok = (rtcrypto::rt_hash(data, ctx) == h);
+            }
+            if (!rc_ok) {
                 out.log.push_back(std::string(head) + ": RC (context 3) hash differs; dropped");
                 return;
             }
@@ -365,7 +384,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
                 }
                 if (!chosen_key && server_key_ && server_key_->n == *mod) chosen_key = server_key_;
             }
-            if (!chosen_key && sfco_keys_.size() == 1) chosen_key = sfco_keys_.front();
+            if (!chosen_key && !sfco_keys_.empty()) chosen_key = sfco_keys_.front();
             else if (!chosen_key && sfco_keys_.empty()) chosen_key = server_key_;
         } else {
             if (!sfco_keys_.empty()) chosen_key = sfco_keys_.front();
@@ -373,7 +392,12 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         }
         if (type != base || sfco_hello_ || secure_ || connected_ || uya_only_ || !chosen_key || !encrypt_replies_ ||
             format != 1 || version != 113 || !level_one || !hello.ok() || !hello.at_end()) {
-            out.log.push_back("rt: invalid or unsupported hello, closing");
+            char diag[160];
+            std::snprintf(diag, sizeof diag,
+                          "rt: invalid or unsupported hello (type=0x%02x fmt=%u ver=%u lvl1=%d key=%d len=%zu), closing",
+                          static_cast<unsigned>(type), static_cast<unsigned>(format), static_cast<unsigned>(version),
+                          level_one ? 1 : 0, chosen_key ? 1 : 0, p.size());
+            out.log.push_back(diag);
             out.close = true;
             return;
         }
@@ -382,26 +406,67 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         reply(out.to_client, rtmsg::ServerHello, ExtWriter().u16(113).u16(1).bytes());
         return;
     }
-    if (sfco_hello_ && base != rtmsg::ClientDisconnect) {
+    if (sfco_hello_ && base != rtmsg::ClientDisconnect && base != 0x20) {
+        const auto is_sfco_connect = [](std::uint8_t b) {
+            return b == rtmsg::ClientConnectTcp || b == rtmsg::ClientConnectUdp;
+        };
+        const auto is_sfco_ready = [&](std::uint8_t b) {
+            return (b == rtmsg::ClientConnectReadyTcp && p.size() >= 1) || b == 0x17;
+        };
+        const auto is_sfco_post_ready = [](std::uint8_t b) {
+            return b == rtmsg::ClientAppToServer || b == rtmsg::ClientAppList || b == rtmsg::ClientAppSingle ||
+                   b == 0x04 || b == rtmsg::ClientEcho || (b >= 0x0d && b <= 0x10) || b == 0x1f ||
+                   (b >= 0x27 && b <= 0x3b);
+        };
         bool valid = false;
         if (!secure_) {
-            valid = base == rtmsg::ClientCryptKeyPublic && encryption_context == rtcrypto::kCtxRsa;
-        } else if (encryption_context == rtcrypto::kCtxClientSession) {
-            if (!connected_) valid = base == rtmsg::ClientConnectTcp;
-            else if (!sfco_ready_) valid = base == rtmsg::ClientConnectReadyTcp && p.size() == 2;
-            else valid = base == rtmsg::ClientAppToServer || base == rtmsg::ClientEcho;
+            // On MLS/DME (ConnectInfo carries the 64-byte server RSA modulus), HasServerKey==1 so the client sends
+            // RSA-encrypted 0x92 (ClientCryptKeyPublic). On MUIS/MAS (connected by hostname or UniverseResponse IP:port
+            // with no server RSA modulus), HasServerKey==0 (EBOOT.elf 0x53c734) so the client skips 0x12 and runs
+            // unencrypted after ServerHello.
+            if (!connected_ && base == rtmsg::ClientCryptKeyPublic && encryption_context == rtcrypto::kCtxRsa) {
+                valid = true;
+            } else if (!encryption_context && (type & rtmsg::kEncrypted) == 0) {
+                if (!connected_) valid = is_sfco_connect(base);
+                else if (!sfco_ready_) valid = is_sfco_ready(base);
+                else valid = is_sfco_post_ready(base);
+            }
+        } else {
+            const bool enc_ok =
+                (encryption_context == rtcrypto::kCtxClientSession ||
+                 encryption_context == rtcrypto::kCtxServerSession || encryption_context == 2) ||
+                p.empty() ||
+                (connected_ && !encryption_context &&
+                 (base == rtmsg::ClientEcho || (base >= 0x0d && base <= 0x10) || base == 0x1f ||
+                  base == 0x2b || base == 0x2d || base == 0x35));
+            if (enc_ok) {
+                if (!connected_) valid = is_sfco_connect(base);
+                else if (!sfco_ready_) valid = is_sfco_ready(base);
+                else valid = is_sfco_post_ready(base);
+            }
         }
         if (!valid) {
-            out.log.push_back("rt: unexpected Combat Ops handshake or message, closing");
+            char diag[192];
+            std::snprintf(diag, sizeof diag,
+                          "rt: unexpected Combat Ops handshake or message (type=0x%02x base=0x%02x ctx=%d secure=%d "
+                          "connected=%d ready=%d len=%zu), closing",
+                          static_cast<unsigned>(type), static_cast<unsigned>(base),
+                          encryption_context ? static_cast<int>(*encryption_context) : -1,
+                          secure_ ? 1 : 0, connected_ ? 1 : 0, sfco_ready_ ? 1 : 0, p.size());
+            out.log.push_back(diag);
             out.close = true;
             return;
         }
     }
     switch (base) {
-    case rtmsg::ClientConnectTcp: {
+    case rtmsg::ClientConnectTcp:
+    case rtmsg::ClientConnectUdp: {
         if (sfco_hello_) {
             if ((p.size() != 72 && p.size() != 89 && p.size() != 106) || !games::is_sfco(get_i32(p, 4))) {
-                out.log.push_back("rt: invalid Combat Ops connect, closing");
+                char diag[128];
+                std::snprintf(diag, sizeof diag, "rt: invalid Combat Ops connect (len=%zu app=%d), closing",
+                              p.size(), p.size() >= 8 ? static_cast<int>(get_i32(p, 4)) : 0);
+                out.log.push_back(diag);
                 out.close = true;
                 return;
             }
@@ -416,6 +481,10 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             put_str(accept, 8, 16, address);
             reply(out.to_client, rtmsg::ServerConnectAccept, accept);
             out.connected = connected_ = true;
+            return;
+        }
+        if (base == rtmsg::ClientConnectUdp) {
+            out.log.push_back(std::string(head) + ": connect (UDP kind) on the TCP stream; ignored");
             return;
         }
         if (connected_ || p.size() < 9 + rtcrypto::kBlock) {
@@ -459,9 +528,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         out.log.push_back(std::string(head) + ": the client's RSA public key");
         crypt_key_public(p, out);
         return;
-    case rtmsg::ClientConnectUdp:
-        out.log.push_back(std::string(head) + ": connect (UDP kind) on the TCP stream; ignored");
-        return;
+    case 0x17:
     case rtmsg::ClientConnectReadyTcp: {
         if (sfco_hello_) sfco_ready_ = true;
         const std::uint8_t done[2] = {1, 0};
@@ -477,26 +544,69 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         out.log.push_back(std::string(head) + (sfco_hello_ ? ": echo answered" : ": echo " + hex_preview(p) + ", answered (type 5)"));
         return;
     }
+    case 0x1f: {
+        reply(out.to_client, 0x1f, p);
+        if (sfco_hello_) out.log.push_back(std::string(head) + ": server echo answered");
+        return;
+    }
     case rtmsg::ClientDisconnect:
+    case 0x20:
         out.log.push_back(std::string(head) + ": the client disconnects");
         out.close = true;
         return;
-    case rtmsg::ServerCheatQuery: {
-        if (!connected_) {
-            out.log.push_back(std::string(head) + ": cheat query before the connect, ignored");
+    case 0x0d:
+    case 0x0e:
+    case 0x0f:
+    case 0x10:
+    case 0x27:
+    case 0x29:
+    case 0x2f:
+        if (!sfco_hello_) out.log.push_back(std::string(head) + ": not handled, " + hex_preview(p));
+        return;
+    case 0x2b: {
+        if (sfco_hello_) {
+            const std::uint8_t wall[8] = {};
+            reply(out.to_client, 0x2c, wall);
             return;
         }
-        Frame f;
-        f.type = rt::CheatQuery;
-        f.body.assign(p.begin(), p.end());
-        out.medius.push_back(std::move(f));
+        out.log.push_back(std::string(head) + ": not handled, " + hex_preview(p));
         return;
+    }
+    case 0x2d: {
+        if (sfco_hello_) {
+            std::uint8_t tb[8] = {};
+            if (p.size() >= 4) std::copy_n(p.begin(), 4, tb);
+            reply(out.to_client, 0x2e, tb);
+            return;
+        }
+        out.log.push_back(std::string(head) + ": not handled, " + hex_preview(p));
+        return;
+    }
+    case 0x35: {
+        if (sfco_hello_ && (p.size() >= 2 && p.size() <= 4) &&
+            p[0] != rtmsg::kMediusChannel && p[0] != rtmsg::kMediusClass4Channel && p[0] != rtmsg::kMgclChannel) {
+            reply(out.to_client, 0x36, p.subspan(0, 2));
+            return;
+        }
+        if (!sfco_hello_) {
+            out.log.push_back(std::string(head) + ": not handled, " + hex_preview(p));
+            return;
+        }
+        [[fallthrough]];
     }
     case rtmsg::ClientAppToServer:
     case rtmsg::ClientAppSingle:
-    case rtmsg::ClientAppList: {
+    case rtmsg::ClientAppList:
+    case 0x04:
+    case 0x32:
+    case 0x33:
+    case 0x34:
+    case 0x36: {
         std::span<const std::uint8_t> body = p;
-        if (base != rtmsg::ClientAppToServer) {
+        const bool has_target_prefix =
+            sfco_hello_ ? (base == rtmsg::ClientAppSingle || base == 0x04 || base == 0x33 || base == 0x34)
+                        : (base != rtmsg::ClientAppToServer);
+        if (has_target_prefix) {
             if (body.size() < 2) return;
             body = body.subspan(2);
         }
@@ -528,8 +638,37 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         out.medius.push_back(std::move(f));
         return;
     }
+    case rtmsg::ServerCheatQuery: {
+        if (!connected_) {
+            out.log.push_back(std::string(head) + ": cheat query before the connect, ignored");
+            return;
+        }
+        Frame f;
+        f.type = rt::CheatQuery;
+        f.body.assign(p.begin(), p.end());
+        out.medius.push_back(std::move(f));
+        return;
+    }
+    case 0x3b: {
+        if (!sfco_hello_) {
+            out.log.push_back(std::string(head) + ": not handled, " + hex_preview(p));
+            return;
+        }
+        std::size_t sub_off = 0;
+        while (sub_off + 3 <= p.size()) {
+            const std::uint8_t sub_type = p[sub_off];
+            std::size_t sub_len =
+                static_cast<std::size_t>(p[sub_off + 1]) | (static_cast<std::size_t>(p[sub_off + 2]) << 8);
+            if ((sub_type & rtmsg::kEncrypted) && sub_len != 0) sub_len += 4;
+            if (sub_off + 3 + sub_len > p.size() || (sub_type & 0x7f) == 0x3b) break;
+            message(sub_type, p.subspan(sub_off + 3, sub_len), out);
+            if (out.close) break;
+            sub_off += 3 + sub_len;
+        }
+        return;
+    }
     default:
-        out.log.push_back(std::string(head) + ": not handled, " + hex_preview(p));
+        out.log.push_back(std::string(head) + (sfco_hello_ ? ": ignored" : ": not handled, " + hex_preview(p)));
         return;
     }
 }
