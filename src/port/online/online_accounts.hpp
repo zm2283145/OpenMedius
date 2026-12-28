@@ -52,6 +52,11 @@ struct Account {
     std::uint32_t last_ip = 0;          // most recent IPv4 address used by this account (0: unknown)
     std::string sfco_psid_hash;         // SHA-256 hex digest of bound 16-byte OpenPSID for Combat Ops (empty: unbound)
 
+    static std::string_view effective_game_id(std::string_view gid) {
+        return gid.empty() ? std::string_view("sfos") : gid;
+    }
+    std::string_view effective_game() const { return effective_game_id(game_id); }
+
     bool banned_at(std::uint64_t now) const { return ban_until != 0 && (ban_until == kBanForever || now < ban_until); }
     bool can_moderate_game(std::string_view gid) const {
         if (admin || moderator) return true;
@@ -59,10 +64,8 @@ struct Account {
         return mod_games.contains(std::string(gid));
     }
     bool can_access_game(std::string_view gid, bool separate_users) const {
-        if (!separate_users || admin || moderator || gid.empty() || game_id == "all") return true;
-        if (mod_games.contains(std::string(gid))) return true;
-        const std::string_view acct_gid = game_id.empty() ? std::string_view("sfos") : std::string_view(game_id);
-        return acct_gid == gid;
+        if (!separate_users || gid.empty() || game_id == "all") return true;
+        return effective_game() == gid;
     }
 };
 
@@ -82,8 +85,10 @@ public:
     void save() const;
     void use_postgres(PostgresPlayerStore& storage) { postgres_ = &storage; }
 
-    CreateResult create(std::string_view name, std::string_view password, std::uint64_t now, std::uint32_t* id_out = nullptr);
-    CheckResult check(std::string_view name, std::string_view password, std::uint64_t now, const Account** out = nullptr) const;
+    CreateResult create(std::string_view name, std::string_view password, std::uint64_t now,
+                        std::uint32_t* id_out = nullptr, std::string_view game_scope = {});
+    CheckResult check(std::string_view name, std::string_view password, std::uint64_t now,
+                      const Account** out = nullptr, std::string_view game_scope = {}) const;
 
     // 132on2h: the same two operations with the PBKDF2 work taken out, so a server can run it on worker threads
     // (pbkdf2_sha256(password, params.salt, params.iterations, 32) is pure): create() == the checks, new_hash_params,
@@ -92,30 +97,46 @@ public:
         std::vector<std::uint8_t> salt;
         std::uint32_t iterations = 0;
     };
-    HashParams new_hash_params() const;                     // a fresh random salt at the store's cost
-    HashParams hash_params(std::string_view name) const;    // the account's; an unknown name gets a dummy of equal cost
+    HashParams new_hash_params() const;  // a fresh random salt at the store's cost
+    HashParams hash_params(std::string_view name, std::string_view game_scope = {}) const;
     CreateResult create_with_digest(std::string_view name, const HashParams& params, std::span<const std::uint8_t> digest,
-                                    std::uint64_t now, std::uint32_t* id_out = nullptr);
+                                    std::uint64_t now, std::uint32_t* id_out = nullptr,
+                                    std::string_view game_scope = {});
     CheckResult check_digest(std::string_view name, std::span<const std::uint8_t> digest, std::uint64_t now,
-                             const Account** out = nullptr) const;
+                             const Account** out = nullptr, std::string_view game_scope = {}) const;
     // After a successful check: rehashes the password with the store's iteration count when the account's digest
     // used fewer (true: changed, save the store).
     bool upgrade_hash(std::uint32_t id, std::string_view password);
 
-    const Account* find(std::string_view name) const;  // case-insensitive
+    const Account* find(std::string_view name, std::string_view game_scope = {}) const;  // case-insensitive
+    const Account* find_exact_game(std::string_view name, std::string_view game_scope) const;
     const Account* find(std::uint32_t id) const;
-    bool set_admin(std::string_view name, bool admin);
-    bool set_moderator(std::string_view name, bool moderator);
-    bool set_game_id(std::string_view name, std::string_view game_id);
-    bool set_mod_games(std::string_view name, const std::set<std::string>& games);
-    bool add_mod_game(std::string_view name, std::string_view game_id);
-    bool remove_mod_game(std::string_view name, std::string_view game_id);
-    bool set_totp(std::string_view name, std::string_view base32_secret);
-    bool verify_and_consume_totp(std::string_view name, std::string_view code, std::uint64_t now);
-    bool ban(std::string_view name, std::uint64_t until, std::string_view reason);
-    bool unban(std::string_view name);
-    bool set_password(std::string_view name, std::string_view password);
+    bool set_admin(std::string_view name, bool admin, std::string_view game_scope = {});
+    bool set_admin(std::uint32_t id, bool admin);
+    bool set_moderator(std::string_view name, bool moderator, std::string_view game_scope = {});
+    bool set_moderator(std::uint32_t id, bool moderator);
+    bool set_game_id(std::string_view name, std::string_view game_id, std::string_view game_scope = {});
+    bool set_game_id(std::uint32_t id, std::string_view game_id);
+    bool set_mod_games(std::string_view name, const std::set<std::string>& games, std::string_view game_scope = {});
+    bool set_mod_games(std::uint32_t id, const std::set<std::string>& games);
+    bool add_mod_game(std::string_view name, std::string_view game_id, std::string_view game_scope = {});
+    bool add_mod_game(std::uint32_t id, std::string_view game_id);
+    bool remove_mod_game(std::string_view name, std::string_view game_id, std::string_view game_scope = {});
+    bool remove_mod_game(std::uint32_t id, std::string_view game_id);
+    bool set_totp(std::string_view name, std::string_view base32_secret, std::string_view game_scope = {});
+    bool set_totp(std::uint32_t id, std::string_view base32_secret);
+    bool verify_and_consume_totp(std::string_view name, std::string_view code, std::uint64_t now,
+                                 std::string_view game_scope = {});
+    bool verify_and_consume_totp(std::uint32_t id, std::string_view code, std::uint64_t now);
+    bool ban(std::string_view name, std::uint64_t until, std::string_view reason, std::string_view game_scope = {});
+    bool ban(std::uint32_t id, std::uint64_t until, std::string_view reason);
+    bool unban(std::string_view name, std::string_view game_scope = {});
+    bool unban(std::uint32_t id);
+    bool set_password(std::string_view name, std::string_view password, std::string_view game_scope = {});
+    bool set_password(std::uint32_t id, std::string_view password);
     bool set_password_with_digest(std::string_view name, const HashParams& params,
+                                  std::span<const std::uint8_t> digest, std::string_view game_scope = {});
+    bool set_password_with_digest(std::uint32_t id, const HashParams& params,
                                   std::span<const std::uint8_t> digest);
     bool set_accepted_policy(std::uint32_t id, std::uint32_t version);
     bool set_last_ip(std::uint32_t id, std::uint32_t ip);
@@ -130,7 +151,8 @@ public:
     static bool valid_password(std::string_view password);
 
 private:
-    Account* find_mutable(std::string_view name);
+    Account* find_mutable(std::string_view name, std::string_view game_scope = {});
+    Account* find_mutable(std::uint32_t id);
     void hash_into(Account& a, std::string_view password) const;
 
     std::filesystem::path file_;

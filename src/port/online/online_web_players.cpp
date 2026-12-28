@@ -1,5 +1,6 @@
 #include "online_web_players.hpp"
 
+#include "game_modules_registry.hpp"
 #include "online_hash.hpp"
 #include "online_stats.hpp"
 #include "online_web_players_page.hpp"
@@ -499,7 +500,7 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
         const auto f = parse_form(req.body, &valid);
         if (!valid) return respond(error(400, "bad form"));
         const auto field = [&](const char* k) { const auto it = f.find(k); return it == f.end() ? std::string() : it->second; };
-        const auto name = field("name"), password = field("password"), totp = field("totp");
+        const auto name = field("name"), password = field("password"), totp = field("totp"), game_id = field("game_id");
         if (!AccountStore::valid_name(name) || !AccountStore::valid_password(password) || totp.empty() || totp.size() > 16)
             return respond(error(400, "valid agent name, new password (1-31 chars), and 6-digit MFA code required"));
         const auto serial = attach_serial_;
@@ -512,7 +513,7 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
                 JsonWriter w;
                 w.begin_object().key("ok").boolean(true).end_object();
                 respond(json(200, w.text()));
-            });
+            }, game_id);
         return;
     }
     if (req.path == "/api/mfa") {
@@ -575,9 +576,18 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
         return respond(r);
     }
     if (!get) return respond(error(405, "GET expected"));
-    if (req.path != "/api/me" && req.path != "/api/activity" && req.path != "/api/player" && req.path != "/api/players" && req.path != "/api/cells")
+    if (req.path != "/api/me" && req.path != "/api/activity" && req.path != "/api/leaderboard" &&
+        req.path != "/api/player" && req.path != "/api/players" && req.path != "/api/cells")
         return respond(error(404, "not found"));
     if (req.path == "/api/activity") return respond(json(200, activity_json()));
+    if (req.path == "/api/leaderboard") {
+        bool valid = true;
+        const auto q = parse_form(req.query, &valid);
+        if (!valid) return respond(error(400, "bad query"));
+        const std::string g = q.contains("game") ? lower(q.at("game")) : "sfco";
+        if (g != "sfco" && g != "sfls") return respond(error(400, "unsupported leaderboard game"));
+        return respond(json(200, leaderboard_json(g)));
+    }
     if (!s || !s->authenticated()) return respond(error(401, "sign in first"));
     if (!s->account_id) return respond(error(401, "sign in first"));
     if (req.path == "/api/me") return respond(json(200, player_json(s->account_id)));
@@ -599,7 +609,7 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
         (!limit_text.empty() && !number(limit_text, 2, 50, limit)) || limit == 0)
         return respond(error(400, "bad page query"));
     return respond(json(200, req.path == "/api/players" ? players_json(search, offset, limit, game)
-                                                        : cells_json(search, offset, limit)));
+                                                        : cells_json(search, offset, limit, game)));
 }
 
 std::string WebPlayers::activity_json() const {
@@ -1094,7 +1104,7 @@ std::string WebPlayers::activity_json() const {
             return a->id < b->id;
         });
         for (const Account* a : all_accts) {
-            const std::string gid = a->game_id.empty() ? "sfos" : a->game_id;
+            const std::string gid(a->effective_game());
             const auto* cell = server_->social_view().clan_for(a->id);
             w.begin_object()
                 .key("id").num(a->id)
@@ -1102,7 +1112,8 @@ std::string WebPlayers::activity_json() const {
                 .key("game_id").str(gid)
                 .key("status").str(status_of(presence, a->id))
                 .key("cell");
-            if (cell) w.begin_object().key("id").num(cell->id).key("name").str(cell->name.substr(0, 64)).end_object();
+            if (cell && (cell->game_id.empty() ? gid == "sfos" : cell->game_id == gid))
+                w.begin_object().key("id").num(cell->id).key("name").str(cell->name.substr(0, 64)).end_object();
             else w.null();
             w.key("stats");
             if (const auto* r = server_->stats_view().find(a->id); r && valid_stats(r->blob)) {
@@ -1112,6 +1123,16 @@ std::string WebPlayers::activity_json() const {
                     .key("kills").num(f.kills).key("deaths").num(f.deaths)
                     .key("games").num(r->games).end_object();
             } else w.null();
+            if (games::is_psp_syphon_game(gid)) {
+                w.key("psp_stats");
+                if (const auto pst = server_->psp_player_stats(a->id)) {
+                    w.begin_object().key("level").num(pst->level).key("games").num(pst->games)
+                        .key("wins").num(pst->wins).key("losses").num(pst->losses)
+                        .key("kills").num(pst->kills).key("deaths").num(pst->deaths)
+                        .key("headshots").num(pst->headshots).key("cell_tag").str(pst->cell_tag)
+                        .end_object();
+                } else w.null();
+            }
             w.end_object();
         }
     }
@@ -1145,13 +1166,76 @@ std::string WebPlayers::activity_json() const {
     return w.text();
 }
 
+std::string WebPlayers::leaderboard_json(std::string_view game) const {
+    const std::string gid = (game == "sfls") ? "sfls" : "sfco";
+    JsonWriter w;
+    w.begin_object().key("game_id").str(gid).key("players").begin_array();
+    std::size_t rank_idx = 0;
+    for (const auto& p : server_->psp_player_leaderboard(gid, 50)) {
+        const double kd = p.deaths > 0 ? static_cast<double>(p.kills) / static_cast<double>(p.deaths)
+                                       : static_cast<double>(p.kills);
+        w.begin_object()
+            .key("rank").num(++rank_idx)
+            .key("id").num(p.account_id)
+            .key("name").str(p.name)
+            .key("status").str(p.status)
+            .key("codename").str(p.codename)
+            .key("cell_tag").str(p.cell_tag)
+            .key("cell_id").num(p.cell_id)
+            .key("cell_name").str(p.cell_name)
+            .key("level").num(p.level)
+            .key("games").num(p.games)
+            .key("wins").num(p.wins)
+            .key("losses").num(p.losses)
+            .key("ties").num(p.ties)
+            .key("kills").num(p.kills)
+            .key("deaths").num(p.deaths)
+            .key("kd").real(kd)
+            .key("headshots").num(p.headshots)
+            .key("suicides").num(p.suicides)
+            .key("revives").num(p.revives)
+            .key("heals").num(p.heals)
+            .key("team_kills").num(p.team_kills)
+            .key("objectives").num(p.objectives)
+            .key("updated").num(p.updated)
+            .end_object();
+    }
+    w.end_array().key("cells").begin_array();
+    std::size_t cell_rank = 0;
+    for (const auto& c : server_->psp_cell_leaderboard(gid, 50)) {
+        w.begin_object()
+            .key("rank").num(++cell_rank)
+            .key("id").num(c.cell_id)
+            .key("name").str(c.name)
+            .key("tag").str(c.tag)
+            .key("leader_id").num(c.leader_id)
+            .key("leader").str(c.leader_name)
+            .key("members").num(c.member_count)
+            .key("wins").num(c.wins)
+            .key("losses").num(c.losses)
+            .key("discos").num(c.discos)
+            .key("sabotage_plays").num(c.sabotage_plays)
+            .key("sabotage_wins").num(c.sabotage_wins)
+            .key("retrieval_plays").num(c.retrieval_plays)
+            .key("retrieval_wins").num(c.retrieval_wins)
+            .key("tdm_plays").num(c.tdm_plays)
+            .key("tdm_wins").num(c.tdm_wins)
+            .end_object();
+    }
+    w.end_array().end_object();
+    return w.text();
+}
+
 std::string WebPlayers::player_json(std::uint32_t id) const {
     const Account* a = server_->accounts_view().find(id);
+    const std::string gid(a->effective_game());
     const auto presence = presence_of(*server_);
     const auto* cell = server_->social_view().clan_for(id);
     JsonWriter w;
-    w.begin_object().key("id").num(a->id).key("name").str(a->name).key("status").str(status_of(presence, id)).key("cell");
-    if (cell) w.begin_object().key("id").num(cell->id).key("name").str(cell->name.substr(0, 64)).end_object();
+    w.begin_object().key("id").num(a->id).key("name").str(a->name)
+        .key("status").str(status_of(presence, id)).key("cell");
+    if (cell && (cell->game_id.empty() ? gid == "sfos" : cell->game_id == gid))
+        w.begin_object().key("id").num(cell->id).key("name").str(cell->name.substr(0, 64)).end_object();
     else w.null();
     w.key("stats");
     if (const auto* record = server_->stats_view().find(id); record && valid_stats(record->blob)) {
@@ -1163,7 +1247,8 @@ std::string WebPlayers::player_json(std::uint32_t id) const {
             .key("updated").num(record->updated).key("games").num(record->games)
             .key("rank_label").str(rlabel).end_object();
     } else w.null();
-    if ((a->game_id.empty() ? "sfos" : a->game_id) == "rcuya") {
+    w.key("game_id").str(gid);
+    if (gid == "rcuya") {
         w.key("uya_stats");
         if (const auto* uw = server_->stats_view().find_uya_wide(id)) {
             w.begin_object()
@@ -1178,6 +1263,32 @@ std::string WebPlayers::player_json(std::uint32_t id) const {
                 .end_object();
         } else w.null();
     }
+    if (games::is_psp_syphon_game(gid)) {
+        w.key("psp_stats");
+        if (const auto pst = server_->psp_player_stats(id)) {
+            const double kd = pst->deaths > 0 ? static_cast<double>(pst->kills) / static_cast<double>(pst->deaths)
+                                              : static_cast<double>(pst->kills);
+            w.begin_object()
+                .key("level").num(pst->level)
+                .key("games").num(pst->games)
+                .key("wins").num(pst->wins)
+                .key("losses").num(pst->losses)
+                .key("ties").num(pst->ties)
+                .key("kills").num(pst->kills)
+                .key("deaths").num(pst->deaths)
+                .key("kd").real(kd)
+                .key("headshots").num(pst->headshots)
+                .key("suicides").num(pst->suicides)
+                .key("revives").num(pst->revives)
+                .key("heals").num(pst->heals)
+                .key("team_kills").num(pst->team_kills)
+                .key("objectives").num(pst->objectives)
+                .key("codename").str(pst->codename)
+                .key("cell_tag").str(pst->cell_tag)
+                .key("updated").num(pst->updated)
+                .end_object();
+        } else w.null();
+    }
     w.end_object();
     return w.text();
 }
@@ -1186,7 +1297,7 @@ std::string WebPlayers::players_json(std::string_view query, std::size_t offset,
     const auto presence = presence_of(*server_);
     std::vector<const Account*> matched;
     for (const auto& a : server_->accounts_view().accounts()) {
-        const std::string agid = a.game_id.empty() ? "sfos" : a.game_id;
+        const std::string agid(a.effective_game());
         if (!game.empty() && agid != game) continue;
         if (needle.empty() || lower(a.name).find(needle) != std::string::npos) matched.push_back(&a);
     }
@@ -1202,12 +1313,14 @@ std::string WebPlayers::players_json(std::string_view query, std::size_t offset,
     w.begin_object().key("total").num(matched.size()).key("offset").num(offset).key("limit").num(limit)
         .key("players").begin_array();
     for (std::size_t i = std::min(offset, matched.size()), end = std::min(matched.size(), i + limit); i < end; ++i) {
-        // The player object is built from an allowlist; no account secrets or addresses.
-        // JsonWriter has no raw JSON insertion, so the small object is appended below.
         const Account& a = *matched[i];
+        const std::string agid(a.effective_game());
         const auto* cell = server_->social_view().clan_for(a.id);
-        w.begin_object().key("id").num(a.id).key("name").str(a.name).key("status").str(status_of(presence, a.id)).key("cell");
-        if (cell) w.begin_object().key("id").num(cell->id).key("name").str(cell->name.substr(0, 64)).end_object(); else w.null();
+        w.begin_object().key("id").num(a.id).key("name").str(a.name).key("game_id").str(agid)
+            .key("status").str(status_of(presence, a.id)).key("cell");
+        if (cell && (cell->game_id.empty() ? agid == "sfos" : cell->game_id == agid))
+            w.begin_object().key("id").num(cell->id).key("name").str(cell->name.substr(0, 64)).end_object();
+        else w.null();
         w.key("stats");
         if (const auto* r = server_->stats_view().find(a.id); r && valid_stats(r->blob)) {
             const auto f = decode_stats(r->blob);
@@ -1218,17 +1331,29 @@ std::string WebPlayers::players_json(std::string_view query, std::size_t offset,
                 .key("updated").num(r->updated).key("games").num(r->games)
                 .key("rank_label").str(rlabel).end_object();
         } else w.null();
+        if (games::is_psp_syphon_game(agid)) {
+            w.key("psp_stats");
+            if (const auto pst = server_->psp_player_stats(a.id)) {
+                w.begin_object().key("level").num(pst->level).key("games").num(pst->games)
+                    .key("wins").num(pst->wins).key("losses").num(pst->losses)
+                    .key("kills").num(pst->kills).key("deaths").num(pst->deaths)
+                    .key("headshots").num(pst->headshots).key("cell_tag").str(pst->cell_tag)
+                    .end_object();
+            } else w.null();
+        }
         w.end_object();
     }
     w.end_array().end_object();
     return w.text();
 }
-std::string WebPlayers::cells_json(std::string_view query, std::size_t offset, std::size_t limit) const {
+std::string WebPlayers::cells_json(std::string_view query, std::size_t offset, std::size_t limit, std::string_view game) const {
     const auto needle = lower(query);
     std::map<std::uint32_t, const SocialStore::Clan*> found;
-    for (const auto& a : server_->accounts_view().accounts())
-        if (const auto* c = server_->social_view().clan_for(a.id))
-            if (needle.empty() || lower(c->name).find(needle) != std::string::npos) found[c->id] = c;
+    for (const auto& [cid, c] : server_->social_view().clans()) {
+        const std::string_view cgid = c.game_id.empty() ? std::string_view("sfos") : std::string_view(c.game_id);
+        if (!game.empty() && cgid != game) continue;
+        if (needle.empty() || lower(c.name).find(needle) != std::string::npos) found[cid] = &c;
+    }
     const auto presence = presence_of(*server_);
     JsonWriter w;
     w.begin_object().key("total").num(found.size()).key("offset").num(offset).key("limit").num(limit)
@@ -1237,10 +1362,16 @@ std::string WebPlayers::cells_json(std::string_view query, std::size_t offset, s
     std::advance(it, static_cast<std::ptrdiff_t>(std::min(offset, found.size())));
     for (std::size_t n = 0; it != found.end() && n < limit; ++it, ++n) {
         const auto& c = *it->second;
+        const std::string_view cgid = c.game_id.empty() ? std::string_view("sfos") : std::string_view(c.game_id);
         const auto* leader = server_->accounts_view().find(c.leader);
-        w.begin_object().key("id").num(c.id).key("name").str(c.name.substr(0, 64)).key("leader");
+        w.begin_object().key("id").num(c.id).key("name").str(c.name.substr(0, 64))
+            .key("game_id").str(cgid).key("leader");
         if (leader) w.begin_object().key("id").num(leader->id).key("name").str(leader->name).end_object();
         else w.null();
+        if (games::is_psp_syphon_game(cgid)) {
+            const auto cs = server_->psp_cell_stats(c.id, cgid);
+            w.key("tag").str(cs.tag).key("wins").num(cs.wins).key("losses").num(cs.losses);
+        }
         w.key("members").begin_array();
         std::vector<const Account*> sorted_members;
         for (const auto member : c.members) {

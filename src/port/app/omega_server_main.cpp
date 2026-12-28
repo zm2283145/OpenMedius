@@ -694,7 +694,7 @@ int usage() {
                  "               [--sfco-port N|any|off] [--sfco-rt-elf FILE] [--sfco-rt-key FILE]\n"
                  "               [--sfls-rt-elf FILE] [--sfls-rt-key FILE]\n"
                  "               [--sfco-http-port N|any|off] [--sfco-https-port N|any|off]\n"
-                 "               [--sfco-dme-port N|any|off] [--sfco-missions FILE]\n"
+                 "               [--sfco-dme-port N|any|off] [--sfco-missions FILE] [--sfls-missions FILE]\n"
                  "               [--dns PORT] [--dns-upstream IP]\n"
                  "               [--nat-port N|any|off] [--web-admin] [--web-port N] [--web-bind IP]\n"
                  "               [--umbrellanet-http-port N] [--umbrellanet-https-port N]\n"
@@ -743,6 +743,7 @@ struct Settings {
     std::vector<std::string> sfco_rt_elf_paths, sfco_rt_key_paths;
     std::vector<std::string> sfls_rt_elf_paths, sfls_rt_key_paths;
     std::string sfco_missions_path = "omega_sfco_missions.bin";
+    std::string sfls_missions_path = "omega_sfls_missions.bin";
     int sfco_http_port = -1;   // -1: off, 0: OS-picked, >0: explicit port
     int sfco_https_port = -2;  // -2: auto (10072 when sfco_http_port > 0 and cert loaded), -1: off, 0: OS-picked
     int sfco_dme_port = -2;    // -2: auto (10074 when original_port > 0 and SFCO keys loaded), -1: off, 0: OS-picked
@@ -776,7 +777,7 @@ struct CommandLine {
     std::optional<std::string> rt_key, rt_elf, dns_upstream, role;
     std::vector<std::string> sfco_rt_elfs, sfco_rt_keys;
     std::vector<std::string> sfls_rt_elfs, sfls_rt_keys;
-    std::optional<std::string> sfco_missions;
+    std::optional<std::string> sfco_missions, sfls_missions;
     int sfco_http_port_override = -2;   // -2: none, -1: off, 0: any, >0: port
     int sfco_https_port_override = -2;  // -2: none, -1: off, 0: any, >0: port
     int sfco_dme_port_override = -2;    // -2: none, -1: off, 0: any, >0: port
@@ -866,6 +867,7 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
         if (auto it = extra.find("sfco_rt_key"); it != extra.end()) split_path_list(it->second, s.sfco_rt_key_paths);
         if (auto it = extra.find("sfls_rt_key"); it != extra.end()) split_path_list(it->second, s.sfls_rt_key_paths);
         take("sfco_missions_file", s.sfco_missions_path);
+        take("sfls_missions_file", s.sfls_missions_path);
         if (cfg.sfco_start_port > 0) s.sfco_http_port = cfg.sfco_start_port;
         if (auto it = extra.find("sfco_https_port"); it != extra.end()) {
             s.sfco_https_port = cfg.sfco_https_port == 0 ? -1 : static_cast<int>(cfg.sfco_https_port);
@@ -997,6 +999,7 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
     s.sfco_rt_elf_paths.insert(s.sfco_rt_elf_paths.end(), s.sfls_rt_elf_paths.begin(), s.sfls_rt_elf_paths.end());
     s.sfco_rt_key_paths.insert(s.sfco_rt_key_paths.end(), s.sfls_rt_key_paths.begin(), s.sfls_rt_key_paths.end());
     if (cl.sfco_missions) s.sfco_missions_path = *cl.sfco_missions;
+    if (cl.sfls_missions) s.sfls_missions_path = *cl.sfls_missions;
     if (cl.sfco_http_port_override != -2) s.sfco_http_port = cl.sfco_http_port_override;
     if (cl.sfco_https_port_override != -2) s.sfco_https_port = cl.sfco_https_port_override;
     if (cl.sfco_dme_port_override != -2) s.sfco_dme_port = cl.sfco_dme_port_override;
@@ -1693,6 +1696,11 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             const std::string v = next();
             if (v.empty()) return usage();
             cl.sfco_missions = v;
+        }
+        else if (a == "--sfls-missions") {
+            const std::string v = next();
+            if (v.empty()) return usage();
+            cl.sfls_missions = v;
         }
         else if (a == "--sfco-http-port" || a == "--sfco-https-port" || a == "--sfco-dme-port") {
             const std::string v = next();
@@ -2496,7 +2504,16 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             server.sfco_missions().set_file(s.sfco_missions_path);
             server.sfco_missions().load();
         }
-        if (sfco_svo) sfco_svo->attach(&server);
+        if (!s.sfls_missions_path.empty()) {
+            server.sfls_missions().set_file(s.sfls_missions_path);
+            server.sfls_missions().load();
+        }
+        if (sfco_svo) {
+            sfco_svo->attach(&server);
+            if (s.postgres_shared) {
+                sfco_svo->set_data_guard([&](const std::function<void()>& fn) { update_player_data(fn); });
+            }
+        }
         server.set_policy_file(s.policy_path, s.backups);
         server.stats() = std::move(stats);
         server.social() = std::move(social);

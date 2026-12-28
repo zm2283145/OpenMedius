@@ -249,9 +249,13 @@ constexpr const char* kBody = R"HTML(<body>
     <form id="fAnnouncement"><label>Add announcement<textarea id="announcementNew" maxlength="2048"></textarea></label><button type="submit">Add</button> <button type="button" id="clearAnnouncements" class="danger">Clear all</button></form>
   </section>
   <section id="secSfcoMissions" class="hidden">
-    <h2>Combat Ops custom missions <span class="mute" id="sfcoMissionCount"></span></h2>
-    <p class="mute">Moderate uploaded missions, curate Featured missions (Account 10 / SCE), hide or delete inappropriate uploads, and export or import JSON bundles and raw ENCB files.</p>
+    <h2>PSP Syphon Filter missions <span class="mute" id="sfcoMissionCount"></span></h2>
+    <p class="mute">Moderate Combat Ops custom missions and Logan's Shadow official missions, curate Featured missions (Account 10 / SCE), and export or import JSON bundles and raw ENCB files.</p>
     <form class="row" id="fSfcoMissionSearch">
+      <select id="sfcoMissionGame" title="Game module">
+        <option value="sfco" selected>Combat Ops (sfco)</option>
+        <option value="sfls">Logan's Shadow (sfls)</option>
+      </select>
       <input id="sfcoMissionQuery" type="search" maxlength="64" placeholder="Search ID, name, author, or hash">
       <select id="sfcoMissionFilter" title="Mission filter">
         <option value="all" selected>All missions</option>
@@ -614,22 +618,22 @@ async function loadAccounts() {
     const roleNodes = [chip("game:" + (a.game_id || "sfos")), chip(roleLabel)];
     if (a.mfa) roleNodes.push(chip("MFA"));
     const actions = myRole === "game_moderator" ? [] : [
-      a.banned ? btn("Unban", "", () => act({ action: "unban", name: a.name }, "Unban " + a.name + "?")) :
-        btn("Ban", "danger", () => prepareBan(a.name)),
+      a.banned ? btn("Unban", "", () => act({ action: "unban", name: a.name, account_id: String(a.id) }, "Unban " + a.name + "?")) :
+        btn("Ban", "danger", () => prepareBan(a.name + "@" + (a.game_id || "sfos"))),
       btn("Set Password", "", () => {
-        const pw = prompt("Enter new password for " + a.name + " (1..64 printable characters, no spaces):");
-        if (pw) act({ action: "set_password", name: a.name, password: pw });
+        const pw = prompt("Enter new password for " + a.name + " [" + (a.game_id || "sfos") + "] (1..64 printable characters, no spaces):");
+        if (pw) act({ action: "set_password", name: a.name, account_id: String(a.id), password: pw });
       })
     ];
     if (myRole === "admin") {
       actions.push(accountSelect("Game scope", scopeOptions(), a.game_id || "sfos",
-        game_id => act({action:"user_game", name:a.name, game_id})));
+        game_id => act({action:"user_game", name:a.name, account_id:String(a.id), game_id})));
       const currentRole = a.admin ? "admin" : a.moderator ? "moderator" :
         modGames.length === 1 ? "mod:" + modGames[0] : modGames.length ? "" : "player";
       actions.push(accountSelect("Role", roleOptions(), currentRole, role =>
-        act({action:"set_role", name:a.name, role}, role === "admin" || role === "moderator"
+        act({action:"set_role", name:a.name, account_id:String(a.id), role}, role === "admin" || role === "moderator"
           ? "Grant " + role + " privileges across all native games to " + a.name + "?" : "")));
-      if (a.mfa) actions.push(btn("Clear MFA", "danger", () => act({ action: "clear_mfa", name: a.name }, "Clear Authenticator MFA for " + a.name + "?")));
+      if (a.mfa) actions.push(btn("Clear MFA", "danger", () => act({ action: "clear_mfa", name: a.name, account_id: String(a.id) }, "Clear Authenticator MFA for " + a.name + "?")));
       actions.push(btn("Delete", "danger", async (event) => {
         const typed = prompt("Delete account " + a.name + " and its stats? This clears contacts and Cell membership. If this account leads a Cell, that Cell is disbanded. Existing recovery backups are retained. Type the exact account name to confirm:");
         if (typed === null) return;
@@ -916,7 +920,7 @@ function render(s) {
     s.results.map((r) => { const c = el("div"); for (const q of r.players) { c.append(el("div", q.name + ": " + q.change)); } return [when(r.ended), r.game_display || r.game_name, chip(r.why || "Ended"), r.host, dur(r.seconds), c]; }),
     "No finished games yet.");
   table($("bans"), ["Account", "Until", "Reason", ""],
-    s.bans.map((b) => [b.name, b.until === null ? "permanent" : when(b.until), b.reason, btn("Unban", "", () => act({ action: "unban", name: b.name }, "Unban " + b.name + "?"))]),
+    s.bans.map((b) => [b.game_id ? (b.name + " [" + b.game_id + "]") : b.name, b.until === null ? "permanent" : when(b.until), b.reason, btn("Unban", "", () => act({ action: "unban", name: b.name, ...(b.id ? { account_id: String(b.id) } : {}) }, "Unban " + b.name + "?"))]),
     "No bans.");
 }
 async function refresh() {
@@ -2588,15 +2592,16 @@ async function downloadSfcoExport(url, fallbackName) {
   }
 }
 async function loadSfcoMissions() {
+  const mgame = $("sfcoMissionGame") ? $("sfcoMissionGame").value : "sfco";
   const q = $("sfcoMissionQuery").value.trim();
   const flt = $("sfcoMissionFilter").value;
-  const j = await api("/api/sfco/missions?q=" + encodeURIComponent(q) + "&filter=" + encodeURIComponent(flt));
+  const j = await api("/api/sfco/missions?game=" + encodeURIComponent(mgame) + "&q=" + encodeURIComponent(q) + "&filter=" + encodeURIComponent(flt));
   if (j._status === 401) return showLogin("Your session ended. Sign in again.");
   if (j._status !== 200) {
     table($("sfcoMissionsTable"), ["Missions"], [], j.error || ("HTTP " + j._status));
     return;
   }
-  $("sfcoMissionCount").textContent = "(" + (j.total ?? 0) + ")";
+  $("sfcoMissionCount").textContent = "(" + (j.total ?? 0) + " " + mgame.toUpperCase() + ")";
   table($("sfcoMissionsTable"),
     ["ID", "Name / Hash", "Author / Owner", "Theme / Mode", "Rating / Reports", "Activity / Size", "Status", "Actions"],
     (j.missions || []).map((m) => {
@@ -2616,37 +2621,42 @@ async function loadSfcoMissions() {
       );
       const actions = group(
         btn(m.hidden ? "Unhide" : "Hide", "", () => act({
-          action: "sfco_mission", operation: m.hidden ? "unhide" : "hide", mission_id: m.id
+          action: "sfco_mission", game: mgame, operation: m.hidden ? "unhide" : "hide", mission_id: m.id
         })),
         btn(m.featured ? "Unfeature" : "Feature", "", () => act({
-          action: "sfco_mission", operation: "feature", mission_id: m.id, enabled: m.featured ? "0" : "1"
+          action: "sfco_mission", game: mgame, operation: "feature", mission_id: m.id, enabled: m.featured ? "0" : "1"
         })),
         btn(m.is_inappropriate ? "Clear flag" : "Flag inapp.", "", () => act({
-          action: "sfco_mission", operation: "inappropriate", mission_id: m.id, enabled: m.is_inappropriate ? "0" : "1"
+          action: "sfco_mission", game: mgame, operation: "inappropriate", mission_id: m.id, enabled: m.is_inappropriate ? "0" : "1"
         })),
-        btn("Export JSON", "", () => downloadSfcoExport("/api/sfco/missions/export?id=" + m.id, "sfco_mission_" + m.id + ".json")),
-        btn("Export ENCB", "", () => downloadSfcoExport("/api/sfco/missions/export?id=" + m.id + "&raw=1", "sfco_mission_" + m.id + ".encb")),
+        btn("Export JSON", "", () => downloadSfcoExport("/api/sfco/missions/export?game=" + encodeURIComponent(mgame) + "&id=" + m.id, mgame + "_mission_" + m.id + ".json")),
+        btn("Export ENCB", "", () => downloadSfcoExport("/api/sfco/missions/export?game=" + encodeURIComponent(mgame) + "&id=" + m.id + "&raw=1", mgame + "_mission_" + m.id + ".encb")),
         btn("Delete", "danger", () => act({
-          action: "sfco_mission", operation: "delete", mission_id: m.id
-        }, "Permanently delete Combat Ops mission #" + m.id + " (" + m.name + ")?"))
+          action: "sfco_mission", game: mgame, operation: "delete", mission_id: m.id
+        }, "Permanently delete " + mgame.toUpperCase() + " mission #" + m.id + " (" + m.name + ")?"))
       );
       return ["#" + m.id, nameCell, ownerCell, modeCell, ratingCell, statsCell, statusCell, actions];
     }),
-    "No Combat Ops missions match the current filter.");
+    "No missions match the current filter.");
 }
 $("fSfcoMissionSearch").addEventListener("submit", (e) => { e.preventDefault(); loadSfcoMissions(); });
+$("sfcoMissionGame").addEventListener("change", loadSfcoMissions);
 $("sfcoMissionFilter").addEventListener("change", loadSfcoMissions);
 $("sfcoMissionRefresh").addEventListener("click", loadSfcoMissions);
-$("sfcoMissionExportAll").addEventListener("click", () => downloadSfcoExport("/api/sfco/missions/export", "sfco_missions_export.json"));
+$("sfcoMissionExportAll").addEventListener("click", () => {
+  const mgame = $("sfcoMissionGame") ? $("sfcoMissionGame").value : "sfco";
+  downloadSfcoExport("/api/sfco/missions/export?game=" + encodeURIComponent(mgame), mgame + "_missions_export.json");
+});
 $("fSfcoMissionImport").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const mgame = $("sfcoMissionGame") ? $("sfcoMissionGame").value : "sfco";
   const file = $("sfcoImpFile").files && $("sfcoImpFile").files[0];
   if (!file) return toast("Choose a .json bundle or .encb mission file first.", true);
   const bytes = new Uint8Array(await file.arrayBuffer());
   const isJson = file.name.toLowerCase().endsWith(".json") || (bytes.length > 0 && bytes[0] === 0x7b);
   if (isJson) {
     const text = new TextDecoder("utf-8").decode(bytes);
-    const form = { action: "sfco_mission", operation: "import_json", bundle: text };
+    const form = { action: "sfco_mission", game: mgame, operation: "import_json", bundle: text };
     if ($("sfcoImpFeatured").checked) form.featured = "1";
     const j = await act(form);
     if (j && j.ok) $("sfcoImpFile").value = "";
@@ -2659,6 +2669,7 @@ $("fSfcoMissionImport").addEventListener("submit", async (e) => {
   const fallbackTitle = file.name.replace(/\.[^.]+$/, "").slice(0, 31) || "Mission";
   const j = await act({
     action: "sfco_mission",
+    game: mgame,
     operation: "import_raw",
     raw_base64: btoa(bin),
     mission_name: $("sfcoImpName").value.trim() || fallbackTitle,

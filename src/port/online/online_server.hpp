@@ -670,6 +670,9 @@ public:
     bool register_or_verify_outbreak_account(std::string_view name, std::string_view password, bool is_register);
 
     bool set_account_staff_role(std::string_view name, std::string_view role, std::string_view game,
+                                std::string_view who, std::string& error,
+                                std::string_view target_game = {});
+    bool set_account_staff_role(std::uint32_t account_id, std::string_view role, std::string_view game,
                                 std::string_view who, std::string& error);
     ServerConfig::GameModuleConfig* find_game_module_mutable(std::string_view game_id);
     std::size_t close_games_for_module(std::string_view game_id, const char* why);
@@ -723,7 +726,8 @@ public:
                          std::uint32_t accepted_policy, PlayerSignInDone done,
                          std::string_view game_id = {});
     void player_reset_password_mfa(std::uint32_t ip, const std::string& name, const std::string& totp_code,
-                                   const std::string& new_password, PlayerSignInDone done);
+                                   const std::string& new_password, PlayerSignInDone done,
+                                   std::string_view game_id = {});
     bool account_enable_mfa(std::uint32_t account_id, std::string_view base32_secret, std::string_view totp_code,
                             std::string* error = nullptr);
     bool account_disable_mfa(std::uint32_t account_id, std::string_view totp_code, std::string* error = nullptr);
@@ -760,12 +764,63 @@ public:
     const SocialStore& social_view() const { return social_; }
     SfcoMissionStore& sfco_missions() { return sfco_missions_; }
     const SfcoMissionStore& sfco_missions_view() const { return sfco_missions_; }
+    SfcoMissionStore& sfls_missions() { return sfls_missions_; }
+    const SfcoMissionStore& sfls_missions_view() const { return sfls_missions_; }
+    std::string account_game_scope(std::string_view game_id) const;
     struct SfcoLiveSummary {
         std::int32_t players_online = 0;
         std::int32_t players_in_game = 0;
         std::int32_t active_games = 0;
     };
     SfcoLiveSummary sfco_live_summary(std::string_view game_id = "sfco") const;
+
+    struct PspPlayerStatsView {
+        std::uint32_t account_id = 0;
+        std::string name;
+        std::string game_id;
+        std::string status = "offline";
+        std::string codename;
+        std::string cell_tag;
+        std::uint32_t cell_id = 0;
+        std::string cell_name;
+        std::uint32_t level = 0;
+        std::uint64_t games = 0;
+        std::uint64_t wins = 0;
+        std::uint64_t losses = 0;
+        std::uint64_t ties = 0;
+        std::uint64_t kills = 0;
+        std::uint64_t deaths = 0;
+        std::uint64_t headshots = 0;
+        std::uint64_t suicides = 0;
+        std::uint64_t revives = 0;
+        std::uint64_t heals = 0;
+        std::uint64_t team_kills = 0;
+        std::uint64_t objectives = 0;
+        std::array<std::uint64_t, 11> weapon_kills{};
+        std::uint64_t updated = 0;
+        bool has_profile = false;
+    };
+    struct PspCellStatsView {
+        std::uint32_t cell_id = 0;
+        std::string game_id;
+        std::string name;
+        std::string tag;
+        std::uint32_t leader_id = 0;
+        std::string leader_name;
+        std::size_t member_count = 0;
+        std::uint64_t wins = 0;
+        std::uint64_t losses = 0;
+        std::uint64_t discos = 0;
+        std::uint64_t sabotage_plays = 0, sabotage_wins = 0;
+        std::uint64_t retrieval_plays = 0, retrieval_wins = 0;
+        std::uint64_t tdm_plays = 0, tdm_wins = 0;
+    };
+    void record_psp_finish_game(std::string_view game_id, std::uint32_t cookie_account_id,
+                                const std::map<std::string, std::string>& form);
+    std::optional<PspPlayerStatsView> psp_player_stats(std::uint32_t account_id) const;
+    std::vector<PspPlayerStatsView> psp_player_leaderboard(std::string_view game_id, std::size_t limit = 50) const;
+    PspCellStatsView psp_cell_stats(std::uint32_t cell_id, std::string_view game_id = {}) const;
+    std::vector<PspCellStatsView> psp_cell_leaderboard(std::string_view game_id, std::size_t limit = 50) const;
     ChatFilter& chat_filter() { return chat_filter_; }
 
     // Checkpoint 132on2g: the graceful stop. The admin `shutdown [seconds|now|cancel] [reason]` / `restart [seconds]
@@ -1083,7 +1138,9 @@ private:
     void flush_roster();
     bool roster_dirty_ = false;
     Conn* conn_of_account(std::uint32_t account_id);
-    Conn* conn_of_name(std::string_view name);
+    const Conn* conn_of_account(std::uint32_t account_id) const;
+    Conn* conn_of_name(std::string_view name, std::string_view game_scope = {});
+    const Account* resolve_admin_account(std::string_view spec) const;
     void kick_conn(Conn& c, std::string_view reason);
     void ban_kick_conn(Conn& c, std::uint64_t ban_until, std::string_view ban_reason, std::uint64_t now);
 
@@ -1149,7 +1206,7 @@ private:
     std::map<std::uint32_t, std::int32_t> account_location_;
     std::map<std::uint32_t, LobbyWorldFilter> account_lobby_filter_;
     std::map<std::uint32_t, std::string> account_hw_os_;
-    std::map<std::uint32_t, std::vector<std::uint8_t>> account_sfco_profile_;
+    mutable std::map<std::uint32_t, std::vector<std::uint8_t>> account_sfco_profile_;
     std::map<std::uint32_t, std::array<std::uint8_t, 64>> account_sfco_rsa_public_key_;
     std::map<std::uint32_t, std::uint32_t> account_sfos_fixes_mask_;
     std::map<std::uint32_t, std::uint32_t> account_sfos_caves_mask_;
@@ -1239,6 +1296,7 @@ private:
     std::string status_text(std::uint64_t now) const;
     SocialStore social_;
     SfcoMissionStore sfco_missions_;
+    SfcoMissionStore sfls_missions_;
     struct SfcoCloudFile {
         std::uint32_t file_id = 0;
         std::uint32_t owner_id = 0;
@@ -1256,6 +1314,36 @@ private:
     bool sfco_files_loaded_ = false;
     void ensure_sfco_files_loaded();
     void save_sfco_files() const;
+
+    struct PspPlayerStatsRecord {
+        std::string game_id;
+        std::uint32_t account_id = 0;
+        bool has_profile = false;
+        std::array<std::uint8_t, 256> profile{};
+        std::uint32_t svo_level = 0;
+        std::uint64_t svo_wins = 0, svo_ties = 0, svo_losses = 0;
+        std::uint64_t svo_kills = 0, svo_deaths = 0, svo_headshots = 0;
+        std::uint64_t svo_suicides = 0, svo_revives = 0, svo_heals = 0, svo_team_kills = 0;
+        std::array<std::uint64_t, 11> svo_weapon_kills{};
+        std::uint64_t updated = 0;
+    };
+    struct PspCellWarRecord {
+        std::string game_id;
+        std::uint32_t cell_id = 0;
+        std::uint64_t wins = 0, losses = 0, discos = 0;
+        std::uint64_t sabotage_plays = 0, sabotage_wins = 0;
+        std::uint64_t retrieval_plays = 0, retrieval_wins = 0;
+        std::uint64_t tdm_plays = 0, tdm_wins = 0;
+    };
+    mutable std::map<std::pair<std::string, std::uint32_t>, PspPlayerStatsRecord> psp_player_stats_;
+    mutable std::map<std::pair<std::string, std::uint32_t>, PspCellWarRecord> psp_cell_stats_;
+    mutable std::vector<std::tuple<std::string, std::int32_t, std::uint32_t>> psp_seen_player_games_;
+    mutable std::vector<std::tuple<std::string, std::int32_t, std::uint32_t>> psp_seen_cell_games_;
+    mutable std::filesystem::path psp_stats_loaded_from_;
+    void ensure_psp_stats_loaded() const;
+    void save_psp_stats() const;
+    void record_psp_profile_blob(std::string_view game_id, std::uint32_t account_id,
+                                 std::span<const std::uint8_t> blob);
     ChatFilter chat_filter_;
     struct Stop {
         Lifecycle kind = Lifecycle::None;

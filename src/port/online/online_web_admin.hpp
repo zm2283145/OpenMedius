@@ -169,7 +169,8 @@ public:
     // Authenticated, explicitly requested account page; never includes password material.
     std::string accounts_json(std::string_view search, std::string_view game, std::size_t page, std::size_t limit,
                               const std::set<std::string>& scope = {}) const;
-    std::string sfco_missions_json(std::string_view search = {}, std::string_view filter = {}) const;
+    std::string sfco_missions_json(std::string_view search = {}, std::string_view filter = {},
+                                   std::string_view game = "sfco") const;
     std::string log_json(std::uint64_t after) const;
     // The page (HTML with its CSS and script inline; `nonce` goes into the CSP and the two tags).
     static std::string page(std::string_view nonce);

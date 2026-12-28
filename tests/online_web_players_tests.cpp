@@ -328,6 +328,50 @@ void test_online_web_players() {
                 "player portal activity exposes live Outbreak rooms, Stage-1 telemetry, backpack items, and departed members");
     }
 
+    // PSP Syphon Filter (sfco & sfls) Web Player Portal per-game same-username accounts + /api/leaderboard JSON:
+    {
+        Fixture pf;
+        pf.session();
+        require(pf.accounts.create("Player0", "sfos-pw-0", pf.now, nullptr, "sfos") == CreateResult::Created,
+                "seed Player0 in sfos");
+        auto reg_ls = pf.ask("POST", "/api/register",
+                             "name=Player0&password=ls-portal-pw&policy_version=1&accept=yes&game_id=sfls");
+        require(reg_ls.status == 200 && has(reg_ls.body, "\"ok\":true"),
+                "portal allows registering same username in sfls when sfos already has Player0");
+
+        std::uint32_t sfco_pid = 0;
+        require(pf.accounts.create("Player0", "co-portal-pw", pf.now, &sfco_pid, "sfco") == CreateResult::Created,
+                "create same username in sfco");
+        const Account* ls_acc = pf.accounts.find("Player0", "sfls");
+        require(ls_acc != nullptr && ls_acc->id != sfco_pid, "distinct sfls and sfco account IDs");
+
+        pf.server.record_psp_finish_game(
+            "sfls", ls_acc->id,
+            {{"AccountID", std::to_string(ls_acc->id)}, {"scertGameID", "501"}, {"level", "9"},
+             {"wins", "4"}, {"losses", "1"}, {"totalKills", "33"}, {"deaths", "11"}, {"headshots", "8"}});
+        pf.server.record_psp_finish_game(
+            "sfco", sfco_pid,
+            {{"AccountID", std::to_string(sfco_pid)}, {"scertGameID", "502"}, {"level", "6"},
+             {"wins", "2"}, {"losses", "0"}, {"totalKills", "19"}, {"deaths", "5"}, {"headshots", "4"}});
+
+        const auto lb_ls = pf.ask("GET", "/api/leaderboard?game=sfls");
+        const auto lb_co = pf.ask("GET", "/api/leaderboard?game=sfco");
+        require(lb_ls.status == 200 && has(lb_ls.body, "\"game_id\":\"sfls\"") &&
+                    has(lb_ls.body, "\"kills\":33") && !has(lb_ls.body, "\"kills\":19") &&
+                    lb_co.status == 200 && has(lb_co.body, "\"game_id\":\"sfco\"") &&
+                    has(lb_co.body, "\"kills\":19") && !has(lb_co.body, "\"kills\":33"),
+                "public /api/leaderboard isolates sfls and sfco rankings");
+
+        const auto ls_login = pf.ask("POST", "/api/login", "name=Player0&password=ls-portal-pw&game_id=sfls");
+        require(ls_login.status == 200, "portal login authenticates sfls Player0 with sfls password");
+        pf.cookie = header(ls_login, "Set-Cookie").substr(std::string(WebPlayers::kCookie).size() + 1, 64);
+        pf.session();
+        const auto me_ls = pf.ask("GET", "/api/me");
+        require(me_ls.status == 200 && has(me_ls.body, "\"game_id\":\"sfls\"") &&
+                    has(me_ls.body, "\"psp_stats\":{\"level\":9") && has(me_ls.body, "\"kills\":33"),
+                "/api/me exposes psp_stats for signed-in Logan's Shadow player");
+    }
+
     f.web.attach(nullptr);
     require(f.ask("GET", "/api/me").status == 503, "server detach invalidates portal sessions");
 }

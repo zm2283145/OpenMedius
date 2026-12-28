@@ -14,10 +14,13 @@
 namespace omega::online {
 namespace {
 
-std::string lower(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
+bool same_ci(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
 }
 
 std::vector<std::string> split_tabs(const std::string& line, std::size_t max_fields) {
@@ -275,34 +278,40 @@ void AccountStore::hash_into(Account& a, std::string_view password) const {
 }
 
 CreateResult AccountStore::create(std::string_view name, std::string_view password, std::uint64_t now,
-                                  std::uint32_t* id_out) {
+                                  std::uint32_t* id_out, std::string_view game_scope) {
     if (!valid_name(name)) return CreateResult::BadName;
     if (!valid_password(password)) return CreateResult::BadPassword;
-    if (find(name)) return CreateResult::NameTaken;
+    const Account* taken = game_scope.empty() ? find(name) : find_exact_game(name, game_scope);
+    if (taken) return CreateResult::NameTaken;
     const HashParams params = new_hash_params();
-    return create_with_digest(name, params, pbkdf2_sha256(password, params.salt, params.iterations, 32), now, id_out);
+    return create_with_digest(name, params, pbkdf2_sha256(password, params.salt, params.iterations, 32), now, id_out,
+                              game_scope);
 }
 
 AccountStore::HashParams AccountStore::new_hash_params() const { return HashParams{random_bytes(16), iterations_}; }
 
-AccountStore::HashParams AccountStore::hash_params(std::string_view name) const {
+AccountStore::HashParams AccountStore::hash_params(std::string_view name, std::string_view game_scope) const {
     // 132on2d review: an unknown name costs the same PBKDF2 work as a real check, so the time does not tell which
     // names exist (the status still does: the original client shows ACCOUNT_NOT_FOUND, 0x004475e0; the login
     // throttle bounds it).
-    if (const Account* a = find(name)) return HashParams{from_hex(a->salt_hex), a->iterations};
+    if (const Account* a = find(name, game_scope)) return HashParams{from_hex(a->salt_hex), a->iterations};
     return HashParams{std::vector<std::uint8_t>(16, 0x5a), iterations_};
 }
 
 CreateResult AccountStore::create_with_digest(std::string_view name, const HashParams& params,
                                               std::span<const std::uint8_t> digest, std::uint64_t now,
-                                              std::uint32_t* id_out) {
+                                              std::uint32_t* id_out, std::string_view game_scope) {
     if (!valid_name(name)) return CreateResult::BadName;
-    if (find(name)) return CreateResult::NameTaken;  // (taken while the digest was computed)
+    const Account* taken = game_scope.empty() ? find(name) : find_exact_game(name, game_scope);
+    if (taken) return CreateResult::NameTaken;  // (taken while the digest was computed)
     while (next_id_ >= 10 && next_id_ <= 12) ++next_id_;  // Reserve IDs 10..12 for Combat Ops service lists.
     if (next_id_ == UINT32_MAX || digest.size() != 32) return CreateResult::BadName;
     Account a;
     a.id = next_id_++;
     a.name = std::string(name);
+    if (!game_scope.empty()) {
+        a.game_id = std::string(game_scope == "all" ? std::string_view("all") : Account::effective_game_id(game_scope));
+    }
     a.created = now;
     a.salt_hex = to_hex(params.salt);
     a.iterations = params.iterations;
@@ -313,14 +322,14 @@ CreateResult AccountStore::create_with_digest(std::string_view name, const HashP
 }
 
 CheckResult AccountStore::check(std::string_view name, std::string_view password, std::uint64_t now,
-                                const Account** out) const {
-    const HashParams params = hash_params(name);
-    return check_digest(name, pbkdf2_sha256(password, params.salt, params.iterations, 32), now, out);
+                                const Account** out, std::string_view game_scope) const {
+    const HashParams params = hash_params(name, game_scope);
+    return check_digest(name, pbkdf2_sha256(password, params.salt, params.iterations, 32), now, out, game_scope);
 }
 
 CheckResult AccountStore::check_digest(std::string_view name, std::span<const std::uint8_t> digest, std::uint64_t now,
-                                       const Account** out) const {
-    const Account* a = find(name);
+                                       const Account** out, std::string_view game_scope) const {
+    const Account* a = find(name, game_scope);
     if (out) *out = a;
     if (!a) return CheckResult::NotFound;
     if (!equal_digest(digest, from_hex(a->digest_hex))) return CheckResult::WrongPassword;
@@ -329,23 +338,34 @@ CheckResult AccountStore::check_digest(std::string_view name, std::span<const st
 }
 
 bool AccountStore::upgrade_hash(std::uint32_t id, std::string_view password) {
-    Account* a = const_cast<Account*>(find(id));
+    Account* a = find_mutable(id);
     if (!a || a->iterations >= iterations_ || !valid_password(password)) return false;
     hash_into(*a, password);
     return true;
 }
 
-const Account* AccountStore::find(std::string_view name) const {
-    // 132on2h: compared in place, without a lowered copy of every account name per lookup.
-    auto same = [&](const std::string& other) {
-        if (other.size() != name.size()) return false;
-        for (std::size_t i = 0; i < name.size(); ++i)
-            if (std::tolower(static_cast<unsigned char>(other[i])) != std::tolower(static_cast<unsigned char>(name[i])))
-                return false;
-        return true;
-    };
+const Account* AccountStore::find_exact_game(std::string_view name, std::string_view game_scope) const {
+    if (game_scope.empty()) return find(name);
+    const std::string_view eff = (game_scope == "all") ? std::string_view("all") : Account::effective_game_id(game_scope);
+    for (const auto& a : accounts_) {
+        const std::string_view acct_eff = (a.game_id == "all") ? std::string_view("all") : a.effective_game();
+        if (acct_eff == eff && same_ci(a.name, name)) return &a;
+    }
+    return nullptr;
+}
+
+const Account* AccountStore::find(std::string_view name, std::string_view game_scope) const {
+    if (!game_scope.empty()) {
+        if (const Account* exact = find_exact_game(name, game_scope)) return exact;
+        if (game_scope != "all") {
+            for (const auto& a : accounts_) {
+                if (a.game_id == "all" && same_ci(a.name, name)) return &a;
+            }
+        }
+        return nullptr;
+    }
     for (const auto& a : accounts_)
-        if (same(a.name)) return &a;
+        if (same_ci(a.name, name)) return &a;
     return nullptr;
 }
 
@@ -355,54 +375,91 @@ const Account* AccountStore::find(std::uint32_t id) const {
     return nullptr;
 }
 
-Account* AccountStore::find_mutable(std::string_view name) { return const_cast<Account*>(find(name)); }
+Account* AccountStore::find_mutable(std::string_view name, std::string_view game_scope) {
+    return const_cast<Account*>(find(name, game_scope));
+}
 
-bool AccountStore::set_admin(std::string_view name, bool admin) {
-    Account* a = find_mutable(name);
+Account* AccountStore::find_mutable(std::uint32_t id) { return const_cast<Account*>(find(id)); }
+
+bool AccountStore::set_admin(std::uint32_t id, bool admin) {
+    Account* a = find_mutable(id);
     if (!a) return false;
     a->admin = admin;
     if (admin) a->moderator = false;
     return true;
 }
 
-bool AccountStore::set_moderator(std::string_view name, bool moderator) {
-    Account* a = find_mutable(name);
+bool AccountStore::set_admin(std::string_view name, bool admin, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && set_admin(a->id, admin);
+}
+
+bool AccountStore::set_moderator(std::uint32_t id, bool moderator) {
+    Account* a = find_mutable(id);
     if (!a) return false;
     a->moderator = moderator;
     if (moderator) a->admin = false;
     return true;
 }
 
-bool AccountStore::set_game_id(std::string_view name, std::string_view game_id) {
-    Account* a = find_mutable(name);
+bool AccountStore::set_moderator(std::string_view name, bool moderator, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && set_moderator(a->id, moderator);
+}
+
+bool AccountStore::set_game_id(std::uint32_t id, std::string_view game_id) {
+    Account* a = find_mutable(id);
     if (!a) return false;
+    if (!game_id.empty() && game_id != "all") {
+        if (const Account* clash = find_exact_game(a->name, game_id); clash && clash->id != a->id) return false;
+    }
     a->game_id = std::string(game_id);
     return true;
 }
 
-bool AccountStore::set_mod_games(std::string_view name, const std::set<std::string>& games) {
-    Account* a = find_mutable(name);
+bool AccountStore::set_game_id(std::string_view name, std::string_view game_id, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && set_game_id(a->id, game_id);
+}
+
+bool AccountStore::set_mod_games(std::uint32_t id, const std::set<std::string>& games) {
+    Account* a = find_mutable(id);
     if (!a) return false;
     a->mod_games = games;
     return true;
 }
 
-bool AccountStore::add_mod_game(std::string_view name, std::string_view game_id) {
-    Account* a = find_mutable(name);
+bool AccountStore::set_mod_games(std::string_view name, const std::set<std::string>& games, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && set_mod_games(a->id, games);
+}
+
+bool AccountStore::add_mod_game(std::uint32_t id, std::string_view game_id) {
+    Account* a = find_mutable(id);
     if (!a || game_id.empty()) return false;
     a->mod_games.insert(std::string(game_id));
     return true;
 }
 
-bool AccountStore::remove_mod_game(std::string_view name, std::string_view game_id) {
-    Account* a = find_mutable(name);
+bool AccountStore::add_mod_game(std::string_view name, std::string_view game_id, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && add_mod_game(a->id, game_id);
+}
+
+bool AccountStore::remove_mod_game(std::uint32_t id, std::string_view game_id) {
+    Account* a = find_mutable(id);
     if (!a) return false;
     a->mod_games.erase(std::string(game_id));
     return true;
 }
 
-bool AccountStore::set_totp(std::string_view name, std::string_view base32_secret) {
-    Account* a = find_mutable(name);
+bool AccountStore::remove_mod_game(std::string_view name, std::string_view game_id, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && remove_mod_game(a->id, game_id);
+}
+
+bool AccountStore::set_totp(std::uint32_t id, std::string_view base32_secret) {
+    Account* a = find_mutable(id);
     if (!a) return false;
     if (base32_secret.empty()) {
         a->totp_secret.clear();
@@ -416,8 +473,13 @@ bool AccountStore::set_totp(std::string_view name, std::string_view base32_secre
     return true;
 }
 
-bool AccountStore::verify_and_consume_totp(std::string_view name, std::string_view code, std::uint64_t now) {
-    Account* a = find_mutable(name);
+bool AccountStore::set_totp(std::string_view name, std::string_view base32_secret, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && set_totp(a->id, base32_secret);
+}
+
+bool AccountStore::verify_and_consume_totp(std::uint32_t id, std::string_view code, std::uint64_t now) {
+    Account* a = find_mutable(id);
     if (!a || a->totp_secret.empty()) return false;
     std::uint64_t matched = 0;
     if (!verify_totp(a->totp_secret, code, now, a->totp_last_step, &matched)) return false;
@@ -425,24 +487,40 @@ bool AccountStore::verify_and_consume_totp(std::string_view name, std::string_vi
     return true;
 }
 
-bool AccountStore::ban(std::string_view name, std::uint64_t until, std::string_view reason) {
-    Account* a = find_mutable(name);
+bool AccountStore::verify_and_consume_totp(std::string_view name, std::string_view code, std::uint64_t now,
+                                           std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && verify_and_consume_totp(a->id, code, now);
+}
+
+bool AccountStore::ban(std::uint32_t id, std::uint64_t until, std::string_view reason) {
+    Account* a = find_mutable(id);
     if (!a || until == 0) return false;
     a->ban_until = until;
     a->ban_reason = one_line(reason);
     return true;
 }
 
-bool AccountStore::unban(std::string_view name) {
-    Account* a = find_mutable(name);
+bool AccountStore::ban(std::string_view name, std::uint64_t until, std::string_view reason, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && ban(a->id, until, reason);
+}
+
+bool AccountStore::unban(std::uint32_t id) {
+    Account* a = find_mutable(id);
     if (!a) return false;
     a->ban_until = 0;
     a->ban_reason.clear();
     return true;
 }
 
+bool AccountStore::unban(std::string_view name, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && unban(a->id);
+}
+
 bool AccountStore::set_accepted_policy(std::uint32_t id, std::uint32_t version) {
-    Account* a = const_cast<Account*>(find(id));
+    Account* a = find_mutable(id);
     if (!a) return false;
     a->accepted_policy = version;
     return true;
@@ -450,14 +528,14 @@ bool AccountStore::set_accepted_policy(std::uint32_t id, std::uint32_t version) 
 
 bool AccountStore::set_last_ip(std::uint32_t id, std::uint32_t ip) {
     if (ip == 0) return false;
-    Account* a = const_cast<Account*>(find(id));
+    Account* a = find_mutable(id);
     if (!a || a->last_ip == ip) return false;
     a->last_ip = ip;
     return true;
 }
 
 bool AccountStore::set_sfco_psid_hash(std::uint32_t id, std::string_view hash_hex) {
-    Account* a = const_cast<Account*>(find(id));
+    Account* a = find_mutable(id);
     if (!a) return false;
     if (!hash_hex.empty()) (void)from_hex(hash_hex);
     a->sfco_psid_hash = std::string(hash_hex);
@@ -475,21 +553,32 @@ const Account* AccountStore::active_ban_for_ip(std::uint32_t ip, std::uint64_t n
     return match;
 }
 
-bool AccountStore::set_password(std::string_view name, std::string_view password) {
-    Account* a = find_mutable(name);
+bool AccountStore::set_password(std::uint32_t id, std::string_view password) {
+    Account* a = find_mutable(id);
     if (!a || !valid_password(password)) return false;
     hash_into(*a, password);
     return true;
 }
 
-bool AccountStore::set_password_with_digest(std::string_view name, const HashParams& params,
+bool AccountStore::set_password(std::string_view name, std::string_view password, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && set_password(a->id, password);
+}
+
+bool AccountStore::set_password_with_digest(std::uint32_t id, const HashParams& params,
                                             std::span<const std::uint8_t> digest) {
-    Account* a = find_mutable(name);
+    Account* a = find_mutable(id);
     if (!a || digest.size() != 32 || params.salt.empty() || params.iterations == 0) return false;
     a->salt_hex = to_hex(params.salt);
     a->iterations = params.iterations;
     a->digest_hex = to_hex(digest);
     return true;
+}
+
+bool AccountStore::set_password_with_digest(std::string_view name, const HashParams& params,
+                                            std::span<const std::uint8_t> digest, std::string_view game_scope) {
+    Account* a = find_mutable(name, game_scope);
+    return a && set_password_with_digest(a->id, params, digest);
 }
 
 }  // namespace omega::online

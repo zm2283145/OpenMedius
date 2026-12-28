@@ -98,6 +98,11 @@ bool valid_player_name(std::string_view s) {
     return std::none_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) <= 0x20 || c == 0x7f; });
 }
 
+bool valid_account_target(std::string_view s) {
+    if (s.empty() || s.size() > kMaxAccountName + 25) return false;
+    return std::none_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) <= 0x20 || c == 0x7f; });
+}
+
 bool same_account_name(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
     for (std::size_t i = 0; i < a.size(); ++i)
@@ -693,23 +698,26 @@ void WebAdmin::handle(const HttpRequest& req, std::uint32_t peer_ip, std::functi
     }
     if (req.path == "/api/sfco/missions") {
         if (!get) return respond(error_json(405, "GET expected"));
-        if (!s->mod_games.empty() && !s->mod_games.contains("sfco"))
-            return respond(error_json(403, "game is outside your moderator scope"));
         bool ok = true;
         const auto q = parse_form(req.query, &ok);
         if (!ok) return respond(error_json(400, "bad mission query"));
+        const std::string mgame = (q.contains("game") && lower(trim(q.at("game"))) == "sfls") ? "sfls" : "sfco";
+        if (!s->mod_games.empty() && !s->mod_games.contains(mgame))
+            return respond(error_json(403, "game is outside your moderator scope"));
         const std::string search = q.contains("q") ? std::string(trim(q.at("q"))) : std::string{};
         const std::string filter = q.contains("filter") ? lower(trim(q.at("filter"))) : std::string{};
         if (search.size() > 64 || filter.size() > 24) return respond(error_json(400, "bad mission query"));
-        return respond(json_response(200, sfco_missions_json(search, filter)));
+        return respond(json_response(200, sfco_missions_json(search, filter, mgame)));
     }
     if (req.path == "/api/sfco/missions/export") {
         if (!get) return respond(error_json(405, "GET expected"));
-        if (!s->mod_games.empty() && !s->mod_games.contains("sfco"))
-            return respond(error_json(403, "game is outside your moderator scope"));
         bool ok = true;
         const auto q = parse_form(req.query, &ok);
         if (!ok) return respond(error_json(400, "bad export query"));
+        const std::string mgame = (q.contains("game") && lower(trim(q.at("game"))) == "sfls") ? "sfls" : "sfco";
+        if (!s->mod_games.empty() && !s->mod_games.contains(mgame))
+            return respond(error_json(403, "game is outside your moderator scope"));
+        const auto& mstore = (mgame == "sfls") ? server_->sfls_missions_view() : server_->sfco_missions_view();
         std::optional<std::int32_t> target_id;
         if (const auto it = q.find("id"); it != q.end() && !it->second.empty()) {
             if (!all_digits(it->second) || it->second.size() > 9) return respond(error_json(400, "bad mission id"));
@@ -720,21 +728,21 @@ void WebAdmin::handle(const HttpRequest& req, std::uint32_t peer_ip, std::functi
         const bool want_raw = q.contains("raw") && q.at("raw") == "1";
         if (want_raw) {
             if (!target_id) return respond(error_json(400, "raw export requires an id"));
-            const auto* m = server_->sfco_missions_view().find_by_id(*target_id);
+            const auto* m = mstore.find_by_id(*target_id);
             if (!m || m->raw_data.empty()) return respond(error_json(404, "mission not found"));
             HttpResponse r;
             r.status = 200;
             r.content_type = "application/octet-stream";
             r.headers.emplace_back("Content-Disposition",
-                                   "attachment; filename=\"sfco_mission_" + std::to_string(*target_id) + ".encb\"");
+                                   "attachment; filename=\"" + mgame + "_mission_" + std::to_string(*target_id) + ".encb\"");
             r.body.assign(reinterpret_cast<const char*>(m->raw_data.data()), m->raw_data.size());
             return respond(r);
         }
-        const auto exported = server_->sfco_missions_view().export_json(target_id);
+        const auto exported = mstore.export_json(target_id);
         if (!exported) return respond(error_json(404, "mission not found"));
         HttpResponse r = json_response(200, *exported);
         const std::string filename =
-            target_id ? ("sfco_mission_" + std::to_string(*target_id) + ".json") : "sfco_missions_export.json";
+            target_id ? (mgame + "_mission_" + std::to_string(*target_id) + ".json") : (mgame + "_missions_export.json");
         r.headers.emplace_back("Content-Disposition", "attachment; filename=\"" + filename + "\"");
         return respond(r);
     }
@@ -843,7 +851,9 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             }
             if (!found) return forbidden("target is outside your moderator scope");
         } else if (act == "sfco_mission") {
-            if (!s.mod_games.contains("sfco")) return forbidden("mission moderation requires Combat Ops moderator scope");
+            const std::string mgame = (lower(trim(field("game"))) == "sfls") ? "sfls" : "sfco";
+            if (!s.mod_games.contains(mgame))
+                return forbidden("mission moderation requires " + mgame + " moderator scope");
         } else if (act != "mfa_setup" && act != "mfa_enable" && act != "mfa_disable") {
             return forbidden("action requires a global staff role");
         }
@@ -994,6 +1004,34 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
         return reset == uya::Reset::pending ? "A reset request is already queued. Horizon still needs to verify it."
                                           : "Reset request queued. Horizon will check the connection again before acting.";
     }
+    auto resolve_target_account = [&]() -> std::pair<const Account*, std::string> {
+        const std::string aid_s = std::string(trim(field("account_id")));
+        if (!aid_s.empty() && all_digits(aid_s) && aid_s.size() <= 10) {
+            const auto aid = std::strtoull(aid_s.c_str(), nullptr, 10);
+            if (aid > 0 && aid < UINT32_MAX) {
+                const Account* t = server_->accounts_view().find(static_cast<std::uint32_t>(aid));
+                return {t, "#" + std::to_string(aid)};
+            }
+        }
+        const std::string tgame = lower(trim(field("target_game")));
+        if (!tgame.empty()) {
+            const Account* t = server_->accounts_view().find(name, tgame);
+            return {t, t ? ("#" + std::to_string(t->id)) : (name + "@" + tgame)};
+        }
+        if (name.front() == '#' && name.size() > 1 && all_digits(name.substr(1)) && name.size() <= 11) {
+            const auto aid = std::strtoull(name.substr(1).c_str(), nullptr, 10);
+            if (aid > 0 && aid < UINT32_MAX) return {server_->accounts_view().find(static_cast<std::uint32_t>(aid)), name};
+        }
+        if (const std::size_t at = name.rfind('@'); at != std::string::npos && at > 0 && at + 1 < name.size()) {
+            const std::string gpart = name.substr(at + 1);
+            if (gpart == "all" || native_game(gpart)) {
+                const Account* t = server_->accounts_view().find_exact_game(name.substr(0, at), gpart);
+                return {t, name};
+            }
+        }
+        const Account* t = server_->accounts_view().find(name);
+        return {t, name};
+    };
     if (act == "create_account") {
         const std::string password = field("password");
         std::string role = lower(trim(field("role")));
@@ -1009,24 +1047,29 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             return bad("select a current native game module");
         if (!is_admin && role != "player")
             return forbidden("create_account: moderators can only create player accounts");
-        const std::string out = server_->admin_command("create " + name + " " + password, "web:" + who);
+        const std::string create_cmd =
+            "create " + name + " " + password + (game_id.empty() ? std::string{} : (" " + game_id));
+        const std::string out = server_->admin_command(create_cmd, "web:" + who);
         if (out.rfind("created ", 0) != 0) {
             *ok = false;
             *status = 400;
             return out;
         }
-        if (!game_id.empty()) {
-            server_->admin_command("usergame " + name + " " + game_id, "web:" + who);
-        }
+        const std::string target_spec = [&]() -> std::string {
+            const std::string eff = game_id.empty() ? "sfos" : game_id;
+            if (const Account* created = server_->accounts_view().find_exact_game(name, eff))
+                return "#" + std::to_string(created->id);
+            return name;
+        }();
         if (is_game_mod) {
             const std::string mod_gid = role.substr(4);
-            const std::string r_out = server_->admin_command("modgame " + name + " " + mod_gid, "web:" + who);
+            const std::string r_out = server_->admin_command("modgame " + target_spec + " " + mod_gid, "web:" + who);
             *ok = true;
             *status = 200;
             return out + " (" + r_out + ")";
         } else if (role != "player") {
             const std::string r_out = server_->admin_command(
-                std::string(role == "admin" ? "admin " : "moderator ") + name + " on", "web:" + who);
+                std::string(role == "admin" ? "admin " : "moderator ") + target_spec + " on", "web:" + who);
             *ok = true;
             *status = 200;
             return out + " (" + r_out + ")";
@@ -1036,28 +1079,32 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
         return out;
     } else if (act == "set_password") {
         const std::string password = field("password");
-        if (!valid_player_name(name) || !AccountStore::valid_password(password))
+        const auto [target, target_spec] = resolve_target_account();
+        if ((!target && !valid_account_target(name)) || !AccountStore::valid_password(password))
             return bad("set_password: valid name and password (1..64 chars, no spaces) expected");
-        const Account* target = server_->accounts_view().find(name);
         if (!target) return bad("set_password: no account '" + name + "'");
         if (!is_admin && (target->admin || target->moderator) && !same_account_name(target->name, who))
             return forbidden("set_password: moderators can only reset player passwords (or their own)");
-        line = "password " + name + " " + password;
+        line = "password " + target_spec + " " + password;
     } else if (act == "set_role" || act == "mod_game") {
         std::string role = act == "mod_game" ? "game_moderator" : lower(trim(field("role")));
         std::string game = lower(trim(field("game_id")));
         if (role.starts_with("mod:")) { game = role.substr(4); role = "game_moderator"; }
         if (act == "mod_game" && (game == "none" || game == "clear")) role = "player";
-        if (!valid_player_name(name)) return bad("set_role: valid name expected");
+        const auto [target, target_spec] = resolve_target_account();
+        (void)target_spec;
+        if (!target && !valid_account_target(name)) return bad("set_role: valid name expected");
+        if (!target) return bad("No such account.");
         std::string failure;
-        if (!server_->set_account_staff_role(name, role, game, "web:" + who, failure)) return bad(failure);
+        if (!server_->set_account_staff_role(target->id, role, game, "web:" + who, failure)) return bad(failure);
         *ok = true;
-        return "Saved role for " + name + (role == "game_moderator" ? " (" + game + " only)." : ".");
+        return "Saved role for " + target->name + (role == "game_moderator" ? " (" + game + " only)." : ".");
     } else if (act == "user_game") {
         const std::string gid = lower(trim(field("game_id")));
-        if (!valid_player_name(name) || (gid != "all" && !native_game(gid)))
+        const auto [target, target_spec] = resolve_target_account();
+        if ((!target && !valid_account_target(name)) || (gid != "all" && !native_game(gid)))
             return bad("select a valid account and native game module");
-        line = "usergame " + name + " " + gid;
+        line = "usergame " + target_spec + " " + gid;
     } else if (act == "game_module") {
         const std::string op = lower(trim(field("operation")));
         const std::string gid = lower(trim(field("game_id")));
@@ -1090,8 +1137,9 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             return bad("game_module: unknown operation '" + op + "'");
         }
     } else if (act == "clear_mfa") {
-        if (!valid_player_name(name)) return bad("clear_mfa: valid name expected");
-        line = "mfa " + name + " off";
+        const auto [target, target_spec] = resolve_target_account();
+        if (!target && !valid_account_target(name)) return bad("clear_mfa: valid name expected");
+        line = "mfa " + target_spec + " off";
     } else if (act == "mfa_setup") {
         if (s.account_id == 0)
             return bad("mfa_setup: sign in with a named account first (MFA cannot be attached to the shared admin token)");
@@ -1132,18 +1180,21 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
         if (text.empty()) return bad("announce: text expected");
         line = "broadcast " + text;
     } else if (act == "message") {
-        if (!valid_player_name(name) || text.empty()) return bad("message: name and text expected");
-        line = "msg " + name + " " + text;
+        const auto [target, target_spec] = resolve_target_account();
+        if ((!target && !valid_account_target(name)) || text.empty()) return bad("message: name and text expected");
+        line = "msg " + (target ? target_spec : name) + " " + text;
     } else if (act == "kick") {
-        if (!valid_player_name(name)) return bad("kick: name expected");
+        const auto [target, target_spec] = resolve_target_account();
+        if (!target && !valid_account_target(name)) return bad("kick: name expected");
         if (!is_admin) {
-            if (const Account* target = server_->accounts_view().find(name); target && (target->admin || target->moderator))
+            if (target && (target->admin || target->moderator))
                 return forbidden("kick: moderators cannot kick admin or moderator accounts");
         }
-        line = "kick " + name + (reason.empty() ? "" : " " + reason);
+        line = "kick " + (target ? target_spec : name) + (reason.empty() ? "" : " " + reason);
     } else if (act == "ban") {
+        const auto [target, target_spec] = resolve_target_account();
         if (!is_admin) {
-            if (const Account* target = server_->accounts_view().find(name); target && (target->admin || target->moderator))
+            if (target && (target->admin || target->moderator))
                 return forbidden("ban: moderators cannot ban admin or moderator accounts");
         }
         std::string duration = std::string(trim(field("duration")));
@@ -1176,13 +1227,14 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
                                : (amount + unit);
             }
         }
-        if (!valid_player_name(name)) return bad("ban: name expected");
+        if (!target && !valid_account_target(name)) return bad("ban: name expected");
         if (!parse_ban_duration(duration))
             return bad("ban: duration expected (hours/minutes/seconds, return date, or indefinite)");
-        line = "ban " + name + " " + duration + (reason.empty() ? "" : " " + reason);
+        line = "ban " + target_spec + " " + duration + (reason.empty() ? "" : " " + reason);
     } else if (act == "unban") {
-        if (!valid_player_name(name)) return bad("unban: name expected");
-        line = "unban " + name;
+        const auto [target, target_spec] = resolve_target_account();
+        if (!target && !valid_account_target(name)) return bad("unban: name expected");
+        line = "unban " + target_spec;
     } else if (act == "close") {
         const std::string world = std::string(trim(field("world")));
         if (!all_digits(world) || world.size() > 9) return bad("close: world id expected");
@@ -1335,6 +1387,10 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
         line = "region " + std::to_string(rid) + " fix " + fix_id + " " + (on ? "1" : "0");
     } else if (act == "sfco_mission") {
         const std::string op = lower(trim(field("operation")));
+        const std::string mgame = (lower(trim(field("game"))) == "sfls") ? "sfls" : "sfco";
+        const std::string mcmd = (mgame == "sfls") ? "sfls_missions" : "sfco_missions";
+        auto& mstore = (mgame == "sfls") ? server_->sfls_missions() : server_->sfco_missions();
+        const char* mlabel = (mgame == "sfls") ? "Logan's Shadow" : "Combat Ops";
         if (op == "hide" || op == "unhide" || op == "delete" || op == "inappropriate" || op == "feature") {
             const std::string mid_str = std::string(trim(field("mission_id")));
             if (mid_str.empty() || mid_str.size() > 9 || !all_digits(mid_str))
@@ -1342,9 +1398,9 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             if (op == "inappropriate" || op == "feature") {
                 const std::string en = lower(trim(field("enabled")));
                 const bool on = (en == "1" || en == "true" || en == "on");
-                line = "sfco_missions " + op + " " + mid_str + " " + (on ? "on" : "off");
+                line = mcmd + " " + op + " " + mid_str + " " + (on ? "on" : "off");
             } else {
-                line = "sfco_missions " + op + " " + mid_str;
+                line = mcmd + " " + op + " " + mid_str;
             }
         } else if (op == "import_json") {
             const std::string bundle = field("bundle");
@@ -1359,9 +1415,9 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             const std::string feat_str = lower(trim(field("featured")));
             if (!feat_str.empty()) override_featured = (feat_str == "1" || feat_str == "true" || feat_str == "on");
             std::string err;
-            const auto ids = server_->sfco_missions().import_json(bundle, override_owner, override_featured, &err);
+            const auto ids = mstore.import_json(bundle, override_owner, override_featured, &err);
             if (ids.empty()) return bad("sfco_mission: " + (err.empty() ? std::string("import failed") : err));
-            if (log_) log_("admin web:" + who + ": imported " + std::to_string(ids.size()) + " Combat Ops mission(s)");
+            if (log_) log_("admin web:" + who + ": imported " + std::to_string(ids.size()) + " " + mlabel + " mission(s)");
             *ok = true;
             *status = 200;
             std::string msg = "Imported " + std::to_string(ids.size()) + " mission(s):";
@@ -1396,9 +1452,9 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             spec.newest = new_s.empty() ? true : (new_s == "1" || new_s == "true" || new_s == "on");
             spec.hidden = (hid_s == "1" || hid_s == "true" || hid_s == "on");
             std::string err;
-            const std::int32_t mid = server_->sfco_missions().import_mission(std::move(spec), &err);
+            const std::int32_t mid = mstore.import_mission(std::move(spec), &err);
             if (mid <= 0) return bad("sfco_mission: " + (err.empty() ? std::string("import failed") : err));
-            if (log_) log_("admin web:" + who + ": imported Combat Ops mission #" + std::to_string(mid));
+            if (log_) log_("admin web:" + who + ": imported " + mlabel + " mission #" + std::to_string(mid));
             *ok = true;
             *status = 200;
             return "Imported mission #" + std::to_string(mid);
@@ -1462,14 +1518,24 @@ std::string WebAdmin::accounts_json(std::string_view search, std::string_view ga
             .key("mfa").boolean(!a.totp_secret.empty()).key("banned").boolean(a.banned_at(now));
         if (a.ban_until == kBanForever) w.key("ban_until").null();
         else w.key("ban_until").num(a.ban_until);
-        w.key("ban_reason").str(a.ban_reason.substr(0, 256)).end_object();
+        w.key("ban_reason").str(a.ban_reason.substr(0, 256));
+        if (const auto pst = server_->psp_player_stats(a.id)) {
+            w.key("psp_stats").begin_object()
+                .key("level").num(pst->level).key("games").num(pst->games)
+                .key("wins").num(pst->wins).key("losses").num(pst->losses)
+                .key("kills").num(pst->kills).key("deaths").num(pst->deaths)
+                .key("headshots").num(pst->headshots).end_object();
+        }
+        w.end_object();
     }
     w.end_array().end_object();
     return w.text();
 }
 
-std::string WebAdmin::sfco_missions_json(std::string_view search, std::string_view filter) const {
-    const auto& store = server_->sfco_missions_view();
+std::string WebAdmin::sfco_missions_json(std::string_view search, std::string_view filter,
+                                         std::string_view game) const {
+    const std::string mgame = (game == "sfls") ? "sfls" : "sfco";
+    const auto& store = (mgame == "sfls") ? server_->sfls_missions_view() : server_->sfco_missions_view();
     const std::string needle = lower(search);
     std::vector<const SfcoMissionStore::Mission*> items;
     for (const auto* m : store.all_missions()) {
@@ -1491,7 +1557,7 @@ std::string WebAdmin::sfco_missions_json(std::string_view search, std::string_vi
         items.push_back(m);
     }
     JsonWriter w;
-    w.begin_object().key("total").num(items.size()).key("missions").begin_array();
+    w.begin_object().key("game_id").str(mgame).key("total").num(items.size()).key("missions").begin_array();
     for (const auto* m : items) {
         const std::string author = (m->owner_account == 10 && m->author.empty()) ? "SCE" : m->author;
         w.begin_object()
@@ -2300,12 +2366,40 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
     w.key("bans").begin_array();
     for (const auto& a : srv.accounts_view().accounts()) {
         if (!games.empty() || !a.banned_at(now)) continue;
-        w.begin_object().key("name").str(a.name);
+        std::size_t same_name_count = 0;
+        for (const auto& other : srv.accounts_view().accounts()) {
+            if (same_account_name(other.name, a.name)) ++same_name_count;
+        }
+        const std::string bname = same_name_count > 1 ? (a.name + "@" + std::string(a.effective_game())) : a.name;
+        w.begin_object().key("name").str(bname);
         if (a.ban_until == kBanForever) w.key("until").null();
         else w.key("until").num(a.ban_until);
         w.key("reason").str(a.ban_reason).end_object();
     }
     w.end_array();
+    w.key("psp_leaderboards").begin_object();
+    for (std::string_view pgid : {std::string_view("sfco"), std::string_view("sfls")}) {
+        if (!games.empty() && !games.contains(std::string(pgid))) continue;
+        w.key(pgid).begin_object().key("players").begin_array();
+        for (const auto& p : srv.psp_player_leaderboard(pgid, 10)) {
+            w.begin_object()
+                .key("id").num(p.account_id).key("name").str(p.name)
+                .key("level").num(p.level).key("wins").num(p.wins).key("losses").num(p.losses)
+                .key("kills").num(p.kills).key("deaths").num(p.deaths)
+                .key("headshots").num(p.headshots).key("cell_tag").str(p.cell_tag)
+                .end_object();
+        }
+        w.end_array().key("cells").begin_array();
+        for (const auto& c : srv.psp_cell_leaderboard(pgid, 10)) {
+            w.begin_object()
+                .key("id").num(c.cell_id).key("name").str(c.name).key("tag").str(c.tag)
+                .key("leader").str(c.leader_name).key("members").num(c.member_count)
+                .key("wins").num(c.wins).key("losses").num(c.losses)
+                .end_object();
+        }
+        w.end_array().end_object();
+    }
+    w.end_object();
     w.end_object();
     return w.text();
 }
