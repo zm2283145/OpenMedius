@@ -1841,6 +1841,11 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         return !c.session_key.empty() && b.size() >= offset + kSessionKeyLength &&
                get_str(b, offset, kSessionKeyLength) == c.session_key;
     };
+    const auto deny = [&](std::uint16_t type, std::size_t size) {
+        auto r = response(b, size);
+        put_i32(r, kStatusOffset, status::RequestDenied);
+        send(c.id, type, r);
+    };
     const auto empty_list = [&](std::uint16_t type, std::size_t size, std::size_t end,
                                 std::size_t status_offset = kStatusOffset) {
         auto r = response(b, size);
@@ -1921,6 +1926,11 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         return;
     case mid::UpdateUserState:
         if (b.size() != msize::UpdateUserState || !valid_key(0) || !c.account_id) break;
+        if (get_i32(b, 0x14) == 2 && c.world_id) {
+            leave_world(c);
+            broadcast_roster();
+            return;
+        }
         on_update_user_state(c, b);
         return;
     case mid::ChannelListExtraInfo: {
@@ -1961,9 +1971,50 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             static_cast<std::uint32_t>(get_i32(b, 0x28)) != channel_of(c)) break;
         on_lobby_world_player_list(c, b);
         return;
+    case mid::sfco::CreateGame:
+        if (b.size() != 0xe8) break;
+        if (!valid_key() || !channel_of(c)) return deny(mid::CreateGameResponse, msize::CreateGameResponse);
+        on_sfco_create_game(c, b);
+        return;
+    case mid::sfco::WorldReport: {
+        if (!c.account_id || b.size() != 0x180) break;
+        const auto world = static_cast<std::uint32_t>(get_i32(b, 0));
+        const auto it = games_.find(world);
+        if (world != c.world_id || it == games_.end() || it->second.host_conn != c.id) break;
+        // Only the mission metadata is client-supplied. Membership and capacity stay server-owned.
+        it->second.game_stats.assign(b.begin() + 0x48, b.begin() + 0x148);
+        return;
+    }
+    case mid::sfco::SetGameListFilter:
+        if (b.size() != 0x28) break;
+        return deny(mid::sfco::SetGameListFilterResponse, 0x20);
     case mid::sfco::Games:
         if (b.size() != 0x1a) break;
-        empty_list(mid::sfco::GamesResponse, 0x1a4, 0x1a0);
+        if (!channel_of(c)) {
+            auto r = response(b, 0x1a4);
+            put_i32(r, kStatusOffset, status::RequestDenied);
+            r[0x1a0] = 1;
+            send(c.id, mid::sfco::GamesResponse, r);
+        } else on_game_list_extra_info(c, b);
+        return;
+    case mid::sfco::GameInfo:
+        if (b.size() != msize::GameInfo) break;
+        if (!valid_key() || !channel_of(c)) return deny(mid::sfco::GameInfoResponse, 0x1a0);
+        on_game_info(c, b);
+        return;
+    case mid::JoinGameRequest: {
+        if (b.size() != msize::JoinGame) break;
+        const auto* module = find_game_module("sfco");
+        if (!valid_key() || !channel_of(c) || get_i32(b, 0x50) != 4 || !module || module->status != "online")
+            return deny(mid::JoinGameResponse, msize::JoinGameResponse);
+        on_join_game(c, b);
+        return;
+    }
+    case mid::EndGameReport:
+        if (b.size() != 0x7c || !valid_key(0) || !c.account_id || !c.world_id ||
+            static_cast<std::uint32_t>(get_i32(b, 0x14)) != c.world_id) break;
+        leave_world(c);
+        broadcast_roster();
         return;
     case mid::GetBuddyListExtraInfo:
         if (b.size() != msize::GetBuddyListExtraInfo) break;
@@ -1991,6 +2042,42 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         return;
     }
     log("Combat Ops: invalid or unsupported request " + std::to_string(frame.type) + " on conn " + std::to_string(c.id));
+}
+
+void OmegaServer::on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req) {
+    auto r = response(req, msize::CreateGameResponse);
+    const auto* module = find_game_module("sfco");
+    ServerGame g;
+    g.app_id = get_i32(req, 0x28);
+    g.min_players = get_i32(req, 0x2c);
+    g.max_players = get_i32(req, 0x30);
+    g.game_level = get_i32(req, 0x34);
+    g.game_name = get_str(req, 0x38, 64);
+    g.password = get_str(req, 0x78, 32);
+    g.game_host_type = get_i32(req, 0xe0);
+    if (!module || module->status != "online" || g.app_id != c.app_id || c.world_id ||
+        g.game_host_type != 4 || g.min_players != 1 || g.max_players < 1 || g.max_players > config_.max_players ||
+        g.game_name.empty() || g.game_name.size() > 31 || g.password.size() > 31) {
+        put_i32(r, kStatusOffset, status::RequestDenied);
+        send(c.id, mid::CreateGameResponse, r);
+        return;
+    }
+    g.world_id = next_world_++;
+    g.host_conn = c.id;
+    g.host_account = c.account_id;
+    g.players.push_back(c.account_id);
+    g.created = clock_ ? clock_() : 0;
+    g.skill_level = get_i32(req, 0xb8);
+    g.rules_set = get_i32(req, 0xbc);
+    for (std::size_t i = 0; i < g.generic_fields.size(); ++i)
+        g.generic_fields[i] = get_i32(req, 0xc0 + i * 4);
+    g.generic_fields[2] = static_cast<std::int32_t>(c.account_id);
+    c.world_id = g.world_id;
+    games_.emplace(c.world_id, std::move(g));
+    put_i32(r, kStatusOffset, status::Success);
+    put_i32(r, 0x1c, static_cast<std::int32_t>(c.world_id));
+    send(c.id, mid::CreateGameResponse, r);
+    broadcast_roster();
 }
 
 bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, std::size_t key_offset) {
@@ -3299,6 +3386,11 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
         g.app_id = get_i32(b, 0x178);
         if (g.app_id == 0 && session) g.app_id = session->app_id;
         const std::string gid = game_id_for_app(g.app_id);
+        if (games::is_sfco(g.app_id) || (host && host->game_id == "sfco")) {
+            r[0x15] = static_cast<std::uint8_t>(-1);
+            send(c.id, mid::MgclCreateGameOnMeResponse, r);
+            return;
+        }
         if (const auto* gm = find_game_module(gid); gm && gm->status != "online" && (!host || (!host->admin && !host->moderator))) {
             r[0x15] = static_cast<std::uint8_t>(-1);
             send(c.id, mid::MgclCreateGameOnMeResponse, r);
@@ -4146,6 +4238,11 @@ void OmegaServer::on_create_game(Conn& c, std::span<const std::uint8_t> req) {
     }
     const std::int32_t req_app = get_i32(req, 0x28);
     const std::string gid = game_id_for_app(req_app != 0 ? req_app : c.app_id);
+    if (games::is_sfco(req_app)) {
+        put_i32(r, kStatusOffset, status::RequestDenied);
+        send(c.id, mid::CreateGameResponse, r);
+        return;
+    }
     if (const auto* gm = find_game_module(gid); gm && gm->status != "online" && !c.admin && !c.moderator) {
         put_i32(r, kStatusOffset, status::RequestDenied);
         send(c.id, mid::CreateGameResponse, r);
@@ -4188,6 +4285,8 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
     std::int32_t code = status::Success;
     if (!c.account_id) code = status::WMError;
     else if (it == games_.end()) code = status::GameNotFound;
+    else if ((c.game_id == "sfco" || games::is_sfco(it->second.app_id)) && c.app_id != it->second.app_id)
+        code = status::GameNotFound;
     else if (it->second.world_status == kWorldClosed ||
              (c.world_id != world && static_cast<int>(it->second.players.size()) >= it->second.max_players))
         code = status::RequestDenied;
@@ -4201,6 +4300,20 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
         return;
     }
     ServerGame& g = it->second;
+    if (c.game_id == "sfco") {
+        if (c.world_id != world) {
+            leave_world(c);
+            g.players.push_back(c.account_id);
+            c.world_id = world;
+            broadcast_roster();
+        }
+        // Lobby membership only: no DME service or host network address is advertised.
+        put_i32(r, kStatusOffset, status::Success);
+        put_i32(r, 0x1c, g.game_host_type);
+        put_i32(r, 0x54, static_cast<std::int32_t>(world));
+        send(c.id, mid::JoinGameResponse, r);
+        return;
+    }
     if (!host_confirmed && g.mgcl_conn && conns_.count(g.mgcl_conn) && c.world_id != world) {
         // 134on4 batch 3: an MGCL-hosted game asks its host first. MGCL JoinGame (class 3 entry 9, 0xb4: MessageID,
         // the joiner's ConnectInfo +0x18) reaches Callback_ServerJoinGame 0x004451b0, which answers entry 10 (0x68:
@@ -4372,7 +4485,7 @@ void OmegaServer::on_game_list(Conn& c, std::span<const std::uint8_t> req) {
     const std::int32_t req_location = location_of(c);
     std::vector<const ServerGame*> open;
     for (const auto& [id, g] : games_)
-        if (g.world_status != kWorldClosed && (!has_region || g.location_id == req_location))
+        if (!games::is_sfco(g.app_id) && g.world_status != kWorldClosed && (!has_region || g.location_id == req_location))
             open.push_back(&g);
     if (open.empty()) {
         auto r = response(req, msize::GameListResponse);
@@ -4398,11 +4511,12 @@ void OmegaServer::on_game_list(Conn& c, std::span<const std::uint8_t> req) {
 
 void OmegaServer::on_game_info(Conn& c, std::span<const std::uint8_t> req) {
     const auto world = static_cast<std::uint32_t>(get_i32(req, 0x28));
-    auto r = response(req, msize::GameInfoResponse);
+    const bool sfco = c.game_id == "sfco";
+    auto r = response(req, sfco ? 0x1a0 : msize::GameInfoResponse);
     auto it = games_.find(world);
-    if (it == games_.end()) {
+    if (it == games_.end() || ((sfco || games::is_sfco(it->second.app_id)) && c.app_id != it->second.app_id)) {
         put_i32(r, kStatusOffset, status::GameNotFound);
-    } else if (game_id_for_app(it->second.app_id) == "rcuya") {
+    } else if (sfco || game_id_for_app(it->second.app_id) == "rcuya") {
         const ServerGame& g = it->second;
         put_i32(r, kStatusOffset, status::Success);
         put_i32(r, 0x1c, g.app_id);
@@ -4414,11 +4528,10 @@ void OmegaServer::on_game_info(Conn& c, std::span<const std::uint8_t> req) {
         for (std::size_t i = 0; i < g.game_stats.size() && i < 0x100; ++i) r[0x34 + i] = g.game_stats[i];
         std::memcpy(r.data() + 0x134, g.game_name.data(), std::min<std::size_t>(64, g.game_name.size()));
         put_i32(r, 0x174, g.rules_set);
-        put_i32(r, 0x178, g.generic_fields[0]);
-        put_i32(r, 0x17c, g.generic_fields[1]);
-        put_i32(r, 0x180, g.generic_fields[2]);
-        put_i32(r, 0x184, g.world_status);
-        put_i32(r, 0x188, g.game_host_type ? g.game_host_type : 3);
+        const std::size_t count = sfco ? 8 : 3;
+        for (std::size_t i = 0; i < count; ++i) put_i32(r, 0x178 + i * 4, g.generic_fields[i]);
+        put_i32(r, 0x178 + count * 4, sfco ? 2 : g.world_status);
+        put_i32(r, 0x17c + count * 4, g.game_host_type ? g.game_host_type : 3);
     } else {
         const ServerGame& g = it->second;
         put_i32(r, kStatusOffset, status::Success);
@@ -4446,7 +4559,7 @@ void OmegaServer::on_game_info(Conn& c, std::span<const std::uint8_t> req) {
         put_i32(r, 0x184, g.world_status);                                // +0x184: the world status
         put_i32(r, 0x188, kGameHostPeerToPeer);
     }
-    send(c.id, mid::GameInfoResponse, r);
+    send(c.id, sfco ? mid::sfco::GameInfoResponse : mid::GameInfoResponse, r);
 }
 
 // 0046cef8 / 00447c70 read ChatFwdMessage as +18 the sender's id, +1c its name [32], +3c the type (1 private) and
@@ -9110,6 +9223,11 @@ void OmegaServer::on_create_game_uya(Conn& c, std::span<const std::uint8_t> req)
     }
     const std::int32_t req_app = get_i32(req, 0x28);
     const std::string gid = game_id_for_app(req_app != 0 ? req_app : c.app_id);
+    if (games::is_sfco(req_app)) {
+        put_i32(r, kStatusOffset, status::RequestDenied);
+        send(c.id, mid::CreateGameResponse0, r);
+        return;
+    }
     if (const auto* gm = find_game_module(gid); gm && gm->status != "online" && !c.admin && !c.moderator) {
         put_i32(r, kStatusOffset, status::RequestDenied);
         send(c.id, mid::CreateGameResponse0, r);
@@ -9158,17 +9276,34 @@ void OmegaServer::on_create_game_uya(Conn& c, std::span<const std::uint8_t> req)
 }
 
 void OmegaServer::on_game_list_extra_info(Conn& c, std::span<const std::uint8_t> req) {
+    const bool sfco = c.game_id == "sfco";
+    const auto answer = sfco ? mid::sfco::GamesResponse : mid::GameListExtraInfoResponse0;
+    const std::size_t count = sfco ? 8 : 3;
+    const std::size_t flags = 0x34 + count * 4;
+    const std::size_t end = flags + 12 + 64 + kStatsFieldSize;
+    std::size_t skip = 0, limit = games_.size();
+    if (sfco) {
+        ExtReader page(req.subspan(0x16));
+        const auto number = page.u16();
+        limit = page.u16();
+        if (number > 1) skip = (number - 1) * limit;
+    }
     std::vector<const ServerGame*> open;
     for (const auto& [id, g] : games_) {
+        if (open.size() == limit) break;
         if (g.world_status == kWorldClosed || g.players.empty()) continue;
-        if (game_id_for_app(g.app_id) != c.game_id) continue;
+        if (sfco ? g.app_id != c.app_id : game_id_for_app(g.app_id) != c.game_id) continue;
+        if (skip) {
+            --skip;
+            continue;
+        }
         open.push_back(&g);
     }
     if (open.empty()) {
-        auto r = response(req, 0x190);
+        auto r = response(req, end + 4);
         put_i32(r, kStatusOffset, kMediusNoResult);
-        r[0x18c] = 1;
-        send(c.id, mid::GameListExtraInfoResponse0, r);
+        r[end] = 1;
+        send(c.id, answer, r);
         return;
     }
     auto put_u16_le = [](std::span<std::uint8_t> s, std::size_t off, std::uint16_t v) {
@@ -9177,7 +9312,7 @@ void OmegaServer::on_game_list_extra_info(Conn& c, std::span<const std::uint8_t>
     };
     for (std::size_t i = 0; i < open.size(); ++i) {
         const ServerGame& g = *open[i];
-        auto r = response(req, 0x190);
+        auto r = response(req, end + 4);
         put_i32(r, 0x18, status::Success);
         put_i32(r, 0x1c, static_cast<std::int32_t>(g.world_id));
         const int pcount = std::max<int>(1, static_cast<int>(g.players.size()));
@@ -9187,16 +9322,14 @@ void OmegaServer::on_game_list_extra_info(Conn& c, std::span<const std::uint8_t>
         put_i32(r, 0x28, g.game_level);
         put_i32(r, 0x2c, g.skill_level);
         put_i32(r, 0x30, g.rules_set);
-        put_i32(r, 0x34, g.generic_fields[0]);
-        put_i32(r, 0x38, g.generic_fields[1]);
-        put_i32(r, 0x3c, g.generic_fields[2]);
-        put_i32(r, 0x40, g.password.empty() ? 0 : 1);
-        put_i32(r, 0x44, g.world_status);
-        put_i32(r, 0x48, g.game_host_type ? g.game_host_type : 3);
-        std::memcpy(r.data() + 0x4c, g.game_name.data(), std::min<std::size_t>(64, g.game_name.size()));
-        for (std::size_t k = 0; k < g.game_stats.size() && k < 0x100; ++k) r[0x8c + k] = g.game_stats[k];
-        r[0x18c] = (i + 1 == open.size()) ? 1 : 0;
-        send(c.id, mid::GameListExtraInfoResponse0, r);
+        for (std::size_t k = 0; k < count; ++k) put_i32(r, 0x34 + k * 4, g.generic_fields[k]);
+        put_i32(r, flags, g.password.empty() ? 0 : 1);
+        put_i32(r, flags + 4, sfco ? 2 : g.world_status);
+        put_i32(r, flags + 8, g.game_host_type ? g.game_host_type : 3);
+        std::memcpy(r.data() + flags + 12, g.game_name.data(), std::min<std::size_t>(64, g.game_name.size()));
+        std::copy_n(g.game_stats.begin(), std::min(g.game_stats.size(), kStatsFieldSize), r.begin() + flags + 76);
+        r[end] = (i + 1 == open.size()) ? 1 : 0;
+        send(c.id, answer, r);
     }
 }
 
@@ -9204,7 +9337,7 @@ void OmegaServer::on_game_world_player_list(Conn& c, std::span<const std::uint8_
     const auto world = static_cast<std::uint32_t>(get_i32(req, 0x28));
     const auto it = games_.find(world);
     std::vector<const Account*> list;
-    if (it != games_.end()) {
+    if (it != games_.end() && !games::is_sfco(it->second.app_id)) {
         for (std::uint32_t pid : it->second.players) {
             if (const Account* a = accounts_.find(pid)) list.push_back(a);
         }
@@ -9260,6 +9393,7 @@ void OmegaServer::on_lobby_world_player_list(Conn& c, std::span<const std::uint8
 
 void OmegaServer::on_end_game_report(Conn& c, std::span<const std::uint8_t> req) {
     const auto world = static_cast<std::uint32_t>(get_i32(req, 0x14));
+    if (const auto it = games_.find(world); it != games_.end() && games::is_sfco(it->second.app_id)) return;
     if (world != 0 && games_.count(world)) {
         close_world(world, "end game report");
         broadcast_roster();

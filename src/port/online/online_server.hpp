@@ -320,7 +320,7 @@ struct ServerGame {
     std::int32_t game_level = 0;
     std::int32_t skill_level = 0;
     std::int32_t rules_set = 0;
-    std::array<std::int32_t, 3> generic_fields{};
+    std::array<std::int32_t, 8> generic_fields{};
     std::int32_t game_host_type = 0;
     std::int32_t attributes = 0;
     std::string spectator_password;
@@ -875,6 +875,7 @@ private:
     // 134on4 (ONLINE.md §8.5): the original wire's connect and region list.
     void on_medius_session_begin(Conn& c, std::span<const std::uint8_t> req);
     void on_sfco_frame(Conn& c, const Frame& frame);
+    void on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req);
     void on_get_my_ip(Conn& c, std::span<const std::uint8_t> req);
     void on_session_end(Conn& c, std::span<const std::uint8_t> req);
     void on_update_user_state(Conn& c, std::span<const std::uint8_t> req);

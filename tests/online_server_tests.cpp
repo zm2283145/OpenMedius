@@ -3444,6 +3444,147 @@ std::vector<std::uint8_t> original_request(std::size_t size, const std::string& 
     return b;
 }
 
+void test_combat_ops_games() {
+    for (const auto app : {21064, 21074}) {
+        Harness h;
+        const auto other = app == 21064 ? 21074 : 21064;
+        auto page = original_request(0x1a, "list", "");
+        put_i32(page, 0x16, 0x000a0001);
+        const auto login = [&](std::uint32_t id, int region) {
+            const auto name = "Agent" + std::to_string(id);
+            h.accounts.create(name, "pw", h.now);
+            h.accounts.set_game_id(name, "sfco");
+            h.connect_original(id);
+            require(h.server.accept_original_client(id, region, ""), "SFCO game client accepted");
+            h.send(id, 0x427, original_request(0x28, "begin", ""));
+            const auto key = get_str(h.take_one(id, 4).body, 0x1c, 17);
+            h.send(id, mid::GetPolicy, request::policy(key, false));
+            h.take_one(id, mid::GetPolicyResponse);
+            h.send(id, mid::AccountLogin, request::login(key, name, "pw"));
+            require(get_i32(h.take_one(id, 8).body, 0x18) == 0, "SFCO game account authenticated");
+            h.send(id, 0x41f, page);
+            auto join = original_request(0x4c, "channel", key);
+            put_i32(join, 0x28, get_i32(h.take_one(id, 0xed).body, 0x1c));
+            h.send(id, 0x25, join);
+            require(get_i32(h.take_one(id, 0x26).body, 0x18) == 0, "SFCO game client joined channel");
+            return key;
+        };
+        const auto host = login(1, app), guest = login(2, app), third = login(3, app), remote = login(4, other);
+        h.connect_original(5);
+        require(h.server.accept_original_client(5, app, ""), "unauthenticated SFCO connection");
+        auto create = original_request(0xe8, "create", host);
+        put_i32(create, 0x28, app);
+        put_i32(create, 0x2c, 1);
+        put_i32(create, 0x30, 2);
+        put_str(create, 0x38, 64, "Agent1_1_2");
+        put_str(create, 0x78, 32, "room");
+        put_i32(create, 0xb8, -1);
+        put_i32(create, 0xbc, 7);
+        put_i32(create, 0xc8, 999);
+        put_i32(create, 0xdc, 123);
+        put_i32(create, 0xe0, 4);
+        const auto make = [&](std::uint32_t id, const auto& body) {
+            h.send(id, 0x42f, body);
+            return h.take_one(id, 0x22).body;
+        };
+        require(get_i32(make(1, create), 0x18) < 0, "default maintenance blocks creation");
+        auto* module = h.server.find_game_module_mutable("sfco");
+        module->status = "online";
+        require(get_i32(make(5, create), 0x18) < 0 && get_i32(make(2, create), 0x18) < 0,
+                "creation requires login and the calling session's key");
+        auto invalid = create;
+        put_i32(invalid, 0x28, other);
+        require(get_i32(make(1, invalid), 0x18) < 0 && h.server.games().empty(), "cannot create as another app");
+        const auto made = make(1, create);
+        const auto world = get_i32(made, 0x1c);
+        require(made.size() == 0x20 && get_i32(made, 0x18) == 0 && world > 0 && get_str(made, 0, 21) == "create",
+                "SFCO create returns a world");
+        const auto list = [&](std::uint32_t id) {
+            h.send(id, 0x437, page);
+            return h.take_one(id, 0x438).body;
+        };
+        const auto info = [&](std::uint32_t id, const std::string& key) {
+            auto req = original_request(0x2c, "info", key);
+            put_i32(req, 0x28, world);
+            h.send(id, 0x435, req);
+            return h.take_one(id, 0x436).body;
+        };
+        const auto join = [&](std::uint32_t id, const std::string& key, const std::string& password = "room") {
+            auto req = request::join_game(key, world, password);
+            put_i32(req, 0x50, 4);
+            h.send(id, 0xf3, req);
+            return h.take_one(id, 0x24).body;
+        };
+        require(get_i32(list(5), 0x18) < 0 && get_i32(join(5, host), 0x18) < 0, "no anonymous listing or join");
+        require(get_i32(list(4), 0x18) == 1 && get_i32(info(4, remote), 0x18) == status::GameNotFound &&
+                    get_i32(join(4, remote), 0x18) == status::GameNotFound, "world scoped to its application");
+        h.connect_original(6);
+        require(h.server.accept_original_client(6, 10411, ""), "legacy client connected");
+        auto foreign_end = original_request(0x7c, "", "");
+        put_i32(foreign_end, 0x14, world);
+        h.send(6, mid::EndGameReport, foreign_end);
+        require(h.server.games().size() == 1, "legacy end reports cannot close Combat Ops worlds");
+        auto second = create;
+        put_str(second, 0x15, 17, third);
+        put_str(second, 0x38, 64, "Agent3_1_2");
+        const auto second_world = get_i32(make(3, second), 0x1c);
+        h.send(2, 0x437, page);
+        const auto both = h.take(2, 0x438);
+        require(both.size() == 2 && !both.front().body[0x1a0] && both.back().body[0x1a0],
+                "only the final row ends a multi-game list");
+        put_i32(page, 0x16, 0x00010002);
+        require(get_i32(list(2), 0x1c) == second_world, "second page skips the first game");
+        put_i32(page, 0x16, 0x000a0001);
+        std::vector<std::uint8_t> leave(0x18);
+        put_str(leave, 0, 17, third);
+        put_i32(leave, 0x14, 2);
+        h.send(3, 0x49, leave);
+        std::vector<std::uint8_t> report(0x180);
+        put_i32(report, 0, world);
+        put_i32(report, 4, 99);
+        report[0x48] = 11;
+        report[0x147] = 22;
+        h.send(1, 0x430, report);
+        report[0x48] = 33;
+        h.send(2, 0x430, report);
+        const auto row = list(2);
+        require(row.size() == 0x1a4 && get_i32(row, 0x1c) == world && row[0x20] == 1 && row[0x24] == 2 &&
+                    get_i32(row, 0x3c) == static_cast<int>(h.accounts.find("Agent1")->id) && get_i32(row, 0x50) == 123 &&
+                    get_i32(row, 0x54) == 1 && get_i32(row, 0x5c) == 4 && get_str(row, 0x60, 64) == "Agent1_1_2" &&
+                    row[0xa0] == 11 && row[0x19f] == 22 && row[0x1a0] == 1, "SFCO list uses server counts and host metadata");
+        module->status = "maintenance";
+        require(get_i32(join(2, guest), 0x18) == status::RequestDenied, "maintenance blocks new joins");
+        module->status = "online";
+        require(get_i32(join(2, guest, "other"), 0x18) == status::InvalidPassword, "room password checked");
+        const auto joined = join(2, guest);
+        require(joined.size() == 0xbc && get_i32(joined, 0x18) == 0 && get_i32(joined, 0x1c) == 4 &&
+                    get_i32(joined, 0x54) == world && get_i32(joined, 0x38) == 0, "lobby slot only, no match endpoint");
+        require(get_i32(join(2, guest), 0x18) == 0 && get_i32(join(3, third), 0x18) == status::RequestDenied,
+                "retry is idempotent and capacity is enforced");
+        const auto details = info(2, guest);
+        require(details.size() == 0x1a0 && get_i32(details, 0x1c) == app && get_i32(details, 0x30) == 2 &&
+                    details[0x34] == 11 && details[0x133] == 22 && get_str(details, 0x134, 64) == "Agent1_1_2" &&
+                    get_i32(details, 0x174) == 7 && get_i32(details, 0x19c) == 4, "SFCO details reflect membership");
+        std::vector<std::uint8_t> end(0x7c);
+        put_str(end, 0, 17, third);
+        put_i32(end, 0x14, world);
+        h.send(3, 2, end);
+        require(list(2)[0x20] == 2, "nonmember cannot close the host's game");
+        put_str(leave, 0, 17, guest);
+        h.send(2, 0x49, leave);
+        require(list(3)[0x20] == 1 && get_i32(join(3, third), 0x18) == 0, "leaving frees a slot");
+        h.send(3, 2, end);
+        require(list(2)[0x20] == 1, "guest end report only releases its own slot");
+        put_str(end, 0, 17, host);
+        h.send(1, 2, end);
+        require(get_i32(list(2), 0x18) == 1 && get_i32(join(2, guest), 0x18) == status::GameNotFound &&
+                    h.server.stats().results().empty(), "host end removes unranked world without recording a result");
+        require(get_i32(make(1, create), 0x18) == 0, "host can open another game");
+        h.server.on_disconnect(1);
+        require(h.server.games().empty(), "disconnect closes hosted world");
+    }
+}
+
 // The original's connect and login on connection c (SessionBegin 3, the usage policy, AccountRegistration,
 // AccountLogin): its SessionKey.
 std::string original_login(Harness& h, std::uint32_t c, const std::string& name, Frame* login_response = nullptr) {
@@ -5702,6 +5843,7 @@ void test_online_server() {
     test_original_wire();
     test_original_security();
     test_combat_ops_lobby();
+    test_combat_ops_games();
     test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();
