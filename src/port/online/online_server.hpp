@@ -314,6 +314,7 @@ static constexpr std::int32_t kLocationFuntuna = 8;
 
 struct ServerGame {
     std::uint32_t world_id = 0;
+    std::uint32_t channel_id = 0;
     std::int32_t location_id = kLocationUsa;
     std::int32_t app_id = 0;
     std::string game_name;  // the GameName text (the create request's +0x30, "%32s\t%d\t%d\t%d\t%d")
@@ -768,6 +769,8 @@ public:
     SfcoMissionStore& sfls_missions() { return sfls_missions_; }
     const SfcoMissionStore& sfls_missions_view() const { return sfls_missions_; }
     std::string account_game_scope(std::string_view game_id) const;
+    std::string active_psp_game_for_account(std::uint32_t account_id) const;
+    std::string active_psp_game_for_ip(std::uint32_t peer_ip) const;
     struct SfcoLiveSummary {
         std::int32_t players_online = 0;
         std::int32_t players_in_game = 0;
@@ -818,7 +821,8 @@ public:
     };
     void record_psp_finish_game(std::string_view game_id, std::uint32_t cookie_account_id,
                                 const std::map<std::string, std::string>& form);
-    std::optional<PspPlayerStatsView> psp_player_stats(std::uint32_t account_id) const;
+    std::optional<PspPlayerStatsView> psp_player_stats(std::uint32_t account_id,
+                                                       std::string_view game_id = {}) const;
     std::vector<PspPlayerStatsView> psp_player_leaderboard(std::string_view game_id, std::size_t limit = 50) const;
     PspCellStatsView psp_cell_stats(std::uint32_t cell_id, std::string_view game_id = {}) const;
     std::vector<PspCellStatsView> psp_cell_leaderboard(std::string_view game_id, std::size_t limit = 50) const;
@@ -900,6 +904,8 @@ private:
             std::int32_t op = 0;
             std::int32_t value = 0;
         } sfco_game_filter;
+        std::map<std::int32_t, SfcoGameFilter> sfco_game_filters;
+        std::int32_t next_sfco_filter_id = 1;
         std::uint32_t world_id = 0;
         std::int32_t location_id = 0;
         std::int32_t app_id = 0;
@@ -1165,6 +1171,7 @@ private:
         std::string ban_reason;
         std::int32_t app_id = 0;
         ClientKind kind = ClientKind::Original;
+        std::uint32_t peer_ip = 0;
     };
     std::map<std::string, Resumable> resumable_;
     struct HandoffLogin {

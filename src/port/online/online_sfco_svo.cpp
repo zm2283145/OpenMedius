@@ -1022,6 +1022,19 @@ void SfcoMissionStore::load() {
         }
         if (r.ok()) lists_[{acct, ltype}] = std::move(items);
     }
+    // Ensure all visible official (owner_account == 10) missions appear in Featured (10, 3) and Newest (12, 2),
+    // recovering any missions truncated by an earlier 25-entry list cap.
+    auto& featured = lists_[{10, 3}];
+    auto& newest = lists_[{12, 2}];
+    for (const auto& [mid, m] : missions_) {
+        if (m.owner_account != 10 || m.hidden || m.raw_data.empty()) continue;
+        if (featured.size() < 100 && std::find(featured.begin(), featured.end(), mid) == featured.end()) {
+            featured.push_back(mid);
+        }
+        if (newest.size() < 100 && std::find(newest.begin(), newest.end(), mid) == newest.end()) {
+            newest.push_back(mid);
+        }
+    }
 }
 
 void SfcoMissionStore::save() const {
@@ -1147,7 +1160,7 @@ void SfcoMissionStore::list_add(std::uint32_t account_id, std::int32_t list_type
     auto& vec = lists_[{account_id, list_type}];
     std::erase(vec, mission_id);
     vec.insert(vec.begin(), mission_id);
-    const std::size_t cap = (list_type == 0) ? 50 : (list_type == 1 ? 100 : 25);
+    const std::size_t cap = (list_type == 0) ? 50 : 100;
     if (vec.size() > cap) vec.resize(cap);
     save();
 }
@@ -1588,7 +1601,8 @@ std::string SfcoSvoServer::effective_host(const SfcoHttpRequest& req) const {
     return public_ip_.empty() ? std::string("127.0.0.1") : public_ip_;
 }
 
-std::uint32_t SfcoSvoServer::cookie_account_id(std::string_view cookie_hdr) const {
+std::uint32_t SfcoSvoServer::cookie_account_id(std::string_view cookie_hdr, std::string* game_out) const {
+    if (game_out) game_out->clear();
     std::size_t pos = 0;
     while (pos < cookie_hdr.size()) {
         const std::size_t semi = cookie_hdr.find(';', pos);
@@ -1598,6 +1612,11 @@ std::uint32_t SfcoSvoServer::cookie_account_id(std::string_view cookie_hdr) cons
         while (!part.empty() && part.back() == ' ') part.remove_suffix(1);
         if (part.rfind("sfco_sid=", 0) == 0) {
             const std::string token(part.substr(9));
+            if (game_out) {
+                if (const auto git = web_session_game_.find(token); git != web_session_game_.end()) {
+                    *game_out = git->second;
+                }
+            }
             if (const auto it = web_sessions_.find(token); it != web_sessions_.end()) return it->second;
         }
         if (semi == std::string_view::npos) break;
@@ -1606,13 +1625,41 @@ std::uint32_t SfcoSvoServer::cookie_account_id(std::string_view cookie_hdr) cons
     return 0;
 }
 
-std::string SfcoSvoServer::resolve_game_id(const SfcoHttpRequest& req, std::uint32_t cookie_account) const {
+std::string SfcoSvoServer::resolve_game_id(const SfcoHttpRequest& req, std::uint32_t peer_ip,
+                                           std::uint32_t cookie_account, std::string_view explicit_game_id,
+                                           std::string_view cookie_game_id) const {
+    if (!explicit_game_id.empty()) return std::string(explicit_game_id);
     if (games::is_sfls(req.svo_title_id)) return "sfls";
     if (games::is_sfco(req.svo_title_id)) return "sfco";
-    if (cookie_account != 0 && server_) {
-        if (const Account* acc = server_->accounts_view().find(cookie_account);
+    if (!cookie_game_id.empty()) return std::string(cookie_game_id);
+
+    std::uint32_t query_account = 0;
+    if (!req.query.empty()) {
+        const auto q = split_simple_params(req.query, false);
+        query_account = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(q, "AccountID", 0)));
+    }
+    if (query_account == 0 && !req.body.empty() && req.body.size() <= 4096) {
+        const bool printable = std::all_of(req.body.begin(), req.body.end(),
+                                           [](std::uint8_t ch) { return ch >= 0x20 && ch < 0x7f; });
+        if (printable) {
+            const std::string_view bv(reinterpret_cast<const char*>(req.body.data()), req.body.size());
+            const auto form = split_simple_params(bv, true);
+            query_account = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(form, "AccountID", 0)));
+        }
+    }
+    for (const std::uint32_t aid : {query_account, cookie_account}) {
+        if (aid == 0 || !server_) continue;
+        if (const std::string active_gid = server_->active_psp_game_for_account(aid); !active_gid.empty()) {
+            return active_gid;
+        }
+        if (const Account* acc = server_->accounts_view().find(aid);
             acc && games::is_psp_syphon_game(acc->effective_game())) {
             return std::string(acc->effective_game());
+        }
+    }
+    if (peer_ip != 0 && server_) {
+        if (const std::string ip_gid = server_->active_psp_game_for_ip(peer_ip); !ip_gid.empty()) {
+            return ip_gid;
         }
     }
     if (!req.host.empty()) {
@@ -1623,8 +1670,10 @@ std::string SfcoSvoServer::resolve_game_id(const SfcoHttpRequest& req, std::uint
     return "sfco";
 }
 
-std::string SfcoSvoServer::build_start_svml(std::string_view host) const {
-    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/";
+std::string SfcoSvoServer::build_start_svml(std::string_view host, std::string_view game_id) const {
+    const bool is_sfls = (game_id == "sfls");
+    const char* prefix = is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/";
+    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + prefix;
     const bool advertise_https =
         https_port_ > 0 && (https_open_ || (tls_identity_ && !tls_identity_->cert.empty() && tls_identity_->key.has_private()));
     std::ostringstream out;
@@ -1635,7 +1684,7 @@ std::string SfcoSvoServer::build_start_svml(std::string_view host) const {
         << "<DATA dataType=\"URI\" name=\"homeURI\" value=\"" << base << "home\"/>";
     if (advertise_https) {
         const std::string https_login =
-            "https://" + std::string(host) + ":" + std::to_string(https_port_) + "/SPYWARSGPS_SVML/login";
+            "https://" + std::string(host) + ":" + std::to_string(https_port_) + prefix + "login";
         out << "<DATA dataType=\"URI\" name=\"TicketLoginURI\" value=\"" << https_login << "\"/>"
             << "<DATA dataType=\"URI\" name=\"loginEncryptedURI\" value=\"" << https_login << "\"/>"
             << "<DATA dataType=\"URI\" name=\"loginEncryptedURL\" value=\"" << https_login << "\"/>";
@@ -1666,7 +1715,8 @@ std::string SfcoSvoServer::build_start_svml(std::string_view host) const {
 
 std::string SfcoSvoServer::build_home_svml(std::string_view host, std::string_view game_id, bool missions_tab) const {
     const bool is_sfls = (game_id == "sfls");
-    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/";
+    const char* prefix = is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/";
+    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + prefix;
     const OmegaServer::SfcoLiveSummary live =
         server_ ? server_->sfco_live_summary(game_id) : OmegaServer::SfcoLiveSummary{};
     const auto& mstore = missions_for(game_id);
@@ -1680,17 +1730,26 @@ std::string SfcoSvoServer::build_home_svml(std::string_view host, std::string_vi
     };
     const char* title_text =
         is_sfls ? (missions_tab ? "LOGAN'S SHADOW // OFFICIAL MAPS"
-                                : "SYPHON FILTER: LOGAN'S SHADOW — ONLINE COMMUNITY")
+                                : "SYPHON FILTER: LOGAN'S SHADOW - ONLINE COMMUNITY")
                 : (missions_tab ? "OPENMEDIUS // MISSION ARCHIVE" : "OPENMEDIUS // COMBAT OPS PORTAL");
+    const char* panel_fill = is_sfls ? "#cc1a1208" : "#cc0c1622";
+    const char* panel_line = is_sfls ? "#ff9e6b24" : "#ff3b6e8c";
+    const char* tip_line = is_sfls ? "#ff5c3e14" : "#ff27485d";
+    const char* accent_text = is_sfls ? "#ffffc857" : "#ff7fd4ff";
+    const char* sub_text = is_sfls ? "#ffe2b872" : "#ff9ec5db";
+    const char* btn_fill = is_sfls ? "#ff3d2910" : "#ff1c3b52";
+    const char* btn_hl_fill = is_sfls ? "#ffffc857" : "#ff7fd4ff";
+    const char* btn_hl_text = is_sfls ? "#ff1a1208" : "#ff0c1622";
 
     std::ostringstream out;
     out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         << "<SVML>"
-        << "<RECTANGLE name=\"panel\" x=\"14\" y=\"46\" width=\"452\" height=\"184\" fillColor=\"#cc0c1622\" "
-           "lineColor=\"#ff3b6e8c\" lineThickness=\"1\"/>"
-        << "<LINE name=\"hdr_sep\" x=\"24\" y=\"70\" endX=\"456\" endY=\"70\" lineColor=\"#ff3b6e8c\" thickness=\"1\"/>"
+        << "<RECTANGLE name=\"panel\" x=\"14\" y=\"46\" width=\"452\" height=\"184\" fillColor=\"" << panel_fill
+        << "\" lineColor=\"" << panel_line << "\" lineThickness=\"1\"/>"
+        << "<LINE name=\"hdr_sep\" x=\"24\" y=\"70\" endX=\"456\" endY=\"70\" lineColor=\"" << panel_line
+        << "\" thickness=\"1\"/>"
         << "<TEXT name=\"hdr_title\" x=\"26\" y=\"52\" fontSize=\"" << (is_sfls && !missions_tab ? 11 : 13)
-        << "\" align=\"left\" textColor=\"#ff7fd4ff\">" << title_text << "</TEXT>"
+        << "\" align=\"left\" textColor=\"" << accent_text << "\">" << title_text << "</TEXT>"
         << "<TEXT name=\"hdr_stats\" x=\"454\" y=\"52\" fontSize=\"11\" align=\"right\" textColor=\"#ffb8e986\">"
         << "Online: " << live.players_online << "  In Game: " << live.players_in_game
         << "  Matches: " << live.active_games << "</TEXT>";
@@ -1700,7 +1759,8 @@ std::string SfcoSvoServer::build_home_svml(std::string_view host, std::string_vi
             << (is_sfls ? "Welcome to Logan's Shadow Online. Matchmaking, Cells, and Rankings are active."
                         : "Welcome back, Agent. Custom mission sharing, DME matchmaking, and Cells are active.")
             << "</TEXT>"
-            << "<TEXT name=\"sec_mhdr\" x=\"26\" y=\"96\" fontSize=\"12\" align=\"left\" textColor=\"#ff7fd4ff\">"
+            << "<TEXT name=\"sec_mhdr\" x=\"26\" y=\"96\" fontSize=\"12\" align=\"left\" textColor=\"" << accent_text
+            << "\">"
             << (is_sfls ? "OFFICIAL PVP MISSIONS (" : "FEATURED &amp; POPULAR MISSIONS (") << top.size()
             << " AVAILABLE)</TEXT>";
         if (top.empty()) {
@@ -1719,30 +1779,32 @@ std::string SfcoSvoServer::build_home_svml(std::string_view host, std::string_vi
                     << '#' << m->id << ' ' << xml_escape(clip(m->name, 24)) << " - "
                     << xml_escape(clip(author, 14)) << "</TEXT>"
                     << "<TEXT name=\"m_cnt_" << i << "\" x=\"452\" y=\"" << y
-                    << "\" fontSize=\"11\" align=\"right\" textColor=\"#ff9ec5db\">"
+                    << "\" fontSize=\"11\" align=\"right\" textColor=\"" << sub_text << "\">"
                     << "DL " << m->downloads << " | Plays " << m->plays << "</TEXT>";
             }
         }
-        out << "<LINE name=\"tip_sep\" x=\"24\" y=\"184\" endX=\"456\" endY=\"184\" lineColor=\"#ff27485d\" thickness=\"1\"/>"
+        out << "<LINE name=\"tip_sep\" x=\"24\" y=\"184\" endX=\"456\" endY=\"184\" lineColor=\"" << tip_line
+            << "\" thickness=\"1\"/>"
             << "<TEXT name=\"ms_tip\" x=\"26\" y=\"190\" fontSize=\"11\" align=\"left\" textColor=\"#ffffd27f\">"
             << (is_sfls ? "Select Top Agents or Top Cells below to view live Logan's Shadow leaderboards."
                         : "Tip: Save a Combat Ops profile to Memory Stick first before saving downloaded missions.")
             << "</TEXT>"
             << "<BUTTON name=\"btn_missions\" x=\"24\" y=\"209\" width=\"114\" height=\"16\" fontSize=\"11\" "
                "align=\"center\" selectable=\"true\" default=\"true\" textColor=\"#ffffffff\" "
-               "highlightTextColor=\"#ff0c1622\" fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+               "highlightTextColor=\"" << btn_hl_text << "\" fillColor=\"" << btn_fill
+            << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
             << base << "home/missions\">" << (is_sfls ? "Official Maps" : "Missions") << "</BUTTON>"
             << "<BUTTON name=\"btn_leaders\" x=\"144\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
-               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+            << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
             << base << "home/leaderboard\">Top Agents</BUTTON>"
             << "<BUTTON name=\"btn_cells\" x=\"254\" y=\"209\" width=\"100\" height=\"16\" fontSize=\"11\" "
-               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+            << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
             << base << "home/cells\">Top Cells</BUTTON>"
             << "<BUTTON name=\"btn_refresh\" x=\"360\" y=\"209\" width=\"96\" height=\"16\" fontSize=\"11\" "
-               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+            << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
             << base << "home\">Refresh</BUTTON>";
     } else {
         if (top.empty()) {
@@ -1761,7 +1823,7 @@ std::string SfcoSvoServer::build_home_svml(std::string_view host, std::string_vi
                     << '#' << m->id << ' ' << xml_escape(clip(m->name, 24)) << " ("
                     << xml_escape(clip(author, 14)) << ")</TEXT>"
                     << "<TEXT name=\"ml_cnt_" << i << "\" x=\"452\" y=\"" << y
-                    << "\" fontSize=\"11\" align=\"right\" textColor=\"#ff9ec5db\">"
+                    << "\" fontSize=\"11\" align=\"right\" textColor=\"" << sub_text << "\">"
                     << "DL " << m->downloads << " | Plays " << m->plays << "</TEXT>";
             }
         }
@@ -1771,19 +1833,20 @@ std::string SfcoSvoServer::build_home_svml(std::string_view host, std::string_vi
             << "</TEXT>"
             << "<BUTTON name=\"btn_overview\" x=\"24\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
                "align=\"center\" selectable=\"true\" default=\"true\" textColor=\"#ffffffff\" "
-               "highlightTextColor=\"#ff0c1622\" fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+               "highlightTextColor=\"" << btn_hl_text << "\" fillColor=\"" << btn_fill
+            << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
             << base << "home\">Overview</BUTTON>"
             << "<BUTTON name=\"btn_leaders2\" x=\"134\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
-               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+            << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
             << base << "home/leaderboard\">Top Agents</BUTTON>"
             << "<BUTTON name=\"btn_cells2\" x=\"244\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
-               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+            << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
             << base << "home/cells\">Top Cells</BUTTON>"
             << "<BUTTON name=\"btn_refresh2\" x=\"354\" y=\"209\" width=\"102\" height=\"16\" fontSize=\"11\" "
-               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+            << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
             << base << "home/missions\">Refresh</BUTTON>";
     }
     out << "</SVML>";
@@ -1792,7 +1855,8 @@ std::string SfcoSvoServer::build_home_svml(std::string_view host, std::string_vi
 
 std::string SfcoSvoServer::build_leaderboard_svml(std::string_view host, std::string_view game_id) const {
     const bool is_sfls = (game_id == "sfls");
-    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/";
+    const char* prefix = is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/";
+    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + prefix;
     const OmegaServer::SfcoLiveSummary live =
         server_ ? server_->sfco_live_summary(game_id) : OmegaServer::SfcoLiveSummary{};
     const auto rows = server_ ? server_->psp_player_leaderboard(game_id, 6)
@@ -1801,22 +1865,35 @@ std::string SfcoSvoServer::build_leaderboard_svml(std::string_view host, std::st
         if (s.size() <= max_len) return std::string(s);
         return std::string(s.substr(0, max_len - 2)) + "..";
     };
+    const char* panel_fill = is_sfls ? "#cc1a1208" : "#cc0c1622";
+    const char* panel_line = is_sfls ? "#ff9e6b24" : "#ff3b6e8c";
+    const char* accent_text = is_sfls ? "#ffffc857" : "#ff7fd4ff";
+    const char* sub_text = is_sfls ? "#ffe2b872" : "#ff9ec5db";
+    const char* btn_fill = is_sfls ? "#ff3d2910" : "#ff1c3b52";
+    const char* btn_hl_fill = is_sfls ? "#ffffc857" : "#ff7fd4ff";
+    const char* btn_hl_text = is_sfls ? "#ff1a1208" : "#ff0c1622";
 
     std::ostringstream out;
     out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         << "<SVML>"
-        << "<RECTANGLE name=\"panel\" x=\"14\" y=\"46\" width=\"452\" height=\"184\" fillColor=\"#cc0c1622\" "
-           "lineColor=\"#ff3b6e8c\" lineThickness=\"1\"/>"
-        << "<LINE name=\"hdr_sep\" x=\"24\" y=\"70\" endX=\"456\" endY=\"70\" lineColor=\"#ff3b6e8c\" thickness=\"1\"/>"
-        << "<TEXT name=\"hdr_title\" x=\"26\" y=\"52\" fontSize=\"13\" align=\"left\" textColor=\"#ff7fd4ff\">"
-        << (is_sfls ? "LOGAN'S SHADOW // TOP AGENTS" : "COMBAT OPS // TOP AGENTS") << "</TEXT>"
+        << "<RECTANGLE name=\"panel\" x=\"14\" y=\"46\" width=\"452\" height=\"184\" fillColor=\"" << panel_fill
+        << "\" lineColor=\"" << panel_line << "\" lineThickness=\"1\"/>"
+        << "<LINE name=\"hdr_sep\" x=\"24\" y=\"70\" endX=\"456\" endY=\"70\" lineColor=\"" << panel_line
+        << "\" thickness=\"1\"/>"
+        << "<TEXT name=\"hdr_title\" x=\"26\" y=\"52\" fontSize=\"13\" align=\"left\" textColor=\"" << accent_text
+        << "\">" << (is_sfls ? "LOGAN'S SHADOW // TOP AGENTS" : "COMBAT OPS // TOP AGENTS") << "</TEXT>"
         << "<TEXT name=\"hdr_stats\" x=\"454\" y=\"52\" fontSize=\"11\" align=\"right\" textColor=\"#ffb8e986\">"
         << "Online: " << live.players_online << "  Matches: " << live.active_games << "</TEXT>"
-        << "<TEXT name=\"col_rk\" x=\"26\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"#ff7fd4ff\">#  AGENT</TEXT>"
-        << "<TEXT name=\"col_lv\" x=\"210\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"#ff7fd4ff\">RNK</TEXT>"
-        << "<TEXT name=\"col_wl\" x=\"252\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"#ff7fd4ff\">W-L</TEXT>"
-        << "<TEXT name=\"col_kd\" x=\"320\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"#ff7fd4ff\">K / D (K/D)</TEXT>"
-        << "<TEXT name=\"col_hs\" x=\"452\" y=\"74\" fontSize=\"11\" align=\"right\" textColor=\"#ff7fd4ff\">HS</TEXT>";
+        << "<TEXT name=\"col_rk\" x=\"26\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"" << accent_text
+        << "\">#  AGENT</TEXT>"
+        << "<TEXT name=\"col_lv\" x=\"210\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"" << accent_text
+        << "\">RNK</TEXT>"
+        << "<TEXT name=\"col_wl\" x=\"252\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"" << accent_text
+        << "\">W-L</TEXT>"
+        << "<TEXT name=\"col_kd\" x=\"320\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"" << accent_text
+        << "\">K / D (K/D)</TEXT>"
+        << "<TEXT name=\"col_hs\" x=\"452\" y=\"74\" fontSize=\"11\" align=\"right\" textColor=\"" << accent_text
+        << "\">HS</TEXT>";
 
     if (rows.empty()) {
         out << "<TEXT name=\"lb_empty\" x=\"26\" y=\"110\" fontSize=\"12\" align=\"left\" textColor=\"#ffa8bac8\">"
@@ -1841,26 +1918,27 @@ std::string SfcoSvoServer::build_leaderboard_svml(std::string_view host, std::st
                 << "<TEXT name=\"lb_wl_" << i << "\" x=\"252\" y=\"" << y
                 << "\" fontSize=\"11\" align=\"left\" textColor=\"#ffb8e986\">" << r.wins << '-' << r.losses << "</TEXT>"
                 << "<TEXT name=\"lb_kd_" << i << "\" x=\"320\" y=\"" << y
-                << "\" fontSize=\"11\" align=\"left\" textColor=\"#ff9ec5db\">" << kd_buf << "</TEXT>"
+                << "\" fontSize=\"11\" align=\"left\" textColor=\"" << sub_text << "\">" << kd_buf << "</TEXT>"
                 << "<TEXT name=\"lb_hs_" << i << "\" x=\"452\" y=\"" << y
                 << "\" fontSize=\"11\" align=\"right\" textColor=\"#ffe6f1f8\">" << r.headshots << "</TEXT>";
         }
     }
     out << "<BUTTON name=\"btn_home\" x=\"24\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
            "align=\"center\" selectable=\"true\" default=\"true\" textColor=\"#ffffffff\" "
-           "highlightTextColor=\"#ff0c1622\" fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+           "highlightTextColor=\"" << btn_hl_text << "\" fillColor=\"" << btn_fill
+        << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
         << base << "home\">Overview</BUTTON>"
         << "<BUTTON name=\"btn_cells\" x=\"134\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
-           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-           "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+        << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
         << base << "home/cells\">Top Cells</BUTTON>"
         << "<BUTTON name=\"btn_missions\" x=\"244\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
-           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-           "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+        << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
         << base << "home/missions\">" << (is_sfls ? "Official Maps" : "Missions") << "</BUTTON>"
         << "<BUTTON name=\"btn_refresh\" x=\"354\" y=\"209\" width=\"102\" height=\"16\" fontSize=\"11\" "
-           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-           "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+        << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
         << base << "home/leaderboard\">Refresh</BUTTON>"
         << "</SVML>";
     return out.str();
@@ -1868,7 +1946,8 @@ std::string SfcoSvoServer::build_leaderboard_svml(std::string_view host, std::st
 
 std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_view game_id) const {
     const bool is_sfls = (game_id == "sfls");
-    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/";
+    const char* prefix = is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/";
+    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + prefix;
     const OmegaServer::SfcoLiveSummary live =
         server_ ? server_->sfco_live_summary(game_id) : OmegaServer::SfcoLiveSummary{};
     const auto rows = server_ ? server_->psp_cell_leaderboard(game_id, 6)
@@ -1877,21 +1956,33 @@ std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_v
         if (s.size() <= max_len) return std::string(s);
         return std::string(s.substr(0, max_len - 2)) + "..";
     };
+    const char* panel_fill = is_sfls ? "#cc1a1208" : "#cc0c1622";
+    const char* panel_line = is_sfls ? "#ff9e6b24" : "#ff3b6e8c";
+    const char* accent_text = is_sfls ? "#ffffc857" : "#ff7fd4ff";
+    const char* sub_text = is_sfls ? "#ffe2b872" : "#ff9ec5db";
+    const char* btn_fill = is_sfls ? "#ff3d2910" : "#ff1c3b52";
+    const char* btn_hl_fill = is_sfls ? "#ffffc857" : "#ff7fd4ff";
+    const char* btn_hl_text = is_sfls ? "#ff1a1208" : "#ff0c1622";
 
     std::ostringstream out;
     out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         << "<SVML>"
-        << "<RECTANGLE name=\"panel\" x=\"14\" y=\"46\" width=\"452\" height=\"184\" fillColor=\"#cc0c1622\" "
-           "lineColor=\"#ff3b6e8c\" lineThickness=\"1\"/>"
-        << "<LINE name=\"hdr_sep\" x=\"24\" y=\"70\" endX=\"456\" endY=\"70\" lineColor=\"#ff3b6e8c\" thickness=\"1\"/>"
-        << "<TEXT name=\"hdr_title\" x=\"26\" y=\"52\" fontSize=\"13\" align=\"left\" textColor=\"#ff7fd4ff\">"
-        << (is_sfls ? "LOGAN'S SHADOW // TOP CELLS" : "COMBAT OPS // TOP CELLS") << "</TEXT>"
+        << "<RECTANGLE name=\"panel\" x=\"14\" y=\"46\" width=\"452\" height=\"184\" fillColor=\"" << panel_fill
+        << "\" lineColor=\"" << panel_line << "\" lineThickness=\"1\"/>"
+        << "<LINE name=\"hdr_sep\" x=\"24\" y=\"70\" endX=\"456\" endY=\"70\" lineColor=\"" << panel_line
+        << "\" thickness=\"1\"/>"
+        << "<TEXT name=\"hdr_title\" x=\"26\" y=\"52\" fontSize=\"13\" align=\"left\" textColor=\"" << accent_text
+        << "\">" << (is_sfls ? "LOGAN'S SHADOW // TOP CELLS" : "COMBAT OPS // TOP CELLS") << "</TEXT>"
         << "<TEXT name=\"hdr_stats\" x=\"454\" y=\"52\" fontSize=\"11\" align=\"right\" textColor=\"#ffb8e986\">"
         << "Online: " << live.players_online << "  Matches: " << live.active_games << "</TEXT>"
-        << "<TEXT name=\"col_nm\" x=\"26\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"#ff7fd4ff\">#  CELL</TEXT>"
-        << "<TEXT name=\"col_ld\" x=\"228\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"#ff7fd4ff\">LEADER</TEXT>"
-        << "<TEXT name=\"col_mb\" x=\"352\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"#ff7fd4ff\">MBR</TEXT>"
-        << "<TEXT name=\"col_wl\" x=\"452\" y=\"74\" fontSize=\"11\" align=\"right\" textColor=\"#ff7fd4ff\">W-L</TEXT>";
+        << "<TEXT name=\"col_nm\" x=\"26\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"" << accent_text
+        << "\">#  CELL</TEXT>"
+        << "<TEXT name=\"col_ld\" x=\"228\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"" << accent_text
+        << "\">LEADER</TEXT>"
+        << "<TEXT name=\"col_mb\" x=\"352\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"" << accent_text
+        << "\">MBR</TEXT>"
+        << "<TEXT name=\"col_wl\" x=\"452\" y=\"74\" fontSize=\"11\" align=\"right\" textColor=\"" << accent_text
+        << "\">W-L</TEXT>";
 
     if (rows.empty()) {
         out << "<TEXT name=\"cl_empty\" x=\"26\" y=\"110\" fontSize=\"12\" align=\"left\" textColor=\"#ffa8bac8\">"
@@ -1905,7 +1996,7 @@ std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_v
                 << "\" fontSize=\"11\" align=\"left\" textColor=\"#ffe6f1f8\">"
                 << (i + 1) << ". " << xml_escape(clip(label, 22)) << "</TEXT>"
                 << "<TEXT name=\"cl_ld_" << i << "\" x=\"228\" y=\"" << y
-                << "\" fontSize=\"11\" align=\"left\" textColor=\"#ff9ec5db\">"
+                << "\" fontSize=\"11\" align=\"left\" textColor=\"" << sub_text << "\">"
                 << xml_escape(clip(r.leader_name.empty() ? "-" : r.leader_name, 14)) << "</TEXT>"
                 << "<TEXT name=\"cl_mb_" << i << "\" x=\"352\" y=\"" << y
                 << "\" fontSize=\"11\" align=\"left\" textColor=\"#ffffd27f\">" << r.member_count << "</TEXT>"
@@ -1915,19 +2006,20 @@ std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_v
     }
     out << "<BUTTON name=\"btn_home\" x=\"24\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
            "align=\"center\" selectable=\"true\" default=\"true\" textColor=\"#ffffffff\" "
-           "highlightTextColor=\"#ff0c1622\" fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+           "highlightTextColor=\"" << btn_hl_text << "\" fillColor=\"" << btn_fill
+        << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
         << base << "home\">Overview</BUTTON>"
         << "<BUTTON name=\"btn_leaders\" x=\"134\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
-           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-           "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+        << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
         << base << "home/leaderboard\">Top Agents</BUTTON>"
         << "<BUTTON name=\"btn_missions\" x=\"244\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
-           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-           "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+        << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
         << base << "home/missions\">" << (is_sfls ? "Official Maps" : "Missions") << "</BUTTON>"
         << "<BUTTON name=\"btn_refresh\" x=\"354\" y=\"209\" width=\"102\" height=\"16\" fontSize=\"11\" "
-           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
-           "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+           "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
+        << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
         << base << "home/cells\">Refresh</BUTTON>"
         << "</SVML>";
     return out.str();
@@ -1936,18 +2028,26 @@ std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_v
 SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uint32_t peer_ip, bool over_tls) {
     (void)over_tls;
     std::string route = req.path;
-    if (route.rfind("/SPYWARSGPS_XML/", 0) == 0) {
+    std::string explicit_gid;
+    if (route == "/SFLS_SVML" || route.rfind("/SFLS_SVML/", 0) == 0) {
+        explicit_gid = "sfls";
+        route = (route.size() > 10) ? ("/SPYWARSGPS_SVML/" + route.substr(11)) : std::string("/SPYWARSGPS_SVML/");
+    } else if (route == "/SFCO_SVML" || route.rfind("/SFCO_SVML/", 0) == 0) {
+        explicit_gid = "sfco";
+        route = (route.size() > 10) ? ("/SPYWARSGPS_SVML/" + route.substr(11)) : std::string("/SPYWARSGPS_SVML/");
+    } else if (route.rfind("/SPYWARSGPS_XML/", 0) == 0) {
         route = "/SPYWARSGPS_SVML/" + route.substr(16);
     }
     const std::string host = effective_host(req);
-    const std::uint32_t cookie_acct = cookie_account_id(req.cookie);
-    const std::string gid = resolve_game_id(req, cookie_acct);
+    std::string cookie_gid;
+    const std::uint32_t cookie_acct = cookie_account_id(req.cookie, &cookie_gid);
+    const std::string gid = resolve_game_id(req, peer_ip, cookie_acct, explicit_gid, cookie_gid);
     const char* game_label = (gid == "sfls") ? "Logan's Shadow SVO" : "Combat Ops SVO";
 
     if (route == "/SPYWARSGPS_SVML/" || route == "/SPYWARSGPS_SVML") {
         if (req.method != "GET" || !req.body.empty()) return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
-        log(std::string(game_label) + ": start page served (host=" + host + ")");
-        return SfcoHttpReply::text(200, "text/svml", build_start_svml(host));
+        log(std::string(game_label) + ": start page served (host=" + host + ", game=" + gid + ")");
+        return SfcoHttpReply::text(200, "text/svml", build_start_svml(host, gid));
     }
 
     if (route == "/SPYWARSGPS_SVML/home" || route == "/SPYWARSGPS_SVML/home/missions") {
@@ -2021,8 +2121,12 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
                         "</userContext></SP_Login></XML>");
             }
             const std::string token = to_hex(random_bytes(16));
-            if (web_sessions_.size() >= 1024) web_sessions_.clear();
+            if (web_sessions_.size() >= 1024) {
+                web_sessions_.clear();
+                web_session_game_.clear();
+            }
             web_sessions_[token] = account_id;
+            web_session_game_[token] = "sfls";
             log("Logan's Shadow SVO: loginEncryptedURI authenticated '" + account_name + "' (id " +
                 std::to_string(account_id) + ")");
             return SfcoHttpReply::text(
@@ -2061,8 +2165,12 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
                     xml_escape(user_ctx) + "</userContext></SP_Login></XML>");
         }
         const std::string token = to_hex(random_bytes(16));
-        if (web_sessions_.size() >= 1024) web_sessions_.clear();
+        if (web_sessions_.size() >= 1024) {
+            web_sessions_.clear();
+            web_session_game_.clear();
+        }
         web_sessions_[token] = account_id;
+        web_session_game_[token] = "sfco";
         log("Combat Ops SVO: TicketLoginURI authenticated '" + account_name + "' (id " +
             std::to_string(account_id) + ")");
         return SfcoHttpReply::text(
@@ -2073,6 +2181,7 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
     }
 
     auto& mstore = missions_for(gid);
+    const char* route_prefix = (gid == "sfls") ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/";
 
     if (route == "/SPYWARSGPS_SVML/MissionListGet") {
         const auto q = split_simple_params(req.query, false);
@@ -2081,7 +2190,10 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         const std::int32_t ltype = to_i32_or(q, "MissionListType", 0);
         const std::uint32_t list_acct = (ltype == 3) ? 10u : acct;
         auto list = mstore.get_list(list_acct, ltype);
-        if (ltype == 3 && list.empty()) list = mstore.get_popular(50);
+        if (ltype == 3 && list.empty()) list = mstore.get_popular(100);
+        log(std::string(game_label) + ": MissionListGet ok type=" + std::to_string(ltype) +
+            " acct=" + std::to_string(acct) + " count=" + std::to_string(list.size()) +
+            " peer=" + ipv4_text(peer_ip));
         std::ostringstream xml;
         xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
             << "<XML><SpyWars type=\"MissionListGet\"><TransactionID>" << tx << "</TransactionID>";
@@ -2093,11 +2205,16 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
     if (route == "/SPYWARSGPS_SVML/MissionListGetPopular") {
         const auto q = split_simple_params(req.query, false);
         const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
-        const std::size_t sz = static_cast<std::size_t>(std::clamp<std::int32_t>(to_i32_or(q, "Size", 25), 1, 50));
+        const std::int32_t def_sz = (gid == "sfls") ? 50 : 25;
+        const std::size_t sz =
+            static_cast<std::size_t>(std::clamp<std::int32_t>(to_i32_or(q, "Size", def_sz), 1, 100));
+        const auto pop = mstore.get_popular(sz);
+        log(std::string(game_label) + ": MissionListGetPopular ok count=" + std::to_string(pop.size()) +
+            " peer=" + ipv4_text(peer_ip));
         std::ostringstream xml;
         xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
             << "<XML><SpyWars type=\"MissionVoteGetTopList\"><TransactionID>" << tx << "</TransactionID>";
-        for (const auto* m : mstore.get_popular(sz)) xml << format_mission_xml(*m);
+        for (const auto* m : pop) xml << format_mission_xml(*m);
         xml << "</SpyWars></XML>";
         return SfcoHttpReply::text(200, "text/xml", xml.str());
     }
@@ -2170,7 +2287,7 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         std::snprintf(fname, sizeof fname, "m%06d", static_cast<int>(mid));
         const std::string upload_url =
             (gid == "sfls")
-                ? ("http://" + host + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/upload_sfls")
+                ? ("http://" + host + ":" + std::to_string(http_port_) + std::string(route_prefix) + "upload_sfls")
                 : ("http://" + host + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/upload?id=" +
                    std::to_string(mid));
         log(std::string(game_label) + ": MissionSubmit id=" + std::to_string(mid) + " acct=" + std::to_string(acct) +
@@ -2241,7 +2358,7 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         std::snprintf(fname, sizeof fname, "m%06d", static_cast<int>(m->id));
         const char* dl_route = (gid == "sfls") ? "download_sfls" : "download";
         const std::string dl_url =
-            "http://" + host + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/" + dl_route;
+            "http://" + host + ":" + std::to_string(http_port_) + std::string(route_prefix) + dl_route;
         log(std::string(game_label) + ": MissionGetRaw ok id=" + std::to_string(m->id) + " status=200 bytes=" +
             std::to_string(m->raw_data.size()) + " host=" + host);
         return SfcoHttpReply::text(

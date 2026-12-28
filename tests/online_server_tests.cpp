@@ -7513,7 +7513,7 @@ void test_logans_shadow_online() {
                     start_xml.find("<BROWSER_INIT name=\"init\"/>") != std::string::npos &&
                     start_xml.find("<LOBBY_PLUGIN name=\"notify\" type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"true\"/>") !=
                         std::string::npos &&
-                    start_xml.find("https://loganshadow.psp.online.scea.com:10072/SPYWARSGPS_SVML/login") !=
+                    start_xml.find("https://loganshadow.psp.online.scea.com:10072/SFLS_SVML/login") !=
                         std::string::npos &&
                     start_xml.find("TicketLoginURI") != std::string::npos &&
                     start_xml.find("loginEncryptedURI") != std::string::npos &&
@@ -8306,21 +8306,28 @@ void test_psp_cells_buddies_and_ignore() {
     require(get_i32(inbox[401].back().body, 0x18) == 0, "DeleteClanMessage (1:0x72 -> 1:0x73) removes message");
 
     // 5. BuddyGetPermission (4:0x63 -> 4:0x64), GetBuddyInvitations (4:0x08 -> 4:0x09), BuddyAddConfirmation (4:0x07), GetBuddyList_ExtraInfo (1:0xD6 -> 1:0xD7), RemoveFromBuddyList (1:0x41 -> 1:0x42), and Ignore List (1:0xC2 / 1:0xC0 / 1:0xC4)
+    inbox[403].clear();
     auto bperm = original_request(0x30, "bp", co_us_sk);
     put_i32(bperm, 0x28, static_cast<std::int32_t>(co_other_id));
     put_i32(bperm, 0x2c, 1);
     srv.on_frame(401, Frame{mid::sfco::BuddyGetPermission, bperm});
     require(inbox[401].back().type == mid::sfco::BuddyGetPermissionResponse &&
                 inbox[401].back().body.size() == 0x40 &&
-                get_i32(inbox[401].back().body, 0x18) == 0 &&
-                static_cast<std::uint32_t>(get_i32(inbox[401].back().body, 0x1c)) == co_other_id &&
+                static_cast<std::uint32_t>(get_i32(inbox[401].back().body, 0x18)) == co_other_id &&
+                get_i32(inbox[401].back().body, 0x1c) == 0 &&
                 get_str(inbox[401].back().body, 0x20, 32) == "CoOutsider",
-            "BuddyGetPermission (4:0x63 -> 4:0x64) queues buddy request and echoes target ID/name");
+            "BuddyGetPermission (4:0x63 -> 4:0x64) writes AccountID@+0x18, StatusCode@+0x1c, AccountName@+0x20");
+    require(!inbox[403].empty() && inbox[403].back().type == mid::AddToBuddyListFwdConfirmation &&
+                inbox[403].back().body.size() == 0x40 &&
+                static_cast<std::uint32_t>(get_i32(inbox[403].back().body, 0x18)) == co_us_id &&
+                get_str(inbox[403].back().body, 0x1c, 32) == "CoLeaderUS" &&
+                get_i32(inbox[403].back().body, 0x3c) == 1,
+            "BuddyGetPermission pushes unsolicited 4:0x06 AddToBuddyListFwdConfirmation to online invitee");
 
-    // Duplicate BuddyGetPermission returns -958 DataAlreadyExists (matching 0x4dc844):
+    // Duplicate BuddyGetPermission returns -958 DataAlreadyExists at +0x1c:
     srv.on_frame(401, Frame{mid::sfco::BuddyGetPermission, bperm});
-    require(get_i32(inbox[401].back().body, 0x18) == status::DataAlreadyExists,
-            "Duplicate BuddyGetPermission returns -958 DataAlreadyExists");
+    require(get_i32(inbox[401].back().body, 0x1c) == status::DataAlreadyExists,
+            "Duplicate BuddyGetPermission returns -958 DataAlreadyExists at +0x1c");
 
     // CoOutsider polls GetBuddyInvitations (4:0x08 -> 4:0x09) and accepts via 4:0x07:
     srv.on_frame(403, Frame{mid::GetBuddyInvitations, original_request(0x15, "gbi", "")});
@@ -8572,10 +8579,10 @@ void test_psp_stats_leaderboards_and_isolation() {
                                "loganshadow.psp.online.scea.com", 21514};
     const auto raw_meta_rep = svo.handle_request(get_raw_ls, 0x0a010180u, false);
     const std::string raw_meta_xml(raw_meta_rep.body.begin(), raw_meta_rep.body.end());
-    require(raw_meta_xml.find("DownloadServlet=\"http://loganshadow.psp.online.scea.com:10070/SPYWARSGPS_SVML/download_sfls\"") !=
+    require(raw_meta_xml.find("DownloadServlet=\"http://loganshadow.psp.online.scea.com:10070/SFLS_SVML/download_sfls\"") !=
                 std::string::npos &&
                 raw_meta_xml.find("download_sfls?") == std::string::npos,
-            "Logan's Shadow MissionGetRaw advertises query-free /SPYWARSGPS_SVML/download_sfls");
+            "Logan's Shadow MissionGetRaw advertises query-free /SFLS_SVML/download_sfls");
 
     // SVFileDownloadQueue appends ?fileID=1&fileNameBeginsWith=m000001 without X-SVOTitleID:
     SfcoHttpRequest dl_ls{"GET", "/SPYWARSGPS_SVML/download_sfls", "fileID=1&fileNameBeginsWith=m000001", "", {},
@@ -9025,6 +9032,251 @@ void test_psp_svo_latency_and_dme_staging_cleanup() {
     std::filesystem::remove(std::filesystem::path(mpath.string() + ".stats"));
 }
 
+void test_psp_live_hardware_bugfixes() {
+    AccountStore accounts({}, 1000);
+
+    // Pre-isolation global account ('game_id = "all"', like live account 61 'zm1231'):
+    std::uint32_t legacy_id = 0;
+    require(accounts.create("zm1231", "pw1234", 100, &legacy_id, "all") == CreateResult::Created,
+            "create legacy global account");
+    std::uint32_t co_peer_id = 0;
+    require(accounts.create("SFCOTEST", "pw1234", 100, &co_peer_id, "sfco") == CreateResult::Created,
+            "create sfco account");
+    std::uint32_t ls_peer_id = 0;
+    require(accounts.create("SFLSTEST", "pw1234", 100, &ls_peer_id, "sfls") == CreateResult::Created,
+            "create sfls account");
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto ls_mpath = tmp_dir / "omega_sfls_35_missions_test.bin";
+    std::filesystem::remove(ls_mpath);
+
+    // Seed 35 official Logan's Shadow missions (7 maps x 5 modes, valid themes {3,6,8,9,10,11,12}):
+    {
+        SfcoMissionStore seed(ls_mpath);
+        static constexpr std::int32_t kThemes[7] = {3, 6, 8, 9, 10, 11, 12};
+        for (int i = 0; i < 35; ++i) {
+            SfcoMissionStore::ImportSpec sp;
+            sp.owner_account = 10;
+            sp.name = "LS Official Map " + std::to_string(i + 1);
+            sp.author = "Bend Studio";
+            sp.theme = kThemes[i % 7];
+            sp.combat_type = i % 5;
+            sp.featured = true;
+            sp.newest = true;
+            sp.raw_data.assign(64, static_cast<std::uint8_t>(0x30 + i));
+            require(seed.import_mission(std::move(sp)) > 0, "seed 35 official SFLS missions");
+        }
+        require(seed.get_list(10, 3).size() == 35 && seed.get_list(12, 2).size() == 35,
+                "SfcoMissionStore list_add retains all 35 official SFLS missions without 25-entry truncation");
+    }
+
+    ServerConfig cfg;
+    cfg.port = 10078;
+    cfg.sfco_port = 10071;
+    cfg.sfco_start_port = 10070;
+    cfg.sfco_dme_port = 10074;
+    cfg.public_ip = "40.117.248.140";
+
+    std::map<std::uint32_t, std::vector<Frame>> inbox;
+    std::vector<std::string> server_logs;
+    std::uint64_t now = 5000;
+    OmegaServer srv(
+        accounts, cfg,
+        [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
+            FrameReader fr;
+            fr.feed(bytes);
+            while (auto f = fr.next()) inbox[c].push_back(std::move(*f));
+        },
+        [](std::uint32_t) {},
+        [&](const std::string& ln) { server_logs.push_back(ln); },
+        [&] { return now; });
+    srv.sfls_missions().set_file(ls_mpath);
+    srv.sfls_missions().load();
+
+    auto login_psp = [&](std::uint32_t cid, std::uint32_t ip, std::int32_t app_id, const std::string& user) {
+        srv.on_connect(cid, ip, ClientKind::Original);
+        require(srv.accept_original_client(cid, app_id, "RT 1.13"), "accept PSP client");
+        srv.on_frame(cid, Frame{mid::sfco::SessionBegin, original_request(0x28, "sb", "")});
+        const std::string sk = get_str(inbox[cid].back().body, 0x1c, 17);
+        srv.on_frame(cid, Frame{mid::GetPolicy, request::policy(sk, false)});
+        srv.on_frame(cid, Frame{mid::AccountLogin, request::login(sk, user, "pw1234")});
+        require(get_i32(inbox[cid].back().body, 0x18) == status::Success, "PSP login succeeds");
+        return sk;
+    };
+
+    // 1. Bug 2 + Bug 5: SFCOTEST logs in first and joins channel; zm1231 logs in second (not yet in channel) ->
+    // SFCOTEST's ChannelListExtraInfo & LobbyWorldPlayerList immediately reflect 2 online players!
+    const std::string sfco_p1_sk = login_psp(701, 0x6279e897u, 21064, "SFCOTEST");
+    auto page = original_request(0x1a, "pg", "");
+    put_i32(page, 0x16, 0x000a0001);
+    srv.on_frame(701, Frame{mid::ChannelListExtraInfo, page});
+    const std::int32_t co_ch = get_i32(inbox[701].back().body, 0x1c);
+    auto jch = original_request(0x4c, "jc", sfco_p1_sk);
+    put_i32(jch, 0x28, co_ch);
+    srv.on_frame(701, Frame{mid::JoinChannel, jch});
+    require(get_i32(inbox[701].back().body, 0x18) == status::Success, "SFCOTEST joined Combat Ops channel");
+
+    const std::string sfco_p2_sk = login_psp(702, 0x6279e898u, 21064, "zm1231");
+    srv.on_frame(701, Frame{mid::ChannelListExtraInfo, page});
+    require(inbox[701].back().body[0x20] == 2,
+            "ChannelListExtraInfo immediately reports 2 online Combat Ops players before Player 2 joins channel");
+    auto plist_req = original_request(0x2c, "pl", sfco_p1_sk);
+    put_i32(plist_req, 0x28, co_ch);
+    inbox[701].clear();
+    srv.on_frame(701, Frame{mid::LobbyWorldPlayerList, plist_req});
+    require(inbox[701].size() == 2 && inbox[701].back().body[0x148] == 1,
+            "LobbyWorldPlayerList includes newly logged-in Combat Ops player immediately");
+
+    // Join channel for zm1231 and host a staging game:
+    auto jch2 = original_request(0x4c, "jc2", sfco_p2_sk);
+    put_i32(jch2, 0x28, co_ch);
+    srv.on_frame(702, Frame{mid::JoinChannel, jch2});
+
+    // 2. Bug 1: Hosted staging game reports WorldStatus == 1 (kWorldStaging, NOT 2!) and matches SetGameListFilter(field=10, channel_id)!
+    auto cg = original_request(0xe8, "cg", sfco_p2_sk);
+    put_i32(cg, 0x28, 21064);
+    put_i32(cg, 0x2c, 1);
+    put_i32(cg, 0x30, 8);
+    put_str(cg, 0x38, 64, "zm1231_Staging_Test");
+    put_i32(cg, 0xb8, 0);  // skill_level = 0 (distinct from co_ch!)
+    put_i32(cg, 0xe0, 4);
+    srv.on_frame(702, Frame{mid::sfco::CreateGame, cg});
+    const std::int32_t world_id = get_i32(inbox[702].back().body, 0x1c);
+    require(world_id > 0, "zm1231 hosted Combat Ops staging room");
+
+    // Set lobby channel filter (4:0x33 field=10, mask=0, op=2, value=co_ch) just like 0x4e35d4 in LS_PVP.PRX:
+    auto flt_ch = original_request(0x28, "fch", "");
+    put_i32(flt_ch, 0x18, 10);
+    put_i32(flt_ch, 0x1c, 0);
+    put_i32(flt_ch, 0x20, 2);
+    put_i32(flt_ch, 0x24, co_ch);
+    srv.on_frame(701, Frame{mid::sfco::SetGameListFilter, flt_ch});
+    const std::int32_t fid = get_i32(inbox[701].back().body, 0x1c);
+    require(get_i32(inbox[701].back().body, 0x18) == status::Success && fid >= 1,
+            "SetGameListFilter0 returns assigned FilterID");
+
+    inbox[701].clear();
+    srv.on_frame(701, Frame{mid::sfco::Games, page});
+    require(inbox[701].size() == 1 &&
+                get_i32(inbox[701].back().body, 0x18) == status::Success &&
+                get_i32(inbox[701].back().body, 0x1c) == world_id &&
+                get_i32(inbox[701].back().body, 0x58) == kWorldStaging,
+            "GamesResponse returns WorldStatus=1 (kWorldStaging) and matches field=10 channel filter");
+
+    auto ginfo_req = original_request(0x2c, "gi", sfco_p1_sk);
+    put_i32(ginfo_req, 0x28, world_id);
+    srv.on_frame(701, Frame{mid::sfco::GameInfo, ginfo_req});
+    require(get_i32(inbox[701].back().body, 0x198) == kWorldStaging,
+            "GameInfoResponse returns WorldStatus=1 while in staging");
+
+    // ClearGameListFilter0 (4:0x31 -> 4:0x32, 0x1c bytes):
+    auto cflt0 = original_request(0x1c, "cf0", "");
+    put_i32(cflt0, 0x18, fid);
+    srv.on_frame(701, Frame{mid::sfco::ClearGameListFilter, cflt0});
+    require(inbox[701].back().type == mid::sfco::ClearGameListFilterResponse &&
+                inbox[701].back().body.size() == 0x1c &&
+                get_i32(inbox[701].back().body, 0x18) == status::Success,
+            "ClearGameListFilter0 (4:0x31 -> 4:0x32) clears filter cleanly");
+
+    // 3. Bug 3: SFCOTEST invites legacy global account zm1231 (id=legacy_id) via BuddyGetPermission (4:0x63 -> 4:0x64):
+    inbox[702].clear();
+    auto bp = original_request(0x30, "bp61", sfco_p1_sk);
+    put_i32(bp, 0x28, static_cast<std::int32_t>(legacy_id));
+    put_i32(bp, 0x2c, 1);
+    srv.on_frame(701, Frame{mid::sfco::BuddyGetPermission, bp});
+    require(inbox[701].back().type == mid::sfco::BuddyGetPermissionResponse &&
+                static_cast<std::uint32_t>(get_i32(inbox[701].back().body, 0x18)) == legacy_id &&
+                get_i32(inbox[701].back().body, 0x1c) == status::Success &&
+                get_str(inbox[701].back().body, 0x20, 32) == "zm1231",
+            "BuddyGetPermission succeeds for legacy 'all'-scoped account with StatusCode=0 at +0x1c");
+    require(!inbox[702].empty() && inbox[702].back().type == mid::AddToBuddyListFwdConfirmation,
+            "Online legacy account receives live 4:0x06 AddToBuddyListFwdConfirmation");
+
+    // Disconnect zm1231 from Combat Ops and connect zm1231 on Logan's Shadow from Vita IP 0x6279e899:
+    srv.on_disconnect(702);
+    server_logs.clear();
+    const std::string sfls_sk = login_psp(703, 0x6279e899u, 21514, "zm1231");
+    (void)sfls_sk;
+    require(std::any_of(server_logs.begin(), server_logs.end(), [](const std::string& ln) {
+                return ln.find("login: zm1231") != std::string::npos &&
+                       ln.find("Logan's Shadow)") != std::string::npos;
+            }),
+            "finish_login logs 'Logan's Shadow' instead of 'ps2'");
+
+    // 4 & 5. Bug 4 + Bug 5: Logan's Shadow SVO with raw IP Host: 40.117.248.140 and NO X-SVOTitleID!
+    SfcoSvoServer svo("40.117.248.140", 0x7f000001u, 10070, 10072, std::nullopt);
+    svo.attach(&srv);
+
+    SfcoHttpRequest start_req;
+    start_req.method = "GET";
+    start_req.path = "/SPYWARSGPS_SVML/";
+    start_req.host = "40.117.248.140";
+    const auto start_rep = svo.handle_request(start_req, 0x6279e899u, false);
+    const std::string start_svml(start_rep.body.begin(), start_rep.body.end());
+    require(start_rep.status == 200 &&
+                start_svml.find("/SFLS_SVML/home\"") != std::string::npos &&
+                start_svml.find("/SFLS_SVML/MissionListGet\"") != std::string::npos &&
+                start_svml.find("/SFLS_SVML/MissionListGetPopular\"") != std::string::npos,
+            "SFLS start page resolves game=sfls from active Medius peer_ip and emits /SFLS_SVML/ URIs");
+
+    // loginEncryptedURI with legacy 'all' account zm1231 records sfls session game:
+    SfcoHttpRequest enc_login;
+    enc_login.method = "POST";
+    enc_login.path = "/SFLS_SVML/login";
+    enc_login.host = "40.117.248.140";
+    const std::string form_body = "userName=zm1231&passWord=pw1234&userContext=7";
+    enc_login.body.assign(form_body.begin(), form_body.end());
+    const auto login_rep = svo.handle_request(enc_login, 0x6279e899u, true);
+    require(login_rep.status == 200 && !login_rep.set_cookie.empty(),
+            "SFLS loginEncryptedURI authenticates legacy account on /SFLS_SVML/login");
+    const std::string sid_cookie = login_rep.set_cookie.substr(0, login_rep.set_cookie.find(';'));
+
+    // Community home page (both via /SFLS_SVML/home and legacy /SPYWARSGPS_SVML/home + cookie) renders pure ASCII SFLS portal!
+    for (const char* hpath : {"/SFLS_SVML/home", "/SPYWARSGPS_SVML/home"}) {
+        SfcoHttpRequest home_req;
+        home_req.method = "GET";
+        home_req.path = hpath;
+        home_req.host = "40.117.248.140";
+        home_req.cookie = sid_cookie;
+        const auto home_rep = svo.handle_request(home_req, 0x6279e899u, false);
+        const std::string home_svml(home_rep.body.begin(), home_rep.body.end());
+        require(home_rep.status == 200 &&
+                    home_svml.find("LOGAN'S SHADOW") != std::string::npos &&
+                    home_svml.find("COMBAT OPS PORTAL") == std::string::npos &&
+                    home_svml.find("/SFLS_SVML/home/leaderboard") != std::string::npos &&
+                    std::all_of(home_svml.begin(), home_svml.end(),
+                                [](unsigned char ch) { return ch == '\n' || ch == '\r' || ch == '\t' || (ch >= 0x20 && ch < 0x7f); }),
+                "SFLS Community SVML serves Logan's Shadow portal in pure 7-bit ASCII");
+    }
+
+    // Cookie-less cMissionServer MissionListGet(type=3) and MissionListGetPopular with Host: 40.117.248.140 return all 35 missions!
+    SfcoHttpRequest mlist_req;
+    mlist_req.method = "GET";
+    mlist_req.path = "/SFLS_SVML/MissionListGet";
+    mlist_req.query = "TransactionID=1&AccountID=" + std::to_string(legacy_id) + "&MissionListType=3";
+    mlist_req.host = "40.117.248.140";
+    const auto mlist_rep = svo.handle_request(mlist_req, 0x6279e899u, false);
+    const std::string mlist_xml(mlist_rep.body.begin(), mlist_rep.body.end());
+    std::size_t mcount = 0;
+    for (std::size_t pos = 0; (pos = mlist_xml.find("<Mission>", pos)) != std::string::npos; pos += 9) ++mcount;
+    require(mlist_rep.status == 200 && mcount == 35,
+            "SFLS MissionListGet(type=3) returns all 35 official Logan's Shadow missions");
+
+    SfcoHttpRequest mpop_req;
+    mpop_req.method = "GET";
+    mpop_req.path = "/SPYWARSGPS_SVML/MissionListGetPopular";
+    mpop_req.query = "TransactionID=2&AccountID=" + std::to_string(legacy_id);
+    mpop_req.host = "40.117.248.140";
+    const auto mpop_rep = svo.handle_request(mpop_req, 0x6279e899u, false);
+    const std::string mpop_xml(mpop_rep.body.begin(), mpop_rep.body.end());
+    std::size_t pop_count = 0;
+    for (std::size_t pos = 0; (pos = mpop_xml.find("<Mission>", pos)) != std::string::npos; pos += 9) ++pop_count;
+    require(mpop_rep.status == 200 && pop_count == 35,
+            "Cookie-less SFLS MissionListGetPopular resolves game=sfls from AccountID/peer_ip and returns all 35 missions");
+
+    std::filesystem::remove(ls_mpath);
+}
+
 void test_online_server() {
     test_hashes();
     test_discord_and_mission_decode();
@@ -9066,6 +9318,7 @@ void test_online_server() {
     test_psp_cells_buddies_and_ignore();
     test_psp_stats_leaderboards_and_isolation();
     test_psp_svo_latency_and_dme_staging_cleanup();
+    test_psp_live_hardware_bugfixes();
     test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();

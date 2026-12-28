@@ -182,9 +182,11 @@ private:
         if (log_) log_(line);
     }
     std::string effective_host(const SfcoHttpRequest& req) const;
-    std::uint32_t cookie_account_id(std::string_view cookie_hdr) const;
-    std::string resolve_game_id(const SfcoHttpRequest& req, std::uint32_t cookie_account = 0) const;
-    std::string build_start_svml(std::string_view host) const;
+    std::uint32_t cookie_account_id(std::string_view cookie_hdr, std::string* game_out = nullptr) const;
+    std::string resolve_game_id(const SfcoHttpRequest& req, std::uint32_t peer_ip = 0,
+                                std::uint32_t cookie_account = 0, std::string_view explicit_game_id = {},
+                                std::string_view cookie_game_id = {}) const;
+    std::string build_start_svml(std::string_view host, std::string_view game_id = "sfco") const;
     std::string build_home_svml(std::string_view host, std::string_view game_id, bool missions_tab) const;
     std::string build_leaderboard_svml(std::string_view host, std::string_view game_id) const;
     std::string build_cells_svml(std::string_view host, std::string_view game_id) const;
@@ -207,6 +209,7 @@ private:
     std::map<std::uint32_t, HttpConn> http_conns_;
     std::map<std::uint32_t, HttpsConn> https_conns_;
     std::map<std::string, std::uint32_t> web_sessions_;
+    std::map<std::string, std::string> web_session_game_;
     Clock::time_point last_mission_flush_ = Clock::now();
 };
 
