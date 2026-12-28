@@ -124,7 +124,7 @@ case "${1:-}" in
         rm -rf "$opt/src"
         # Only the server's files (sparse, no history): never the rest of the port.
         git clone --quiet --depth 1 --filter=blob:none --no-checkout ${3:+--branch "$3"} "$2" "$opt/src"
-        git -C "$opt/src" sparse-checkout set --no-cone /src/port/online/ /src/port/app/omega_server_main.cpp \
+        git -C "$opt/src" sparse-checkout set --no-cone /src/port/online/ /src/games/ /src/port/app/omega_server_main.cpp \
             /src/port/app/omega_server_load.cpp /tools/deploy/
         git -C "$opt/src" checkout --quiet
         build_and_install "$opt/src"

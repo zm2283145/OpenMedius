@@ -112,6 +112,10 @@ public:
     using KeySource = std::function<rtcrypto::Block()>;  // the RC key generator (tests pass a fixed one)
     void set_security(std::shared_ptr<const rtcrypto::RsaKey> server_key, bool encrypt_replies = true,
                       KeySource keys = {});
+    void set_sfco_keys(std::vector<std::shared_ptr<const rtcrypto::RsaKey>> keys);
+    const rtcrypto::RsaKey* active_rsa_key() const {
+        return (sfco_hello_ && sfco_active_key_) ? sfco_active_key_.get() : server_key_.get();
+    }
     Output feed(std::span<const std::uint8_t> bytes);
     bool connected() const { return connected_; }
     bool secure() const { return secure_; }
@@ -134,6 +138,8 @@ private:
     void crypt_key_public(std::span<const std::uint8_t> client_key, Output& out);
     void reply(std::vector<std::uint8_t>& to, std::uint8_t type, std::span<const std::uint8_t> payload) const;
     std::shared_ptr<const rtcrypto::RsaKey> server_key_;
+    std::vector<std::shared_ptr<const rtcrypto::RsaKey>> sfco_keys_;
+    std::shared_ptr<const rtcrypto::RsaKey> sfco_active_key_;
     bool encrypt_replies_ = true;
     KeySource keys_;
     bool secure_ = false;  // the RC key was sent

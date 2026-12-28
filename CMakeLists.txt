@@ -33,6 +33,7 @@ set(OPENMEDIUS_ONLINE_SOURCES
     src/port/online/online_upnp.cpp
     src/port/online/online_portmap.cpp
     src/port/online/online_social.cpp
+    src/port/online/online_sfco_svo.cpp
     src/port/online/online_postgres.cpp
     src/port/online/online_web_admin.cpp
     src/port/online/online_web_admin_page.cpp

@@ -209,7 +209,7 @@ bool HttpParser::parse_head(std::string_view head) {
             if (have_length && n != content_length_) return fail(400), false;
             have_length = true;
             content_length_ = n;
-            if (n > kHttpMaxBody) return fail(413), false;
+            if (n > max_body_) return fail(413), false;
         }
         req_.headers.emplace_back(key, value);
     }
@@ -677,6 +677,7 @@ void WebAdmin::handle(const HttpRequest& req, std::uint32_t peer_ip, std::functi
         return respond(json_response(200, w.text()));
     }
     if (req.path != "/api/status" && req.path != "/api/accounts" && req.path != "/api/log" &&
+        req.path != "/api/sfco/missions" && req.path != "/api/sfco/missions/export" &&
         req.path != "/api/logout" && req.path != "/api/action")
         return respond(error_json(404, "not found"));
     if (!s) return respond(error_json(401, "sign in first"));
@@ -689,6 +690,53 @@ void WebAdmin::handle(const HttpRequest& req, std::uint32_t peer_ip, std::functi
     if (req.path == "/api/status") {
         if (!get) return respond(error_json(405, "GET expected"));
         return respond(json_response(200, status_json(s->role == "admin", s->mod_games)));
+    }
+    if (req.path == "/api/sfco/missions") {
+        if (!get) return respond(error_json(405, "GET expected"));
+        if (!s->mod_games.empty() && !s->mod_games.contains("sfco"))
+            return respond(error_json(403, "game is outside your moderator scope"));
+        bool ok = true;
+        const auto q = parse_form(req.query, &ok);
+        if (!ok) return respond(error_json(400, "bad mission query"));
+        const std::string search = q.contains("q") ? std::string(trim(q.at("q"))) : std::string{};
+        const std::string filter = q.contains("filter") ? lower(trim(q.at("filter"))) : std::string{};
+        if (search.size() > 64 || filter.size() > 24) return respond(error_json(400, "bad mission query"));
+        return respond(json_response(200, sfco_missions_json(search, filter)));
+    }
+    if (req.path == "/api/sfco/missions/export") {
+        if (!get) return respond(error_json(405, "GET expected"));
+        if (!s->mod_games.empty() && !s->mod_games.contains("sfco"))
+            return respond(error_json(403, "game is outside your moderator scope"));
+        bool ok = true;
+        const auto q = parse_form(req.query, &ok);
+        if (!ok) return respond(error_json(400, "bad export query"));
+        std::optional<std::int32_t> target_id;
+        if (const auto it = q.find("id"); it != q.end() && !it->second.empty()) {
+            if (!all_digits(it->second) || it->second.size() > 9) return respond(error_json(400, "bad mission id"));
+            const long v = std::strtol(it->second.c_str(), nullptr, 10);
+            if (v <= 0) return respond(error_json(400, "bad mission id"));
+            target_id = static_cast<std::int32_t>(v);
+        }
+        const bool want_raw = q.contains("raw") && q.at("raw") == "1";
+        if (want_raw) {
+            if (!target_id) return respond(error_json(400, "raw export requires an id"));
+            const auto* m = server_->sfco_missions_view().find_by_id(*target_id);
+            if (!m || m->raw_data.empty()) return respond(error_json(404, "mission not found"));
+            HttpResponse r;
+            r.status = 200;
+            r.content_type = "application/octet-stream";
+            r.headers.emplace_back("Content-Disposition",
+                                   "attachment; filename=\"sfco_mission_" + std::to_string(*target_id) + ".encb\"");
+            r.body.assign(reinterpret_cast<const char*>(m->raw_data.data()), m->raw_data.size());
+            return respond(r);
+        }
+        const auto exported = server_->sfco_missions_view().export_json(target_id);
+        if (!exported) return respond(error_json(404, "mission not found"));
+        HttpResponse r = json_response(200, *exported);
+        const std::string filename =
+            target_id ? ("sfco_mission_" + std::to_string(*target_id) + ".json") : "sfco_missions_export.json";
+        r.headers.emplace_back("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+        return respond(r);
     }
     if (req.path == "/api/accounts") {
         if (!get) return respond(error_json(405, "GET expected"));
@@ -794,6 +842,8 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
                 found = true;
             }
             if (!found) return forbidden("target is outside your moderator scope");
+        } else if (act == "sfco_mission") {
+            if (!s.mod_games.contains("sfco")) return forbidden("mission moderation requires Combat Ops moderator scope");
         } else if (act != "mfa_setup" && act != "mfa_enable" && act != "mfa_disable") {
             return forbidden("action requires a global staff role");
         }
@@ -1283,6 +1333,78 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             return bad("sfos_region_fix: unknown fix_id");
         const bool on = (en_str == "1" || en_str == "true" || en_str == "on");
         line = "region " + std::to_string(rid) + " fix " + fix_id + " " + (on ? "1" : "0");
+    } else if (act == "sfco_mission") {
+        const std::string op = lower(trim(field("operation")));
+        if (op == "hide" || op == "unhide" || op == "delete" || op == "inappropriate" || op == "feature") {
+            const std::string mid_str = std::string(trim(field("mission_id")));
+            if (mid_str.empty() || mid_str.size() > 9 || !all_digits(mid_str))
+                return bad("sfco_mission: positive mission_id expected");
+            if (op == "inappropriate" || op == "feature") {
+                const std::string en = lower(trim(field("enabled")));
+                const bool on = (en == "1" || en == "true" || en == "on");
+                line = "sfco_missions " + op + " " + mid_str + " " + (on ? "on" : "off");
+            } else {
+                line = "sfco_missions " + op + " " + mid_str;
+            }
+        } else if (op == "import_json") {
+            const std::string bundle = field("bundle");
+            if (bundle.empty()) return bad("sfco_mission: JSON bundle expected");
+            std::optional<std::uint32_t> override_owner;
+            const std::string owner_str = std::string(trim(field("owner_account")));
+            if (!owner_str.empty()) {
+                if (!all_digits(owner_str) || owner_str.size() > 9) return bad("sfco_mission: invalid owner_account");
+                override_owner = static_cast<std::uint32_t>(std::strtoul(owner_str.c_str(), nullptr, 10));
+            }
+            std::optional<bool> override_featured;
+            const std::string feat_str = lower(trim(field("featured")));
+            if (!feat_str.empty()) override_featured = (feat_str == "1" || feat_str == "true" || feat_str == "on");
+            std::string err;
+            const auto ids = server_->sfco_missions().import_json(bundle, override_owner, override_featured, &err);
+            if (ids.empty()) return bad("sfco_mission: " + (err.empty() ? std::string("import failed") : err));
+            if (log_) log_("admin web:" + who + ": imported " + std::to_string(ids.size()) + " Combat Ops mission(s)");
+            *ok = true;
+            *status = 200;
+            std::string msg = "Imported " + std::to_string(ids.size()) + " mission(s):";
+            for (std::int32_t mid : ids) msg += " #" + std::to_string(mid);
+            return msg;
+        } else if (op == "import_raw") {
+            const std::string raw_b64 = field("raw_base64");
+            const auto decoded = SfcoMissionStore::decode_base64(raw_b64);
+            if (!decoded || decoded->empty()) return bad("sfco_mission: valid base64 mission binary expected");
+            auto int_field = [&](const char* k, std::int32_t def_val) -> std::int32_t {
+                const std::string s = std::string(trim(field(k)));
+                if (s.empty()) return def_val;
+                char* end = nullptr;
+                const long v = std::strtol(s.c_str(), &end, 10);
+                return (end && *end == '\0') ? static_cast<std::int32_t>(v) : def_val;
+            };
+            SfcoMissionStore::ImportSpec spec;
+            spec.raw_data = std::move(*decoded);
+            spec.owner_account = static_cast<std::uint32_t>(std::max<std::int32_t>(0, int_field("owner_account", 10)));
+            spec.name = one_line(field("mission_name"), 31);
+            spec.author = one_line(field("author"), 15);
+            spec.hash = std::string(trim(field("hash")));
+            spec.theme = int_field("theme", 0);
+            spec.combat_type = int_field("combat_type", 0);
+            spec.terrain = int_field("terrain", 0);
+            spec.time_of_day = int_field("time_of_day", 0);
+            spec.weather = int_field("weather", 0);
+            const std::string feat_s = lower(trim(field("featured")));
+            const std::string new_s = lower(trim(field("newest")));
+            const std::string hid_s = lower(trim(field("hidden")));
+            spec.featured = feat_s.empty() ? (spec.owner_account == 10) : (feat_s == "1" || feat_s == "true" || feat_s == "on");
+            spec.newest = new_s.empty() ? true : (new_s == "1" || new_s == "true" || new_s == "on");
+            spec.hidden = (hid_s == "1" || hid_s == "true" || hid_s == "on");
+            std::string err;
+            const std::int32_t mid = server_->sfco_missions().import_mission(std::move(spec), &err);
+            if (mid <= 0) return bad("sfco_mission: " + (err.empty() ? std::string("import failed") : err));
+            if (log_) log_("admin web:" + who + ": imported Combat Ops mission #" + std::to_string(mid));
+            *ok = true;
+            *status = 200;
+            return "Imported mission #" + std::to_string(mid);
+        } else {
+            return bad("sfco_mission: unknown operation '" + op + "'");
+        }
     } else {
         return bad("unknown action '" + one_line(act, 32) + "'");
     }
@@ -1341,6 +1463,62 @@ std::string WebAdmin::accounts_json(std::string_view search, std::string_view ga
         if (a.ban_until == kBanForever) w.key("ban_until").null();
         else w.key("ban_until").num(a.ban_until);
         w.key("ban_reason").str(a.ban_reason.substr(0, 256)).end_object();
+    }
+    w.end_array().end_object();
+    return w.text();
+}
+
+std::string WebAdmin::sfco_missions_json(std::string_view search, std::string_view filter) const {
+    const auto& store = server_->sfco_missions_view();
+    const std::string needle = lower(search);
+    std::vector<const SfcoMissionStore::Mission*> items;
+    for (const auto* m : store.all_missions()) {
+        const bool feat = store.is_featured(m->id);
+        const int reports = m->inappropriate_report_count();
+        if (filter == "visible" && m->hidden) continue;
+        if (filter == "hidden" && !m->hidden) continue;
+        if (filter == "flagged" && m->is_inappropriate == 0 && reports == 0) continue;
+        if (filter == "featured" && !feat) continue;
+        if (!needle.empty()) {
+            const std::string id_str = std::to_string(m->id);
+            if (lower(m->name).find(needle) == std::string::npos &&
+                lower(m->author).find(needle) == std::string::npos &&
+                lower(m->hash).find(needle) == std::string::npos &&
+                id_str.find(needle) == std::string::npos) {
+                continue;
+            }
+        }
+        items.push_back(m);
+    }
+    JsonWriter w;
+    w.begin_object().key("total").num(items.size()).key("missions").begin_array();
+    for (const auto* m : items) {
+        const std::string author = (m->owner_account == 10 && m->author.empty()) ? "SCE" : m->author;
+        w.begin_object()
+            .key("id").num(m->id)
+            .key("name").str(m->name)
+            .key("author").str(author)
+            .key("owner_account").num(m->owner_account)
+            .key("hash").str(m->hash)
+            .key("theme").num(m->theme)
+            .key("combat_type").num(m->combat_type)
+            .key("terrain").num(m->terrain)
+            .key("time_of_day").num(m->time_of_day)
+            .key("weather").num(m->weather)
+            .key("is_inappropriate").num(m->is_inappropriate)
+            .key("hidden").boolean(m->hidden)
+            .key("featured").boolean(store.is_featured(m->id))
+            .key("newest").boolean(store.is_newest(m->id))
+            .key("star_votes").num(m->star_vote_count())
+            .key("average_rating").real(m->average_rating())
+            .key("inappropriate_reports").num(m->inappropriate_report_count())
+            .key("downloads").num(m->downloads)
+            .key("plays").num(m->plays)
+            .key("total_play_minutes").num(m->total_play_minutes)
+            .key("team_a_wins").num(m->team_a_wins)
+            .key("team_b_wins").num(m->team_b_wins)
+            .key("raw_size").num(m->raw_data.size())
+            .end_object();
     }
     w.end_array().end_object();
     return w.text();

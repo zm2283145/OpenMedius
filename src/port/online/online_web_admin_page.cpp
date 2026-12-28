@@ -248,6 +248,38 @@ constexpr const char* kBody = R"HTML(<body>
     <h2>Login announcements</h2><div id="announcementList"></div>
     <form id="fAnnouncement"><label>Add announcement<textarea id="announcementNew" maxlength="2048"></textarea></label><button type="submit">Add</button> <button type="button" id="clearAnnouncements" class="danger">Clear all</button></form>
   </section>
+  <section id="secSfcoMissions" class="hidden">
+    <h2>Combat Ops custom missions <span class="mute" id="sfcoMissionCount"></span></h2>
+    <p class="mute">Moderate uploaded missions, curate Featured missions (Account 10 / SCE), hide or delete inappropriate uploads, and export or import JSON bundles and raw ENCB files.</p>
+    <form class="row" id="fSfcoMissionSearch">
+      <input id="sfcoMissionQuery" type="search" maxlength="64" placeholder="Search ID, name, author, or hash">
+      <select id="sfcoMissionFilter" title="Mission filter">
+        <option value="all" selected>All missions</option>
+        <option value="visible">Visible to players</option>
+        <option value="hidden">Hidden</option>
+        <option value="flagged">Flagged / reported</option>
+        <option value="featured">Featured (Account 10)</option>
+      </select>
+      <button type="submit">Filter</button>
+      <button type="button" id="sfcoMissionRefresh">Refresh</button>
+      <button type="button" id="sfcoMissionExportAll">Export all (.json)</button>
+    </form>
+    <div class="scroll"><table id="sfcoMissionsTable"></table></div>
+    <h3>Import mission (.json bundle or raw .encb file)</h3>
+    <form class="row" id="fSfcoMissionImport">
+      <label>File (.json or .encb)<input id="sfcoImpFile" type="file" accept=".json,.encb,.bin,application/json,application/octet-stream" required></label>
+      <label>Name (raw .encb)<input id="sfcoImpName" type="text" maxlength="31" placeholder="Mission name"></label>
+      <label>Author<input id="sfcoImpAuthor" type="text" maxlength="15" placeholder="SCE"></label>
+      <label>Owner ID<input id="sfcoImpOwner" type="number" min="1" max="2147483647" value="10" size="6" title="10 = Featured / SCE"></label>
+      <label>Theme<input id="sfcoImpTheme" type="number" min="0" max="255" value="0" size="4"></label>
+      <label>Mode<input id="sfcoImpMode" type="number" min="0" max="15" value="0" size="4"></label>
+      <label>Terrain<input id="sfcoImpTerrain" type="number" min="0" max="255" value="1" size="4"></label>
+      <label>Hash (optional)<input id="sfcoImpHash" type="text" maxlength="32" placeholder="Auto MD5 if blank"></label>
+      <label><input id="sfcoImpFeatured" type="checkbox" checked> Featured (Account 10)</label>
+      <label><input id="sfcoImpHidden" type="checkbox"> Start hidden</label>
+      <button type="submit" class="primary">Import mission</button>
+    </form>
+  </section>
   <section id="uyaCard" class="hidden">
         <div id="uyaSummaryHeader">
           <h2>Ratchet &amp; Clank: Up Your Arsenal (Native OpenMedius)</h2>
@@ -491,15 +523,16 @@ function showApp(who, role, acctId, mfaEnabled) {
   myAcctId = Number(acctId) || 0;
   myMfa = Boolean(mfaEnabled);
   const isAdmin = myRole === "admin";
+  const isMod = myRole === "moderator";
   const scoped = myRole === "game_moderator";
   $("login").classList.add("hidden");
   $("app").classList.remove("hidden");
   $("who").textContent = "signed in: " + myWho + " (" + myRole + ")";
-  $("navModules").classList.toggle("hidden", !isAdmin && !scoped);
+  $("navModules").classList.toggle("hidden", !isAdmin && !isMod && !scoped);
   $("navServer").classList.toggle("hidden", scoped);
   $("fStop").classList.toggle("hidden", !isAdmin);
   $("fCreateAcct").classList.toggle("hidden", scoped);
-  setView("", "", !isAdmin && !scoped);
+  setView("", "", !isAdmin && !isMod && !scoped);
   updateMfaUi();
   refresh(); loadAccounts(); pollLog(); timer = setInterval(refresh, 3000); logTimer = setInterval(pollLog, 2000);
 }
@@ -513,6 +546,7 @@ async function act(form, question) {
   if (form.action === "ban" || form.action === "unban" || form.action === "delete_account" ||
       form.action === "create_account" || form.action === "set_password" || form.action === "set_role" ||
       form.action === "user_game" || form.action === "mod_game" || form.action === "clear_mfa") loadAccounts();
+  if (form.action === "sfco_mission") loadSfcoMissions();
   return j;
 }
 function table(t, heads, rows, empty) {
@@ -675,7 +709,7 @@ function render(s) {
     fillOptions($("newAcctRole"), roleOptions(), $("newAcctRole").value || "player");
     loadAccounts();
   }
-  if (myRole === "admin" || myRole === "game_moderator") renderModules(modules);
+  if (myRole === "admin" || myRole === "moderator" || myRole === "game_moderator") renderModules(modules);
   if (myRole === "admin") {
     renderUya(s.uya);
     renderPolicy(s.policy);
@@ -1037,11 +1071,12 @@ function scopeAccounts(id, name) {
 const moduleStatus = status => ({online:"Online", maintenance:"Maintenance", disabled:"Disabled"})[status] || "Unknown";
 function setView(id, tab, server, focus = false) {
   const admin = myRole === "admin";
+  const mod = myRole === "moderator";
   const scoped = myRole === "game_moderator";
   const gm = moduleList.find(m => m.id === id);
   const uya = id === "rcuya";
-  currentModule = ((admin || scoped) && gm) || (admin && uya) ? id : "";
-  serverView = !scoped && (server || !admin);
+  currentModule = ((admin || mod || scoped) && gm) || (admin && uya) ? id : "";
+  serverView = !scoped && (server || (!admin && !mod));
   moduleTab = tab || "players";
   const native = Boolean(currentModule && !uya);
   const hasModule = Boolean(currentModule);
@@ -1071,6 +1106,7 @@ function setView(id, tab, server, focus = false) {
   $("nativeModuleSettings").classList.toggle("hidden", !(admin && hasModule && moduleTab === "settings"));
   $("secSfosRegions").classList.toggle("hidden", !(admin && currentModule === "sfos" && (moduleTab === "regions" || moduleTab === "players" || moduleTab === "matches" || moduleTab === "settings")));
   $("secPolicy").classList.toggle("hidden", !(sfosAdmin && moduleTab === "policies"));
+  $("secSfcoMissions").classList.toggle("hidden", !(currentModule === "sfco" && moduleTab === "missions"));
   $("secDiscord").classList.toggle("hidden", !(admin && hasModule && moduleTab === "discord"));
   $("moduleTabs").classList.toggle("hidden", !hasModule);
   $("moduleTabs").replaceChildren(...(hasModule ? (uya ? [
@@ -1078,7 +1114,9 @@ function setView(id, tab, server, focus = false) {
     ...(admin ? [["settings", "Configuration"], ["policies", "Policies & announcements"], ["discord", "Discord"]] : [])
   ] : [
     ["players", "Connected players"], ["users", "Users"], ["matches", "Matches"],
-    ...(admin ? [["regions", "Regions & Game Fixes"], ["settings", "Configuration"]] : []),
+    ...(id === "sfco" ? [["missions", "Missions"]] : []),
+    ...(admin && id === "sfos" ? [["regions", "Regions & Game Fixes"]] : []),
+    ...(admin ? [["settings", "Configuration"]] : []),
     ...(sfosAdmin ? [["policies", "Policies & announcements"]] : []),
     ...(admin ? [["discord", "Discord"]] : [])
   ]).map(([key, label]) => {
@@ -1090,6 +1128,7 @@ function setView(id, tab, server, focus = false) {
   nativeMatchGame = native ? id : "";
   $("nativeMatchScope").textContent = native ? "Native matches in " + name : "All native games";
   if (hasModule && moduleTab === "users" && [...$("newAcctGame").options].some(o => o.value === id)) $("newAcctGame").value = id;
+  if (currentModule === "sfco" && moduleTab === "missions") loadSfcoMissions();
   if (lastStatus) render(lastStatus);
   if (focus) $("viewTitle").focus();
 }
@@ -2528,6 +2567,115 @@ $("dcTestCardBtn2").addEventListener("click", async () => {
     preview_mission: $("dcPrevMission").value,
     preview_filter: $("dcPrevFilter").value
   });
+});
+async function downloadSfcoExport(url, fallbackName) {
+  try {
+    const r = await fetch(url, { credentials: "same-origin", headers: { "X-Omega-Admin": "1" } });
+    if (r.status === 401) return showLogin("Your session ended. Sign in again.");
+    if (!r.ok) return toast("Export failed (HTTP " + r.status + ")", true);
+    const blob = await r.blob();
+    const disp = r.headers.get("Content-Disposition") || "";
+    const match = /filename="([^"]+)"/.exec(disp);
+    const a = el("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = match ? match[1] : fallbackName;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  } catch (e) {
+    toast("Export download failed.", true);
+  }
+}
+async function loadSfcoMissions() {
+  const q = $("sfcoMissionQuery").value.trim();
+  const flt = $("sfcoMissionFilter").value;
+  const j = await api("/api/sfco/missions?q=" + encodeURIComponent(q) + "&filter=" + encodeURIComponent(flt));
+  if (j._status === 401) return showLogin("Your session ended. Sign in again.");
+  if (j._status !== 200) {
+    table($("sfcoMissionsTable"), ["Missions"], [], j.error || ("HTTP " + j._status));
+    return;
+  }
+  $("sfcoMissionCount").textContent = "(" + (j.total ?? 0) + ")";
+  table($("sfcoMissionsTable"),
+    ["ID", "Name / Hash", "Author / Owner", "Theme / Mode", "Rating / Reports", "Activity / Size", "Status", "Actions"],
+    (j.missions || []).map((m) => {
+      const nameCell = el("div");
+      nameCell.append(el("b", m.name || "Untitled"), el("div", m.hash || "-", "mute"));
+      const ownerCell = el("div");
+      ownerCell.append(el("span", m.author || "-"), el("div", "Account #" + m.owner_account, "mute"));
+      const modeCell = el("div", "Theme " + m.theme + " · Mode " + m.combat_type + " · Terrain " + m.terrain);
+      const ratingCell = el("div");
+      ratingCell.append(el("span", Number(m.average_rating || 0).toFixed(2) + " ★ (" + m.star_votes + ")"));
+      if (m.inappropriate_reports > 0) ratingCell.append(" ", chip(m.inappropriate_reports + " report(s)"));
+      const statsCell = el("div", m.downloads + " dl · " + m.plays + " plays · " + m.raw_size + " B");
+      const statusCell = group(
+        chip(m.hidden ? "Hidden" : "Visible"),
+        ...(m.featured ? [chip("Featured")] : []),
+        ...(m.is_inappropriate ? [chip("Inappropriate")] : [])
+      );
+      const actions = group(
+        btn(m.hidden ? "Unhide" : "Hide", "", () => act({
+          action: "sfco_mission", operation: m.hidden ? "unhide" : "hide", mission_id: m.id
+        })),
+        btn(m.featured ? "Unfeature" : "Feature", "", () => act({
+          action: "sfco_mission", operation: "feature", mission_id: m.id, enabled: m.featured ? "0" : "1"
+        })),
+        btn(m.is_inappropriate ? "Clear flag" : "Flag inapp.", "", () => act({
+          action: "sfco_mission", operation: "inappropriate", mission_id: m.id, enabled: m.is_inappropriate ? "0" : "1"
+        })),
+        btn("Export JSON", "", () => downloadSfcoExport("/api/sfco/missions/export?id=" + m.id, "sfco_mission_" + m.id + ".json")),
+        btn("Export ENCB", "", () => downloadSfcoExport("/api/sfco/missions/export?id=" + m.id + "&raw=1", "sfco_mission_" + m.id + ".encb")),
+        btn("Delete", "danger", () => act({
+          action: "sfco_mission", operation: "delete", mission_id: m.id
+        }, "Permanently delete Combat Ops mission #" + m.id + " (" + m.name + ")?"))
+      );
+      return ["#" + m.id, nameCell, ownerCell, modeCell, ratingCell, statsCell, statusCell, actions];
+    }),
+    "No Combat Ops missions match the current filter.");
+}
+$("fSfcoMissionSearch").addEventListener("submit", (e) => { e.preventDefault(); loadSfcoMissions(); });
+$("sfcoMissionFilter").addEventListener("change", loadSfcoMissions);
+$("sfcoMissionRefresh").addEventListener("click", loadSfcoMissions);
+$("sfcoMissionExportAll").addEventListener("click", () => downloadSfcoExport("/api/sfco/missions/export", "sfco_missions_export.json"));
+$("fSfcoMissionImport").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const file = $("sfcoImpFile").files && $("sfcoImpFile").files[0];
+  if (!file) return toast("Choose a .json bundle or .encb mission file first.", true);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const isJson = file.name.toLowerCase().endsWith(".json") || (bytes.length > 0 && bytes[0] === 0x7b);
+  if (isJson) {
+    const text = new TextDecoder("utf-8").decode(bytes);
+    const form = { action: "sfco_mission", operation: "import_json", bundle: text };
+    if ($("sfcoImpFeatured").checked) form.featured = "1";
+    const j = await act(form);
+    if (j && j.ok) $("sfcoImpFile").value = "";
+    return;
+  }
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 4096) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 4096));
+  }
+  const fallbackTitle = file.name.replace(/\.[^.]+$/, "").slice(0, 31) || "Mission";
+  const j = await act({
+    action: "sfco_mission",
+    operation: "import_raw",
+    raw_base64: btoa(bin),
+    mission_name: $("sfcoImpName").value.trim() || fallbackTitle,
+    author: $("sfcoImpAuthor").value.trim(),
+    owner_account: $("sfcoImpOwner").value.trim() || "10",
+    theme: $("sfcoImpTheme").value || "0",
+    combat_type: $("sfcoImpMode").value || "0",
+    terrain: $("sfcoImpTerrain").value || "1",
+    hash: $("sfcoImpHash").value.trim(),
+    featured: $("sfcoImpFeatured").checked ? "1" : "0",
+    hidden: $("sfcoImpHidden").checked ? "1" : "0"
+  });
+  if (j && j.ok) {
+    $("sfcoImpFile").value = "";
+    $("sfcoImpName").value = "";
+    $("sfcoImpHash").value = "";
+  }
 });
 (async () => { const j = await api("/api/session"); if (j.signed_in) { csrf = j.csrf; showApp(j.who, j.role, j.account_id, j.mfa_enabled); } else showLogin(j._status === 200 ? "" : (j.error || "")); })();
 </script>

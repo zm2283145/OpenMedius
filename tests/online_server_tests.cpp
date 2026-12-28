@@ -19,6 +19,8 @@
 #include "online_rt.hpp"
 #include "online_rt_crypto.hpp"
 #include "online_server.hpp"
+#include "online_sfco_dme.hpp"
+#include "online_sfco_svo.hpp"
 #include "online_tcp.hpp"
 #include "online_upnp.hpp"
 #include "online_web_uya.hpp"
@@ -3494,8 +3496,9 @@ void test_combat_ops_games() {
             h.send(id, 0x42f, body);
             return h.take_one(id, 0x22).body;
         };
-        require(get_i32(make(1, create), 0x18) < 0, "default maintenance blocks creation");
         auto* module = h.server.find_game_module_mutable("sfco");
+        module->status = "maintenance";
+        require(get_i32(make(1, create), 0x18) < 0, "maintenance blocks creation");
         module->status = "online";
         require(get_i32(make(5, create), 0x18) < 0 && get_i32(make(2, create), 0x18) < 0,
                 "creation requires login and the calling session's key");
@@ -5869,6 +5872,633 @@ void test_discord_and_mission_decode() {
             "closing Outbreak room emits End with frozen final duration and no live relative timestamp");
 }
 
+void test_combat_ops_vita_signin_svo_and_dme() {
+    using namespace sec_test;
+    const auto key_us = rtcrypto::parse_rsa_key(kServerKeyText);
+    const auto key_eu = rtcrypto::parse_rsa_key(kClientKeyText);
+
+    // 1. Synthetic ELF32 with embedded X.509 DER certs (21064 & 21074) + (n, d) pairs -> runtime extraction & matching.
+    auto make_synth_der_cert = [](const rtcrypto::Block& n_le, std::string_view label) {
+        std::vector<std::uint8_t> inner;
+        inner.insert(inner.end(), label.begin(), label.end());
+        inner.push_back(0x02);
+        inner.push_back(0x41);
+        inner.push_back(0x00);
+        for (std::size_t i = 0; i < rtcrypto::kBlock; ++i) inner.push_back(n_le[rtcrypto::kBlock - 1 - i]);
+        // 3-byte ASN.1 INTEGER 17 (02 03 00 00 11), matching Sony's certificate encoding.
+        inner.insert(inner.end(), {0x02, 0x03, 0x00, 0x00, 0x11});
+        while (inner.size() < 260) inner.push_back(0x05);
+        std::vector<std::uint8_t> tbs = {0x30, 0x82, static_cast<std::uint8_t>(inner.size() >> 8),
+                                         static_cast<std::uint8_t>(inner.size() & 0xff)};
+        tbs.insert(tbs.end(), inner.begin(), inner.end());
+        std::vector<std::uint8_t> outer = {0x30, 0x82, static_cast<std::uint8_t>(tbs.size() >> 8),
+                                           static_cast<std::uint8_t>(tbs.size() & 0xff)};
+        outer.insert(outer.end(), tbs.begin(), tbs.end());
+        return outer;
+    };
+    const auto cert_us = make_synth_der_cert(key_us.n, "SCEA PSP 21064");
+    const auto cert_eu = make_synth_der_cert(key_eu.n, "SCEE PSP 21074");
+    {
+        std::vector<std::uint8_t> seg;
+        seg.insert(seg.end(), 16, 0);
+        seg.insert(seg.end(), cert_us.begin(), cert_us.end());
+        seg.insert(seg.end(), 16, 0);
+        seg.insert(seg.end(), cert_eu.begin(), cert_eu.end());
+        seg.insert(seg.end(), 32, 0);
+        seg.insert(seg.end(), key_us.n.begin(), key_us.n.end());
+        seg.insert(seg.end(), key_us.d.begin(), key_us.d.end());
+        seg.insert(seg.end(), 16, 0);
+        seg.insert(seg.end(), key_eu.n.begin(), key_eu.n.end());
+        seg.insert(seg.end(), key_eu.d.begin(), key_eu.d.end());
+
+        std::vector<std::uint8_t> elf(0x80 + seg.size(), 0);
+        elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F'; elf[4] = 1; elf[5] = 1;
+        put_i32(elf, 0x1c, 0x34);  // e_phoff
+        elf[0x2a] = 0x20;          // e_phentsize
+        elf[0x2c] = 1;             // e_phnum
+        put_i32(elf, 0x34 + 0, 1); // PT_LOAD
+        put_i32(elf, 0x34 + 4, 0x80);
+        put_i32(elf, 0x34 + 8, 0);
+        put_i32(elf, 0x34 + 16, static_cast<std::int32_t>(seg.size()));
+        put_i32(elf, 0x34 + 20, static_cast<std::int32_t>(seg.size()));
+        std::copy(seg.begin(), seg.end(), elf.begin() + 0x80);
+
+        const auto loaded = rtcrypto::read_sfco_elf_keys(elf);
+        require(loaded.size() == 2 && loaded[0].app_id == 21064 && loaded[1].app_id == 21074 &&
+                    loaded[0].cert == cert_us && loaded[1].cert == cert_eu &&
+                    loaded[0].key.n == key_us.n && loaded[1].key.n == key_eu.n,
+                "read_sfco_elf_keys extracts DER certificates and verified (n, d) pairs for US and EU");
+
+        std::vector<std::shared_ptr<const rtcrypto::RsaKey>> pool = {
+            std::make_shared<rtcrypto::RsaKey>(loaded[0].key),
+            std::make_shared<rtcrypto::RsaKey>(loaded[1].key),
+        };
+        auto hello_with_cert = [](std::span<const std::uint8_t> der) {
+            ExtWriter w;
+            w.u16(1).u16(113).u16(3).u16(0x600).u16(0x400).u16(1).u16(static_cast<std::uint16_t>(der.size()));
+            for (std::uint8_t b : der) w.u8(b);
+            w.u32(0);
+            return rt_message(0x24, w.bytes());
+        };
+        RtSession s_eu(1, 0x7f000001u);
+        rtcrypto::Block rc{};
+        rc.fill(0x31);
+        s_eu.set_sfco_keys(pool);
+        require(!s_eu.feed(hello_with_cert(cert_eu)).close && s_eu.active_rsa_key() &&
+                    s_eu.active_rsa_key()->n == key_eu.n,
+                "ClientHello selects EU key pair from client X.509 DER certificate modulus");
+        require(!s_eu.feed(encrypted_message(0x12, {key_us.n.begin(), key_us.n.end()}, 7, rc, &key_eu.n)).close &&
+                    s_eu.secure(),
+                "EU session decrypts 0x12 using EU RSA key pair");
+
+        auto bytes_hex = [](std::span<const std::uint8_t> b) {
+            std::string s;
+            s.reserve(b.size() * 2);
+            char buf[3];
+            for (std::uint8_t v : b) {
+                std::snprintf(buf, sizeof buf, "%02x", v);
+                s += buf;
+            }
+            return s;
+        };
+        const std::string key_file_text =
+            "# Operator key+cert file\napp_id=21064\nn=0x" + rtcrypto::to_hex_be(key_us.n) +
+            "\nd=0x" + rtcrypto::to_hex_be(key_us.d) + "\ncert=0x" + bytes_hex(cert_us) + "\n";
+        const auto parsed_ck = rtcrypto::parse_sfco_cert_key(key_file_text);
+        require(parsed_ck.app_id == 21064 && parsed_ck.key.n == key_us.n && parsed_ck.key.d == key_us.d &&
+                    parsed_ck.cert == cert_us,
+                "parse_sfco_cert_key loads n, d, DER cert, and app_id from compact key file");
+        bool bad_cert_threw = false;
+        try {
+            (void)rtcrypto::parse_sfco_cert_key(
+                "app_id=21064\nn=0x" + rtcrypto::to_hex_be(key_us.n) + "\nd=0x" + rtcrypto::to_hex_be(key_us.d) +
+                "\ncert=0x" + bytes_hex(cert_eu) + "\n");
+        } catch (const std::exception&) {
+            bad_cert_threw = true;
+        }
+        require(bad_cert_threw, "parse_sfco_cert_key rejects mismatched DER certificate modulus");
+    }
+
+    // 2. NP Ticket v2.1 (Vita PSN + PPSSPP 0xF8 with trailing zero padding), reserved IDs 10..12, and OpenPSID binding.
+    auto build_np_ticket = [](std::string_view online_id, bool ppsspp_padding) {
+        std::vector<std::uint8_t> sec3000;
+        auto push_be16 = [&](std::vector<std::uint8_t>& v, std::uint16_t x) {
+            v.push_back(static_cast<std::uint8_t>(x >> 8));
+            v.push_back(static_cast<std::uint8_t>(x & 0xff));
+        };
+        auto push_tlv = [&](std::uint16_t t, std::span<const std::uint8_t> d) {
+            push_be16(sec3000, t);
+            push_be16(sec3000, static_cast<std::uint16_t>(d.size()));
+            sec3000.insert(sec3000.end(), d.begin(), d.end());
+        };
+        std::vector<std::uint8_t> serial(20, 0x11), u32_b(4, 0), date_b(8, 0), uid_b(8, 1), name_b(32, 0), dom_b(4, 'u');
+        std::copy_n(online_id.begin(), std::min<std::size_t>(online_id.size(), 31), name_b.begin());
+        push_tlv(8, serial);
+        push_tlv(1, u32_b);
+        push_tlv(7, date_b);
+        push_tlv(7, date_b);
+        push_tlv(2, uid_b);
+        push_tlv(4, name_b);
+        push_tlv(4, dom_b);
+
+        std::vector<std::uint8_t> body;
+        push_be16(body, 0x3000);
+        push_be16(body, static_cast<std::uint16_t>(sec3000.size()));
+        body.insert(body.end(), sec3000.begin(), sec3000.end());
+        push_be16(body, 0x3002);
+        push_be16(body, 32);
+        body.insert(body.end(), 32, 0xaa);
+        if (ppsspp_padding) body.insert(body.end(), 36, 0x00);
+
+        std::vector<std::uint8_t> pkt = {0x21, 0x01, 0x00, 0x00,
+                                         0x00, 0x00, static_cast<std::uint8_t>(body.size() >> 8),
+                                         static_cast<std::uint8_t>(body.size() & 0xff)};
+        pkt.insert(pkt.end(), body.begin(), body.end());
+        return pkt;
+    };
+    const auto vita_ticket = build_np_ticket("VitaAgent_US", false);
+    const auto ppsspp_ticket = build_np_ticket("Ppsspp_EU", true);
+    require(parse_sfco_np_ticket_online_id(vita_ticket) == std::optional<std::string>("VitaAgent_US") &&
+                parse_sfco_np_ticket_online_id(ppsspp_ticket) == std::optional<std::string>("Ppsspp_EU"),
+            "NP Ticket v2.1 parser accepts both PSN and trailing-zero PPSSPP tickets");
+
+    const auto acct_file = std::filesystem::temp_directory_path() / "omega_sfco_psid_test.txt";
+    std::filesystem::remove(acct_file);
+    ServerConfig cfg;
+    const auto cfg_extra = parse_server_config("original_port=10075\nsfco_port=10071\n", cfg);
+    require(cfg.sfco_port == 10071 && cfg_extra.at("sfco_port") == "10071",
+            "parse_server_config parses dedicated sfco_port alongside original_port");
+    cfg.public_ip = "10.1.1.146";
+    cfg.original_port = 10075;
+    cfg.sfco_port = 10071;
+    cfg.sfco_start_port = 10070;
+    cfg.sfco_dme_port = 10074;
+    AccountStore store(acct_file, 1000);
+    // Create 9 accounts first so the next auto-created SFCO account must skip reserved IDs 10, 11, 12 -> 13!
+    for (int i = 1; i <= 9; ++i) {
+        std::uint32_t cid = 0;
+        require(store.create("Filler" + std::to_string(i), "pw", 100, &cid) == CreateResult::Created && cid == static_cast<std::uint32_t>(i),
+                "filler account 1..9");
+    }
+    std::uint64_t now = 1700000000;
+    std::map<std::uint32_t, std::vector<Frame>> inbox;
+    OmegaServer srv(
+        store, cfg,
+        [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
+            FrameReader fr;
+            fr.feed(bytes);
+            while (auto f = fr.next()) inbox[c].push_back(std::move(*f));
+        },
+        [](std::uint32_t) {}, nullptr, [&] { return now; });
+
+    srv.on_connect(101, 0x0a010150u, ClientKind::Original);
+    srv.set_conn_sfco_rsa_public_key(101, key_us.n);
+    require(srv.accept_original_client(101, 21064, "RT 1.13, software id 21064"), "Vita MAS accepted");
+    auto univ_req = original_request(0x24, "uni", "");
+    put_i32(univ_req, 0x18, 0x37c);
+    srv.on_frame(101, Frame{mid::sfco::Universe, univ_req});
+    require(inbox[101].size() == 2 && inbox[101][1].type == mid::sfco::UniverseResponse &&
+                get_i32(inbox[101][1].body, 0x121) == 10071,
+            "UniverseResponse advertises dedicated sfco_port 10071 while original_port is 10075");
+    inbox[101].clear();
+    srv.on_frame(101, Frame{mid::sfco::SessionBegin, original_request(0x28, "sb", "")});
+    const std::string skey = get_str(inbox[101].back().body, 0x1c, 17);
+    inbox[101].clear();
+
+    // Send 4/86 library notice (no reply) and 4/0A OpenPSID.
+    srv.on_frame(101, Frame{mid::sfco::LibraryNotice, original_request(0x34, "lib", "")});
+    require(inbox[101].empty(), "4/86 library notice produces no reply");
+    auto psid_msg = original_request(0x4d, "sig", skey);
+    put_i32(psid_msg, 0x28, 32);
+    for (int i = 0; i < 16; ++i) psid_msg[0x2d + i] = static_cast<std::uint8_t>(0xA0 + i);
+    srv.on_frame(101, Frame{mid::DnasSignature, psid_msg});
+
+    // Send TicketLogin (4/58 -> 4/59).
+    auto tlogin = original_request(0x2a + vita_ticket.size(), "tlog", skey);
+    put_i32(tlogin, 0x26, static_cast<std::int32_t>(vita_ticket.size()));
+    std::copy(vita_ticket.begin(), vita_ticket.end(), tlogin.begin() + 0x2a);
+    srv.on_frame(101, Frame{mid::sfco::TicketLogin, tlogin});
+    require(inbox[101].size() == 1 && inbox[101][0].type == mid::sfco::TicketLoginResponse, "TicketLoginResponse sent");
+    const auto& tr = inbox[101][0].body;
+    rtcrypto::Block got_mod{};
+    std::copy_n(tr.begin() + 0x1d + 0x60, 64, got_mod.begin());
+    require(tr.size() == 0xe1 && get_i32(tr, 0x15) == 0 && get_i32(tr, 0x19) == 0 &&
+                get_i32(tr, 0x35) == 0 && get_i32(tr, 0x39) == 13 &&
+                get_str(tr, 0x4d, 16) == "10.1.1.146" && get_i32(tr, 0x5d) == 10071 &&
+                got_mod == key_us.n && get_str(tr, 0xbd, 17) == skey,
+            "TicketLogin auto-creates account #13 (skipping 10..12) and embeds MLS IP, port, RSA modulus, and session key");
+    inbox[101].clear();
+
+    // Verify OpenPSID persistence & spoof rejection with a different OpenPSID or missing OpenPSID.
+    {
+        AccountStore reloaded(acct_file, 1000);
+        reloaded.load();
+        const Account* persisted = reloaded.find("VitaAgent_US");
+        require(persisted && persisted->id == 13 && !persisted->sfco_psid_hash.empty(),
+                "OpenPSID binding persisted to AccountStore");
+    }
+    srv.on_connect(102, 0x0a010151u, ClientKind::Original);
+    require(srv.accept_original_client(102, 21064, ""), "spoof conn accepted");
+    srv.on_frame(102, Frame{mid::sfco::SessionBegin, original_request(0x28, "sb2", "")});
+    const std::string skey2 = get_str(inbox[102].back().body, 0x1c, 17);
+    inbox[102].clear();
+    auto wrong_psid = original_request(0x4d, "sig2", skey2);
+    put_i32(wrong_psid, 0x28, 32);
+    wrong_psid[0x2d] = 0xFF;
+    srv.on_frame(102, Frame{mid::DnasSignature, wrong_psid});
+    auto tlogin2 = tlogin;
+    put_str(tlogin2, 0x15, 17, skey2);
+    srv.on_frame(102, Frame{mid::sfco::TicketLogin, tlogin2});
+    require(get_i32(inbox[102].back().body, 0x15) == status::InvalidPassword &&
+                get_i32(inbox[102].back().body, 0x35) == status::InvalidPassword,
+            "different OpenPSID cannot claim a bound Combat Ops account (-978)");
+    srv.on_disconnect(102);
+
+    // MAS -> MLS reconnect, QueryA (0x9B->0x9C), QueryB (0xA1->0xA2), SetGameListFilter (4/33->4/34), CreateGame, JoinGame DME block.
+    srv.on_connect(103, 0x0a010150u, ClientKind::Original);
+    srv.set_conn_sfco_rsa_public_key(103, key_us.n);
+    require(srv.accept_original_client(103, 21064, "RT 1.13, software id 21064", skey), "MLS resume succeeds");
+    srv.on_frame(103, Frame{mid::sfco::QueryA, original_request(0x2c, "qa", skey)});
+    require(inbox[103].back().type == mid::sfco::QueryAResponse && inbox[103].back().body.size() == 0x20 &&
+                get_i32(inbox[103].back().body, 0x18) == 0,
+            "QueryA (1/9B -> 1/9C) answered");
+    srv.on_frame(103, Frame{mid::sfco::QueryB, original_request(0x2c, "qb", skey)});
+    require(inbox[103].back().type == mid::sfco::QueryBResponse && inbox[103].back().body.size() == 0x24 &&
+                get_i32(inbox[103].back().body, 0x18) == 0,
+            "QueryB (1/A1 -> 1/A2) answered");
+    auto ch_page = original_request(0x1a, "ch", "");
+    put_i32(ch_page, 0x16, 0x000a0001);
+    srv.on_frame(103, Frame{mid::ChannelListExtraInfo, ch_page});
+    const std::int32_t ch_id = get_i32(inbox[103].back().body, 0x1c);
+    auto jch = original_request(0x4c, "jch", skey);
+    put_i32(jch, 0x28, ch_id);
+    srv.on_frame(103, Frame{mid::JoinChannel, jch});
+    require(get_i32(inbox[103].back().body, 0x18) == 0 && get_i32(inbox[103].back().body, 0x34) == 10071,
+            "joined Combat Ops channel with dedicated sfco_port 10071");
+
+    auto flt = original_request(0x28, "flt", "");
+    put_i32(flt, 0x18, 10);
+    put_i32(flt, 0x1c, -1);
+    put_i32(flt, 0x20, 2);
+    put_i32(flt, 0x24, 77);
+    srv.on_frame(103, Frame{mid::sfco::SetGameListFilter, flt});
+    require(inbox[103].back().type == mid::sfco::SetGameListFilterResponse &&
+                get_i32(inbox[103].back().body, 0x18) == 0 && get_i32(inbox[103].back().body, 0x1c) == 1,
+            "SetGameListFilter (4/33 -> 4/34) accepted");
+    srv.on_frame(103, Frame{mid::ClearGameListFilter, original_request(0x2c, "cflt", skey)});
+    require(inbox[103].back().type == mid::ClearGameListFilterResponse &&
+                get_i32(inbox[103].back().body, 0x18) == 0,
+            "ClearGameListFilter (1/50 -> 1/51) clears filter");
+
+    auto cg = original_request(0xe8, "cg", skey);
+    put_i32(cg, 0x28, 21064);
+    put_i32(cg, 0x2c, 1);
+    put_i32(cg, 0x30, 4);
+    put_str(cg, 0x38, 64, "VitaAgent_US_1_1");
+    put_i32(cg, 0xb8, -1);
+    put_i32(cg, 0xe0, 4);
+    srv.on_frame(103, Frame{mid::sfco::CreateGame, cg});
+    const std::int32_t dme_world = get_i32(inbox[103].back().body, 0x1c);
+    require(dme_world > 0, "CreateGame created world");
+    auto jg = request::join_game(skey, static_cast<std::uint32_t>(dme_world), "");
+    put_i32(jg, 0x50, 4);
+    srv.on_frame(103, Frame{mid::JoinGameRequest, jg});
+    const auto& jgr = inbox[103].back().body;
+    rtcrypto::Block dme_mod{};
+    std::copy_n(jgr.begin() + 0x58, 64, dme_mod.begin());
+    require(jgr.size() == 0xbc && get_i32(jgr, 0x18) == 0 && get_i32(jgr, 0x1c) == 4 &&
+                get_i32(jgr, 0x20) == 3 && get_i32(jgr, 0x24) == kNetAddressTypeExternal &&
+                get_str(jgr, 0x28, 16) == "10.1.1.146" && get_i32(jgr, 0x38) == 10074 &&
+                get_i32(jgr, 0x54) == dme_world && dme_mod == key_us.n && get_str(jgr, 0x98, 17) == skey,
+            "JoinGameResponse populates ClientServerTCPAuxUDP DME connect block");
+
+    // 3. RFC 6101 SSL 3.0 (RC4-128-MD5) handshake + SVO TicketLoginURI + custom mission upload/download lifecycle.
+    {
+        SfcoSsl3Session ssl(cert_us, key_us);
+        std::array<std::uint8_t, 32> crand{};
+        crand.fill(0x22);
+        const auto ch_wire = SfcoSsl3Session::build_test_client_hello(crand, 0x0004);
+        auto out1 = ssl.feed(ch_wire);
+        require(!out1.error && !out1.to_client.empty() && out1.to_client[0] == 22 && out1.to_client[1] == 3 &&
+                    out1.to_client[2] == 0,
+                "SSL 3.0 ServerHello + Certificate + ServerHelloDone emitted");
+        // Extract server_random from ServerHello (record header 5B + hs header 4B + ver 2B = offset 11..43).
+        std::array<std::uint8_t, 32> srand{};
+        std::copy_n(out1.to_client.begin() + 11, 32, srand.begin());
+        std::vector<std::uint8_t> client_transcript(ch_wire.begin() + 5, ch_wire.end());
+        const std::size_t sh_rec_len = (static_cast<std::size_t>(out1.to_client[3]) << 8) | out1.to_client[4];
+        client_transcript.insert(client_transcript.end(), out1.to_client.begin() + 5,
+                                 out1.to_client.begin() + 5 + static_cast<std::ptrdiff_t>(sh_rec_len));
+
+        // Build PKCS#1 v1.5 RSA-512 encrypted premaster secret (03 00 + 46 bytes).
+        std::array<std::uint8_t, 48> pms{};
+        pms.fill(0x55);
+        pms[0] = 3;
+        pms[1] = 0;
+        std::array<std::uint8_t, 64> pkcs{};
+        pkcs[0] = 0x00;
+        pkcs[1] = 0x02;
+        for (std::size_t i = 2; i < 15; ++i) pkcs[i] = static_cast<std::uint8_t>(0x10 + i);
+        pkcs[15] = 0x00;
+        std::copy(pms.begin(), pms.end(), pkcs.begin() + 16);
+        rtcrypto::Block m_le{};
+        for (std::size_t i = 0; i < 64; ++i) m_le[i] = pkcs[63 - i];
+        rtcrypto::rsa_encrypt17(key_us.n, m_le);
+        std::vector<std::uint8_t> cke_msg = {16, 0, 0, 64};
+        for (std::size_t i = 0; i < 64; ++i) cke_msg.push_back(m_le[63 - i]);
+        client_transcript.insert(client_transcript.end(), cke_msg.begin(), cke_msg.end());
+
+        // Derive SSL 3.0 master_secret & key_block on client side.
+        std::array<std::uint8_t, 48> master{};
+        for (int b = 0; b < 3; ++b) {
+            std::vector<std::uint8_t> sin(static_cast<std::size_t>(b + 1), static_cast<std::uint8_t>('A' + b));
+            sin.insert(sin.end(), pms.begin(), pms.end());
+            sin.insert(sin.end(), crand.begin(), crand.end());
+            sin.insert(sin.end(), srand.begin(), srand.end());
+            const auto sh = rtcrypto::sha1(sin);
+            std::vector<std::uint8_t> min(pms.begin(), pms.end());
+            min.insert(min.end(), sh.begin(), sh.end());
+            const auto md = rtcrypto::md5(min);
+            std::copy(md.begin(), md.end(), master.begin() + 16 * b);
+        }
+        std::array<std::uint8_t, 64> kb{};
+        for (int b = 0; b < 4; ++b) {
+            std::vector<std::uint8_t> sin(static_cast<std::size_t>(b + 1), static_cast<std::uint8_t>('A' + b));
+            sin.insert(sin.end(), master.begin(), master.end());
+            sin.insert(sin.end(), srand.begin(), srand.end());
+            sin.insert(sin.end(), crand.begin(), crand.end());
+            const auto sh = rtcrypto::sha1(sin);
+            std::vector<std::uint8_t> min(master.begin(), master.end());
+            min.insert(min.end(), sh.begin(), sh.end());
+            const auto md = rtcrypto::md5(min);
+            std::copy(md.begin(), md.end(), kb.begin() + 16 * b);
+        }
+        struct SimpleRc4 {
+            std::uint8_t s[256]{}, i = 0, j = 0;
+            void init(const std::uint8_t* k) {
+                for (int n = 0; n < 256; ++n) s[n] = static_cast<std::uint8_t>(n);
+                std::uint8_t jj = 0;
+                for (int n = 0; n < 256; ++n) {
+                    jj = static_cast<std::uint8_t>(jj + s[n] + k[n & 15]);
+                    std::swap(s[n], s[jj]);
+                }
+            }
+            void run(std::span<std::uint8_t> d) {
+                for (auto& b : d) {
+                    i = static_cast<std::uint8_t>(i + 1);
+                    j = static_cast<std::uint8_t>(j + s[i]);
+                    std::swap(s[i], s[j]);
+                    b ^= s[static_cast<std::uint8_t>(s[i] + s[j])];
+                }
+            }
+        } c_write, s_read;
+        c_write.init(kb.data() + 32);
+        s_read.init(kb.data() + 48);
+
+        auto ssl3_seal = [&](std::uint8_t ctype, std::uint64_t seq, std::span<const std::uint8_t> content) {
+            std::vector<std::uint8_t> in1(kb.begin(), kb.begin() + 16);
+            in1.insert(in1.end(), 48, 0x36);
+            for (int k = 7; k >= 0; --k) in1.push_back(static_cast<std::uint8_t>((seq >> (8 * k)) & 0xff));
+            in1.push_back(ctype);
+            in1.push_back(static_cast<std::uint8_t>(content.size() >> 8));
+            in1.push_back(static_cast<std::uint8_t>(content.size() & 0xff));
+            in1.insert(in1.end(), content.begin(), content.end());
+            const auto m1 = rtcrypto::md5(in1);
+            std::vector<std::uint8_t> in2(kb.begin(), kb.begin() + 16);
+            in2.insert(in2.end(), 48, 0x5c);
+            in2.insert(in2.end(), m1.begin(), m1.end());
+            const auto mac = rtcrypto::md5(in2);
+            std::vector<std::uint8_t> frag(content.begin(), content.end());
+            frag.insert(frag.end(), mac.begin(), mac.end());
+            c_write.run(frag);
+            std::vector<std::uint8_t> rec = {ctype, 3, 0, static_cast<std::uint8_t>(frag.size() >> 8),
+                                             static_cast<std::uint8_t>(frag.size() & 0xff)};
+            rec.insert(rec.end(), frag.begin(), frag.end());
+            return rec;
+        };
+
+        // Client Finished ("CLNT").
+        std::vector<std::uint8_t> fin_m1 = client_transcript;
+        fin_m1.insert(fin_m1.end(), {'C', 'L', 'N', 'T'});
+        fin_m1.insert(fin_m1.end(), master.begin(), master.end());
+        fin_m1.insert(fin_m1.end(), 48, 0x36);
+        const auto fm1 = rtcrypto::md5(fin_m1);
+        std::vector<std::uint8_t> fin_m2(master.begin(), master.end());
+        fin_m2.insert(fin_m2.end(), 48, 0x5c);
+        fin_m2.insert(fin_m2.end(), fm1.begin(), fm1.end());
+        const auto fm2 = rtcrypto::md5(fin_m2);
+
+        std::vector<std::uint8_t> fin_s1 = client_transcript;
+        fin_s1.insert(fin_s1.end(), {'C', 'L', 'N', 'T'});
+        fin_s1.insert(fin_s1.end(), master.begin(), master.end());
+        fin_s1.insert(fin_s1.end(), 40, 0x36);
+        const auto fs1 = rtcrypto::sha1(fin_s1);
+        std::vector<std::uint8_t> fin_s2(master.begin(), master.end());
+        fin_s2.insert(fin_s2.end(), 40, 0x5c);
+        fin_s2.insert(fin_s2.end(), fs1.begin(), fs1.end());
+        const auto fs2 = rtcrypto::sha1(fin_s2);
+
+        std::vector<std::uint8_t> fin_hs = {20, 0, 0, 36};
+        fin_hs.insert(fin_hs.end(), fm2.begin(), fm2.end());
+        fin_hs.insert(fin_hs.end(), fs2.begin(), fs2.end());
+
+        std::vector<std::uint8_t> flight2 = {22, 3, 0, 0, static_cast<std::uint8_t>(cke_msg.size())};
+        flight2.insert(flight2.end(), cke_msg.begin(), cke_msg.end());
+        const std::uint8_t ccs_rec[] = {20, 3, 0, 0, 1, 1};
+        flight2.insert(flight2.end(), std::begin(ccs_rec), std::end(ccs_rec));
+        const auto enc_fin = ssl3_seal(22, 0, fin_hs);
+        flight2.insert(flight2.end(), enc_fin.begin(), enc_fin.end());
+
+        // Also pipeline an ApplicationData POST /SPYWARSGPS_SVML/login right after Finished!
+        std::array<std::uint8_t, 32> sig_block{};
+        for (int i = 0; i < 16; ++i) sig_block[i] = static_cast<std::uint8_t>(0xA0 + i);
+        const std::string sig_b64 = SfcoMissionStore::encode_base64(sig_block);
+        const std::string http_head = "POST /SPYWARSGPS_SVML/login?sig=" + sig_b64 +
+                                      "&userContext=7&sigclass=0&siglength=32 HTTP/1.0\r\n"
+                                      "Content-Type: application/octet-stream\r\nContent-Length: " +
+                                      std::to_string(vita_ticket.size()) + "\r\n\r\n";
+        std::vector<std::uint8_t> http_raw(http_head.begin(), http_head.end());
+        http_raw.insert(http_raw.end(), vita_ticket.begin(), vita_ticket.end());
+        const auto enc_app = ssl3_seal(23, 1, http_raw);
+        flight2.insert(flight2.end(), enc_app.begin(), enc_app.end());
+
+        auto out2 = ssl.feed(flight2);
+        require(!out2.error && out2.handshake_done && out2.app_plain == http_raw,
+                "SSL 3.0 handshake completes and decrypts pipelined TicketLoginURI POST");
+
+        SfcoSvoServer svo("10.1.1.146", 0x7f000001u, 10070, 10072, rtcrypto::SfcoCertKey{key_us, cert_us, 21064});
+        svo.attach(&srv);
+        SfcoHttpReader reader;
+        require(reader.feed(out2.app_plain) == SfcoHttpReader::State::Complete, "SVO HTTP POST parsed");
+        const auto login_reply = svo.handle_request(reader.request(), 0x0a010150u, true);
+        const std::string login_xml(login_reply.body.begin(), login_reply.body.end());
+        require(login_reply.status == 200 && login_reply.content_type == "text/xml" &&
+                    !login_reply.set_cookie.empty() &&
+                    login_xml == "<XML><SP_Login><status><id>20600</id></status><accountID>13</accountID>"
+                                 "<userContext>7</userContext></SP_Login></XML>",
+                "TicketLoginURI returns status 20600, Medius accountID 13, userContext, and Set-Cookie");
+
+        const auto app_wire = ssl.send_app_and_close(login_reply.serialize());
+        require(app_wire.size() > 25 && app_wire[0] == 23, "SSL 3.0 ApplicationData + close_notify sealed");
+        const std::size_t app_rlen = (static_cast<std::size_t>(app_wire[3]) << 8) | app_wire[4];
+        std::vector<std::uint8_t> srv_fin_frag(out2.to_client.begin() + 6 + 5, out2.to_client.end());
+        s_read.run(srv_fin_frag);  // advance server RC4 stream past Server Finished
+        std::vector<std::uint8_t> app_frag(app_wire.begin() + 5, app_wire.begin() + 5 + static_cast<std::ptrdiff_t>(app_rlen));
+        s_read.run(app_frag);
+        const std::string dec_http(app_frag.begin(), app_frag.end() - 16);
+        require(dec_http.rfind("HTTP/1.0 200 OK\r\nContent-Type: text/xml\r\n", 0) == 0 &&
+                    dec_http.find("<id>20600</id>") != std::string::npos,
+                "client RC4 stream decrypts SSL 3.0 HTTP/1.0 response");
+
+        // Verify start page + custom mission upload/download over SfcoSvoServer.
+        SfcoHttpRequest get_start{"GET", "/SPYWARSGPS_SVML/", "", "", {}};
+        const auto start_rep = svo.handle_request(get_start, 0x7f000001u, false);
+        const std::string start_body(start_rep.body.begin(), start_rep.body.end());
+        require(start_rep.content_type == "text/svml" &&
+                    start_body.find("<BROWSER_INIT name=\"init\"/>") != std::string::npos &&
+                    start_body.find("<LOBBY_PLUGIN type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"true\"/>") !=
+                        std::string::npos &&
+                    start_body.find("MissionListGetURI") != std::string::npos,
+                "SVML start page includes BROWSER_INIT, SVO_STATE fallback, and all Mission*URIs");
+    }
+
+    // 4. Loopback SfcoDmeServer TCP + Aux UDP match relay between US (21064) and EU (21074) players.
+    {
+        std::vector<std::shared_ptr<const rtcrypto::RsaKey>> dme_keys = {
+            std::make_shared<rtcrypto::RsaKey>(key_us),
+            std::make_shared<rtcrypto::RsaKey>(key_eu),
+        };
+        SfcoDmeServer dme("127.0.0.1", 0x7f000001u, 0, 0, dme_keys);
+        std::string err;
+        if (dme.start(&err)) {
+            std::atomic<bool> stop_dme{false};
+            std::thread dme_thread([&] {
+                while (!stop_dme) dme.poll(2);
+            });
+            struct JoinGuard {
+                std::atomic<bool>& stop;
+                std::thread& t;
+                ~JoinGuard() {
+                    stop = true;
+                    if (t.joinable()) t.join();
+                }
+            } join_guard{stop_dme, dme_thread};
+            struct DmePeer {
+                TcpRawClient tcp;
+                UdpSocket udp;
+                rtcrypto::Block rc{};
+                std::uint16_t pid = 0;
+                std::uint16_t srv_udp_port = 0;
+            };
+            auto connect_dme_peer = [&](DmePeer& peer, std::int32_t app_id, std::span<const std::uint8_t> cert,
+                                        const rtcrypto::RsaKey& app_rsa, const rtcrypto::RsaKey& client_rsa) {
+                require(peer.tcp.start_loopback(dme.tcp_port()), "DME TCP connect");
+                require(peer.udp.open(0x7f000001u, 0, &err), "DME client UDP open");
+                ExtWriter hw;
+                hw.u16(1).u16(113).u16(1).u16(1).u16(static_cast<std::uint16_t>(cert.size()));
+                for (std::uint8_t b : cert) hw.u8(b);
+                hw.u32(0);
+                require(peer.tcp.queue(rt_message(0x24, hw.bytes()), 65536), "queue hello");
+
+                auto recv_tcp_bytes = [&](std::size_t min_bytes) {
+                    std::vector<std::uint8_t> acc;
+                    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                    while (acc.size() < min_bytes && std::chrono::steady_clock::now() < dl) {
+                        peer.tcp.poll(acc);
+                        if (acc.size() < min_bytes) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                    return acc;
+                };
+                const auto sh = recv_tcp_bytes(7);
+                require(sh == std::vector<std::uint8_t>{0x25, 4, 0, 113, 0, 1, 0}, "DME ServerHello");
+
+                rtcrypto::Block dummy_rc{};
+                dummy_rc.fill(0x11);
+                require(peer.tcp.queue(
+                            encrypted_message(0x12, {client_rsa.n.begin(), client_rsa.n.end()}, 7, dummy_rc, &app_rsa.n),
+                            65536),
+                        "queue 0x12");
+                const auto key_rep = recv_tcp_bytes(71);
+                require(key_rep.size() == 71 && key_rep[0] == 0x93, "DME 0x93 RC key");
+                std::vector<std::uint8_t> dec_rc(key_rep.begin() + 7, key_rep.end());
+                rtcrypto::rsa_decrypt(client_rsa, dec_rc);
+                std::copy_n(dec_rc.begin(), 64, peer.rc.begin());
+
+                std::vector<std::uint8_t> c15(106, 0);
+                put_i32(c15, 0, dme_world);
+                put_i32(c15, 4, app_id);
+                put_str(c15, 72, 17, skey);
+                require(peer.tcp.queue(encrypted_message(0x15, c15, 3, peer.rc), 65536), "queue 0x15");
+                const auto acc_and_aux = open_messages(recv_tcp_bytes(31 + 25), peer.rc);
+                require(acc_and_aux.size() == 2 && acc_and_aux[0].type == 0x07 && acc_and_aux[0].data.size() == 24 &&
+                            acc_and_aux[1].type == 0x18 && acc_and_aux[1].data.size() == 18,
+                        "DME 0x07 (24B) + 0x18 (18B) received");
+                peer.pid = static_cast<std::uint16_t>(acc_and_aux[0].data[0] | (acc_and_aux[0].data[1] << 8));
+                peer.srv_udp_port =
+                    static_cast<std::uint16_t>(acc_and_aux[1].data[16] | (acc_and_aux[1].data[17] << 8));
+
+                // Send 0x16 on UDP -> expect encrypted 26-byte 0x19!
+                std::vector<std::uint8_t> c16(32, 0);
+                put_i32(c16, 0, dme_world);
+                put_i32(c16, 4, app_id);
+                peer.udp.send_to(0x7f000001u, peer.srv_udp_port, encrypted_message(0x16, c16, 3, peer.rc));
+                std::optional<UdpSocket::Datagram> urep;
+                const auto udl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (!urep && std::chrono::steady_clock::now() < udl) {
+                    urep = peer.udp.receive();
+                    if (!urep) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                require(urep.has_value(), "DME 0x19 Aux UDP accept received");
+                const auto u19 = open_messages(urep->bytes, peer.rc);
+                require(u19.size() == 1 && u19[0].encrypted && u19[0].type == 0x19 && u19[0].data.size() == 26,
+                        "DME 0x19 is 26 encrypted bytes in RT 3.02");
+
+                // Send 0x97 (encrypted zero-length 0x17 ready) on TCP -> expect 0x1A complete!
+                require(peer.tcp.queue(rt_message(0x97, {}), 65536), "queue 0x97 ready");
+                const auto comp = open_messages(recv_tcp_bytes(9), peer.rc);
+                require(!comp.empty() && comp[0].type == 0x1a && comp[0].data.size() == 2, "DME 0x1A complete");
+            };
+
+            DmePeer p_us, p_eu;
+            connect_dme_peer(p_us, 21064, cert_us, key_us, key_eu);
+            connect_dme_peer(p_eu, 21074, cert_eu, key_eu, key_us);
+            require(p_us.pid == 0 && p_eu.pid == 1, "US host is player 0, EU joiner is player 1");
+
+            // Host should receive 86-byte 0x08 ServerConnectNotify when EU joiner becomes ready!
+            std::vector<std::uint8_t> host_rx;
+            const auto ndl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (host_rx.size() < 93 && std::chrono::steady_clock::now() < ndl) {
+                p_us.tcp.poll(host_rx);
+                if (host_rx.size() < 93) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            const auto n08 = open_messages(host_rx, p_us.rc);
+            require(n08.size() == 1 && n08[0].type == 0x08 && n08[0].data.size() == 86 && n08[0].data[0] == 1,
+                    "host receives 86-byte RT 3.02 0x08 ServerConnectNotify for EU joiner");
+
+            // EU sends UDP broadcast (0x02) -> US receives encrypted 0x83 with plain sender_pid=1 + decrypted payload!
+            const std::vector<std::uint8_t> game_pkt = {0xDE, 0xAD, 0xBE, 0xEF, 0x42};
+            p_eu.udp.send_to(0x7f000001u, p_eu.srv_udp_port, encrypted_message(0x02, game_pkt, 3, p_eu.rc));
+            std::optional<UdpSocket::Datagram> relayed;
+            const auto rdl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!relayed && std::chrono::steady_clock::now() < rdl) {
+                relayed = p_us.udp.receive();
+                if (!relayed) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            require(relayed.has_value() && relayed->bytes.size() == 3 + 4 + 2 + game_pkt.size() &&
+                        relayed->bytes[0] == 0x83 && relayed->bytes[7] == 1 && relayed->bytes[8] == 0,
+                    "DME UDP relay keeps 2-byte sender ID plain in 0x83");
+            const std::uint32_t rh = relayed->bytes[3] | (static_cast<std::uint32_t>(relayed->bytes[4]) << 8) |
+                                     (static_cast<std::uint32_t>(relayed->bytes[5]) << 16) |
+                                     (static_cast<std::uint32_t>(relayed->bytes[6]) << 24);
+            std::vector<std::uint8_t> rbody(relayed->bytes.begin() + 9, relayed->bytes.end());
+            rtcrypto::rc_decrypt(p_us.rc, rh, rbody);
+            require(rtcrypto::rt_hash(rbody, 3) == rh && rbody == game_pkt,
+                    "US host decrypts EU joiner's DME UDP packet with matching RT hash");
+        }
+    }
+    std::filesystem::remove(acct_file);
+}
+
 void test_online_server() {
     test_hashes();
     test_discord_and_mission_decode();
@@ -5905,6 +6535,7 @@ void test_online_server() {
     test_original_security();
     test_combat_ops_lobby();
     test_combat_ops_games();
+    test_combat_ops_vita_signin_svo_and_dme();
     test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();

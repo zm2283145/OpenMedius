@@ -44,6 +44,7 @@ struct HttpRequest {
 class HttpParser {
 public:
     enum class State { Incomplete, Done, Error };
+    explicit HttpParser(std::size_t max_body = kHttpMaxBody) : max_body_(max_body) {}
     State feed(std::span<const std::uint8_t> bytes);
     State feed(std::string_view text) {
         return feed(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
@@ -58,6 +59,7 @@ private:
         return state_ = State::Error;
     }
     bool parse_head(std::string_view head);
+    std::size_t max_body_ = kHttpMaxBody;
     State state_ = State::Incomplete;
     int error_ = 0;
     bool head_done_ = false;
@@ -167,6 +169,7 @@ public:
     // Authenticated, explicitly requested account page; never includes password material.
     std::string accounts_json(std::string_view search, std::string_view game, std::size_t page, std::size_t limit,
                               const std::set<std::string>& scope = {}) const;
+    std::string sfco_missions_json(std::string_view search = {}, std::string_view filter = {}) const;
     std::string log_json(std::uint64_t after) const;
     // The page (HTML with its CSS and script inline; `nonce` goes into the CSP and the two tags).
     static std::string page(std::string_view nonce);
@@ -182,7 +185,7 @@ private:
     struct Conn {
         std::uint32_t ip = 0;
         std::uint64_t opened = 0;
-        HttpParser parser;
+        HttpParser parser{262144};
         bool waiting = false;  // a response will come later (sign-in)
         bool head = false;
         std::uint64_t serial = 0;

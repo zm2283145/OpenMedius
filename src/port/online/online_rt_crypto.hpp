@@ -35,7 +35,9 @@
 namespace omega::online::rtcrypto {
 
 using Sha1Digest = std::array<std::uint8_t, 20>;
+using Md5Digest = std::array<std::uint8_t, 16>;
 Sha1Digest sha1(std::span<const std::uint8_t> data);
+Md5Digest md5(std::span<const std::uint8_t> data);
 
 constexpr std::uint8_t kCtxPlain = 0, kCtxServerSession = 1, kCtxClientSession = 3, kCtxSoftware = 4, kCtxRsa = 7;
 constexpr std::size_t kBlock = 64;  // the RSA block and the RC key size
@@ -76,6 +78,15 @@ bool rsa_pair_consistent(const RsaKey& key);
 // address is in no loadable segment.
 constexpr std::uint32_t kMediusPublicKeyAddress = 0x00492bf0;
 std::optional<Block> read_disc_public_key(std::span<const std::uint8_t> elf);
+
+struct SfcoCertKey {
+    RsaKey key;
+    std::vector<std::uint8_t> cert;
+    std::int32_t app_id = 0;
+};
+std::optional<Block> extract_der_rsa512_modulus(std::span<const std::uint8_t> der);
+SfcoCertKey parse_sfco_cert_key(std::string_view text);
+std::vector<SfcoCertKey> read_sfco_elf_keys(std::span<const std::uint8_t> elf);
 
 // Decimal / 0x-hex text to a 64-byte little-endian integer (throws on overflow or a bad digit).
 Block parse_big(std::string_view text);

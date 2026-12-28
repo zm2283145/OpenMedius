@@ -18,6 +18,7 @@
 #include "online_mod_report.hpp"
 #include "online_protocol.hpp"
 #include "online_relay.hpp"
+#include "online_sfco_missions.hpp"
 #include "online_social.hpp"
 #include "online_stats.hpp"
 
@@ -66,7 +67,11 @@ struct ServerConfig {
     // 133on1 (ONLINE.md §8.4): the original clients' SCE-RT port (0: none); an original session's login ConnectInfo
     // names it, since the original moves from the MAS to the MLS address it is given (0044ce60).
     std::uint16_t original_port = 0;
-    std::uint16_t sfco_start_port = 0;  // Only set when the isolated pre-login web listener is running.
+    std::uint16_t sfco_port = 0;        // Dedicated Combat Ops SCE-RT TCP port (0: fall back to original_port).
+    std::uint16_t sfco_start_port = 0;  // Combat Ops SVO HTTP listener port (0: disabled).
+    std::uint16_t sfco_https_port = 0;  // Combat Ops SVO SSL 3.0 HTTPS listener port (0: disabled).
+    std::uint16_t sfco_dme_port = 0;    // Combat Ops DME TCP relay port (0: lobby-only).
+    std::uint16_t sfco_dme_udp_base = 50100;
     // 134on7 (ONLINE.md §8.7, online_rt.hpp nat_service_answer): the UDP port of the NAT service an original MGCL host
     // resolves its public address with before its ServerAuthentication (0: none; the MGCL SessionBegin answer then
     // names no NAT service and the original host cannot create a game). omega_server opens it next to original_port.
@@ -276,6 +281,10 @@ bool parse_module_discord_card_config(std::string_view game_id, std::string_view
                                       ServerConfig::DiscordCardConfig& out);
 std::string format_game_modules_config(const std::vector<ServerConfig::GameModuleConfig>& modules);
 bool parse_game_modules_config(std::string_view text, std::vector<ServerConfig::GameModuleConfig>& out);
+
+// Parses the online ID string from a big-endian Sony NP Ticket v2.1 / v3.0 (including PPSSPP tickets with trailing
+// zero padding). Returns std::nullopt when the ticket structure or online ID is invalid.
+std::optional<std::string> parse_sfco_np_ticket_online_id(std::span<const std::uint8_t> ticket);
 
 // Loads key=value lines (allow_cheats, server_name, admin_token, public_ip, port, max_players, mod_policy (132md4:
 // any | cosmetic | none; 132md16: gameplay, the default), the 132on2d operations keys max_conns_per_ip, message_rate, message_burst, login_failures,
@@ -667,6 +676,13 @@ public:
     // Called after decoding the RT connect and before sending an accept or passing up any Medius frames.
     bool accept_original_client(std::uint32_t conn, std::int32_t app_id, std::string note,
                                 std::string_view connect_session_key = {});
+    void set_conn_sfco_rsa_public_key(std::uint32_t conn, const std::array<std::uint8_t, 64>& modulus);
+    // Parses an NP Ticket v2.1/v3.0, auto-creates or resolves the OpenMedius Combat Ops account (reserving IDs 10..12),
+    // and enforces or binds the console's 16-byte OpenPSID. Returns 0 on success or a negative Medius status code.
+    std::int32_t authenticate_sfco_ticket(std::span<const std::uint8_t> ticket,
+                                          std::optional<std::array<std::uint8_t, 16>> open_psid,
+                                          std::uint32_t peer_ip, std::uint32_t* account_id_out = nullptr,
+                                          std::string* name_out = nullptr);
     std::uint64_t started_at() const { return started_at_; }
     std::uint64_t stop_due() const { return stop_.due; }  // with lifecycle_pending() != None
     // PORT-ONLY (134web1): the web admin's sign-in. An empty `name` checks `password` against admin_token (the
@@ -738,6 +754,8 @@ public:
     // the chat filter's word list.
     SocialStore& social() { return social_; }
     const SocialStore& social_view() const { return social_; }
+    SfcoMissionStore& sfco_missions() { return sfco_missions_; }
+    const SfcoMissionStore& sfco_missions_view() const { return sfco_missions_; }
     ChatFilter& chat_filter() { return chat_filter_; }
 
     // Checkpoint 132on2g: the graceful stop. The admin `shutdown [seconds|now|cancel] [reason]` / `restart [seconds]
@@ -806,6 +824,16 @@ private:
         bool moderator = false;
         bool in_channel = false;
         std::vector<std::uint8_t> sfco_profile;
+        std::array<std::uint8_t, 16> sfco_open_psid{};
+        bool has_sfco_open_psid = false;
+        std::array<std::uint8_t, 64> sfco_rsa_public_key{};
+        struct SfcoGameFilter {
+            bool active = false;
+            std::int32_t field = 0;
+            std::uint32_t mask = 0xFFFFFFFFu;
+            std::int32_t op = 0;
+            std::int32_t value = 0;
+        } sfco_game_filter;
         std::uint32_t world_id = 0;
         std::int32_t location_id = 0;
         std::int32_t app_id = 0;
@@ -1183,6 +1211,7 @@ private:
     std::uint64_t started_at_ = 0;  // 132on2f: clock_() at construction (the `status` command's uptime)
     std::string status_text(std::uint64_t now) const;
     SocialStore social_;
+    SfcoMissionStore sfco_missions_;
     ChatFilter chat_filter_;
     struct Stop {
         Lifecycle kind = Lifecycle::None;

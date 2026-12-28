@@ -70,20 +70,12 @@ Our goal is to support every PlayStation 2 and PSP Medius title natively inside 
 - *ATV Offroad Fury 2 / 3 / 4*
 - *Syphon Filter: Dark Mirror* & *Logan's Shadow*
 
-**Combat Ops (PSP) is experimental.** The `sfco` module recognizes US 21064 and EU 21074.
-Offline tests use the original TCP listener setting `original_port=10071`, encrypted replies
-and synthetic OpenMedius accounts. Keep `SVO_DISABLED=1` confined to isolated test settings.
-The server can return a universe, a lobby roster and empty social lists. It rejects
-unverified tickets, so retail sign-in and in-game lobby access are not established.
-
-With `sfco` set to `online` in the test harness, authenticated channel members can
-create, browse, inspect, join and leave unranked rooms. US and EU players share
-one channel, roster and room list. Reconnects still require the original application ID.
-Synthetic clients can send lobby chat and whispers, request text filtering and
-read player profiles. Profile updates last only for the current connection.
-Joining reserves a lobby slot only. There is no Combat Ops match relay, game-list
-filtering or score submission. The module remains in maintenance by default, and
-`sfco-prelogin` does not enable game or account access.
+**Combat Ops (PSP / PS Vita).** The `sfco` module serves US (`21064`, `NPUG-80114`) and EU (`21074`, `NPEG-00004`) on a shared Medius channel, roster, chat, and match list (coexisting alongside PS2 *Omega Strain* on `original_port=10075` via `--sfco-port 10071` / `sfco_port=10071`):
+- **Runtime SCE-RT & SSL 3.0 keys (`--sfco-rt-elf` / `--sfco-rt-key`):** Extracts the 512-bit RSA `(n, d)` key pairs and X.509 DER certificates at runtime from local decrypted `EBOOT.elf` binaries or compact operator key files (`n=0x...`, `d=0x...`, optional `cert=0x...`, `app_id=...`) without storing game keys in the repository, selecting the matching region key from `ClientHello` (`0x24`).
+- **NP Ticket v2.1 `TicketLogin` (`0x58`) & `OpenPSID` (`0x0A`):** Auto-provisions OpenMedius accounts (reserving IDs `10`–`12`) for both PSN and PPSSPP v2.1 tickets and binds each account to its console `OpenPSID` digest.
+- **SVO & Custom Missions (`--sfco-http-port 10070`, `--sfco-https-port 10072`):** Serves the SVML start page (with non-fatal `SVO_STATE` fallback), RFC 6101 SSL 3.0 (`RC4-MD5`) `TicketLoginURI`, and `Mission*URI` custom mission upload, download, browse, vote, and report endpoints backed by `SfcoMissionStore`.
+- **DME Match Relay (`--sfco-dme-port 10073`):** Relays RT 3.02 TCP (`0x15`) + Aux UDP (`0x16`/`0x19`) match traffic across US and EU clients.
+- **Mission Moderation:** Operators can `list`, `hide`/`unhide`, `feature`, `delete`, `export`, and `import` Combat Ops missions via the Web Admin portal (`/api/sfco/missions`) and `omega_server admin "sfco_missions ..."`.
 
 ### Combat Ops: isolated Windows pre-login test
 

@@ -1,0 +1,1722 @@
+#include "online_sfco_svo.hpp"
+
+#include "online_files.hpp"
+#include "online_hash.hpp"
+#include "online_protocol.hpp"
+#include "online_web_admin.hpp"
+#include "online_web_uya.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <sstream>
+
+namespace omega::online {
+
+namespace {
+
+constexpr std::uint8_t kSslChangeCipherSpec = 20;
+constexpr std::uint8_t kSslAlert = 21;
+constexpr std::uint8_t kSslHandshake = 22;
+constexpr std::uint8_t kSslAppData = 23;
+
+constexpr std::uint8_t kHsClientHello = 1;
+constexpr std::uint8_t kHsServerHello = 2;
+constexpr std::uint8_t kHsCertificate = 11;
+constexpr std::uint8_t kHsServerHelloDone = 14;
+constexpr std::uint8_t kHsClientKeyExchange = 16;
+constexpr std::uint8_t kHsFinished = 20;
+
+std::uint16_t get_u16_be(std::span<const std::uint8_t> b, std::size_t off) {
+    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(b[off]) << 8) | b[off + 1]);
+}
+
+std::uint32_t get_u24_be(std::span<const std::uint8_t> b, std::size_t off) {
+    return (static_cast<std::uint32_t>(b[off]) << 16) |
+           (static_cast<std::uint32_t>(b[off + 1]) << 8) |
+           static_cast<std::uint32_t>(b[off + 2]);
+}
+
+void push_u16_be(std::vector<std::uint8_t>& out, std::uint16_t v) {
+    out.push_back(static_cast<std::uint8_t>(v >> 8));
+    out.push_back(static_cast<std::uint8_t>(v & 0xff));
+}
+
+void push_u24_be(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xff));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xff));
+    out.push_back(static_cast<std::uint8_t>(v & 0xff));
+}
+
+std::vector<std::uint8_t> make_hs_msg(std::uint8_t type, std::span<const std::uint8_t> body) {
+    std::vector<std::uint8_t> msg;
+    msg.reserve(4 + body.size());
+    msg.push_back(type);
+    push_u24_be(msg, static_cast<std::uint32_t>(body.size()));
+    msg.insert(msg.end(), body.begin(), body.end());
+    return msg;
+}
+
+void append_plain_record(std::vector<std::uint8_t>& out, std::uint8_t content_type,
+                         std::span<const std::uint8_t> body) {
+    out.push_back(content_type);
+    out.push_back(3);
+    out.push_back(0);
+    push_u16_be(out, static_cast<std::uint16_t>(body.size()));
+    out.insert(out.end(), body.begin(), body.end());
+}
+
+std::string xml_escape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char ch : text) {
+        if (ch == '&') out += "&amp;";
+        else if (ch == '<') out += "&lt;";
+        else if (ch == '>') out += "&gt;";
+        else if (ch == '"') out += "&quot;";
+        else if (ch == '\'') out += "&apos;";
+        else if (ch >= 0x20 && ch != 0x7f) out.push_back(static_cast<char>(ch));
+    }
+    return out;
+}
+
+std::string decode_percent_spaces(std::string_view text, bool form_plus_space = false) {
+    std::string out;
+    out.reserve(text.size());
+    auto hex = [](unsigned char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (form_plus_space && text[i] == '+') {
+            out.push_back(' ');
+        } else if (text[i] == '%' && i + 2 < text.size()) {
+            const int hi = hex(static_cast<unsigned char>(text[i + 1]));
+            const int lo = hex(static_cast<unsigned char>(text[i + 2]));
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+            out.push_back(text[i]);
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    return out;
+}
+
+std::map<std::string, std::string> split_simple_params(std::string_view query, bool form_plus_space = false) {
+    std::map<std::string, std::string> out;
+    std::size_t pos = 0;
+    while (pos < query.size()) {
+        const std::size_t amp = query.find('&', pos);
+        const std::string_view item = query.substr(pos, amp == std::string_view::npos ? std::string_view::npos : amp - pos);
+        const std::size_t eq = item.find('=');
+        if (eq != std::string_view::npos) {
+            out[std::string(item.substr(0, eq))] = decode_percent_spaces(item.substr(eq + 1), form_plus_space);
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    return out;
+}
+
+// MissionSubmit and MissionInitMetadata only escape spaces (%20), so MissionName or Author may contain literal '&'.
+// Extract values by locating the known ordered parameter delimiters.
+std::map<std::string, std::string> parse_ordered_mission_query(std::string_view query,
+                                                               std::span<const std::string_view> ordered_keys) {
+    std::map<std::string, std::string> out;
+    std::vector<std::pair<std::string_view, std::pair<std::size_t, std::size_t>>> spans;
+    std::size_t search_from = 0;
+    for (std::size_t i = 0; i < ordered_keys.size(); ++i) {
+        const std::string needle = (i == 0 ? std::string{} : "&") + std::string(ordered_keys[i]) + "=";
+        const std::size_t hit = (i == 0 && query.rfind(std::string(ordered_keys[i]) + "=", 0) == 0)
+                                    ? 0
+                                    : query.find(needle, search_from);
+        if (hit == std::string_view::npos) return split_simple_params(query, false);
+        const std::size_t val_start = hit + needle.size();
+        spans.push_back({ordered_keys[i], {hit, val_start}});
+        search_from = val_start;
+    }
+    for (std::size_t i = 0; i < spans.size(); ++i) {
+        const std::size_t start = spans[i].second.second;
+        const std::size_t end = (i + 1 < spans.size()) ? spans[i + 1].second.first : query.size();
+        out[std::string(spans[i].first)] = decode_percent_spaces(query.substr(start, end - start), false);
+    }
+    return out;
+}
+
+std::int32_t to_i32_or(const std::map<std::string, std::string>& m, const char* key, std::int32_t fallback = 0) {
+    const auto it = m.find(key);
+    if (it == m.end() || it->second.empty()) return fallback;
+    std::int32_t v = fallback;
+    const auto* begin = it->second.data();
+    const auto* end = begin + it->second.size();
+    auto [ptr, ec] = std::from_chars(begin, end, v);
+    return (ec == std::errc{} && ptr == end) ? v : fallback;
+}
+
+std::optional<std::vector<std::uint8_t>> decode_base64(std::string_view text) {
+    auto val = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::vector<std::uint8_t> out;
+    int acc = 0, bits = 0;
+    for (unsigned char c : text) {
+        if (c == '=') break;
+        if (c == ' ' || c == '\r' || c == '\n') continue;
+        const int v = val(c);
+        if (v < 0) return std::nullopt;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<std::uint8_t>((acc >> bits) & 0xff));
+        }
+    }
+    return out;
+}
+
+std::string format_mission_xml(const SfcoMissionStore::Mission& m) {
+    int star_votes = 0;
+    int star_sum = 0;
+    int inapp_votes = 0;
+    for (const auto& [acct, rating] : m.votes) {
+        (void)acct;
+        if (rating >= 1 && rating <= 5) {
+            ++star_votes;
+            star_sum += rating;
+        } else if (rating == -2) {
+            ++inapp_votes;
+        }
+    }
+    char avg_buf[32];
+    const double avg = star_votes > 0 ? static_cast<double>(star_sum) / static_cast<double>(star_votes) : 0.0;
+    std::snprintf(avg_buf, sizeof avg_buf, "%.2f", avg);
+    const std::int32_t avg_time = m.plays > 0 ? (m.total_play_minutes / m.plays) : 0;
+    const std::string author = (m.owner_account == 10 && m.author.empty()) ? "SCE" : m.author;
+
+    std::ostringstream out;
+    out << "<Mission>"
+        << "<MissionID>" << m.id << "</MissionID>"
+        << "<MissionName>" << xml_escape(m.name.substr(0, 31)) << "</MissionName>"
+        << "<Author>" << xml_escape(author.substr(0, 15)) << "</Author>"
+        << "<MissionHash>" << xml_escape(m.hash.substr(0, 32)) << "</MissionHash>"
+        << "<Theme>" << m.theme << "</Theme>"
+        << "<CombatType>" << std::clamp<std::int32_t>(m.combat_type, 0, 15) << "</CombatType>"
+        << "<Terrain>" << m.terrain << "</Terrain>"
+        << "<TimeOfDay>" << m.time_of_day << "</TimeOfDay>"
+        << "<Weather>" << m.weather << "</Weather>"
+        << "<fileRatingNumberVotes>" << star_votes << "</fileRatingNumberVotes>"
+        << "<fileRatingAverageRating>" << avg_buf << "</fileRatingAverageRating>"
+        << "<Inappropriate>" << inapp_votes << "</Inappropriate>"
+        << "<IsInappropriate>" << m.is_inappropriate << "</IsInappropriate>"
+        << "<fileDownloadCount>" << m.downloads << "</fileDownloadCount>"
+        << "<Plays>" << m.plays << "</Plays>"
+        << "<AvgPlayTime>" << avg_time << "</AvgPlayTime>"
+        << "<TeamAWins>" << m.team_a_wins << "</TeamAWins>"
+        << "<TeamBWins>" << m.team_b_wins << "</TeamBWins>"
+        << "</Mission>";
+    return out.str();
+}
+
+}  // namespace
+
+// ---- SfcoSsl3Session --------------------------------------------------------------------------------------------
+
+SfcoSsl3Session::SfcoSsl3Session(std::vector<std::uint8_t> cert_der, rtcrypto::RsaKey rsa_key)
+    : cert_der_(std::move(cert_der)), rsa_key_(rsa_key) {}
+
+void SfcoSsl3Session::Rc4Stream::init(std::span<const std::uint8_t> key) {
+    for (std::size_t idx = 0; idx < 256; ++idx) s[idx] = static_cast<std::uint8_t>(idx);
+    std::uint8_t jj = 0;
+    for (std::size_t idx = 0; idx < 256; ++idx) {
+        jj = static_cast<std::uint8_t>(jj + s[idx] + key[idx % key.size()]);
+        std::swap(s[idx], s[jj]);
+    }
+    i = 0;
+    j = 0;
+}
+
+void SfcoSsl3Session::Rc4Stream::process(std::span<std::uint8_t> data) {
+    for (auto& byte : data) {
+        i = static_cast<std::uint8_t>(i + 1);
+        j = static_cast<std::uint8_t>(j + s[i]);
+        std::swap(s[i], s[j]);
+        byte ^= s[static_cast<std::uint8_t>(s[i] + s[j])];
+    }
+}
+
+std::vector<std::uint8_t> SfcoSsl3Session::build_test_client_hello(const std::array<std::uint8_t, 32>& client_random,
+                                                                   std::uint16_t cipher_suite) {
+    std::vector<std::uint8_t> body;
+    body.push_back(3);
+    body.push_back(0);
+    body.insert(body.end(), client_random.begin(), client_random.end());
+    body.push_back(0);  // session_id length
+    push_u16_be(body, 2);
+    push_u16_be(body, cipher_suite);
+    body.push_back(1);
+    body.push_back(0);  // null compression
+    const auto hs = make_hs_msg(kHsClientHello, body);
+    std::vector<std::uint8_t> rec;
+    append_plain_record(rec, kSslHandshake, hs);
+    return rec;
+}
+
+rtcrypto::Md5Digest SfcoSsl3Session::compute_record_mac(const std::array<std::uint8_t, 16>& mac_secret,
+                                                        std::uint64_t seq, std::uint8_t content_type,
+                                                        std::span<const std::uint8_t> content) const {
+    std::vector<std::uint8_t> inner;
+    inner.reserve(16 + 48 + 8 + 1 + 2 + content.size());
+    inner.insert(inner.end(), mac_secret.begin(), mac_secret.end());
+    inner.insert(inner.end(), 48, 0x36);
+    for (int k = 7; k >= 0; --k) inner.push_back(static_cast<std::uint8_t>((seq >> (8 * k)) & 0xff));
+    inner.push_back(content_type);
+    push_u16_be(inner, static_cast<std::uint16_t>(content.size()));
+    inner.insert(inner.end(), content.begin(), content.end());
+    const auto inner_md5 = rtcrypto::md5(inner);
+
+    std::vector<std::uint8_t> outer;
+    outer.reserve(16 + 48 + 16);
+    outer.insert(outer.end(), mac_secret.begin(), mac_secret.end());
+    outer.insert(outer.end(), 48, 0x5c);
+    outer.insert(outer.end(), inner_md5.begin(), inner_md5.end());
+    return rtcrypto::md5(outer);
+}
+
+std::array<std::uint8_t, 36> SfcoSsl3Session::compute_finished(bool from_server) const {
+    const std::uint8_t sender[4] = {
+        static_cast<std::uint8_t>(from_server ? 'S' : 'C'),
+        static_cast<std::uint8_t>(from_server ? 'R' : 'L'),
+        static_cast<std::uint8_t>(from_server ? 'V' : 'N'),
+        static_cast<std::uint8_t>(from_server ? 'R' : 'T'),
+    };
+
+    std::vector<std::uint8_t> md5_in1(transcript_.begin(), transcript_.end());
+    md5_in1.insert(md5_in1.end(), std::begin(sender), std::end(sender));
+    md5_in1.insert(md5_in1.end(), master_secret_.begin(), master_secret_.end());
+    md5_in1.insert(md5_in1.end(), 48, 0x36);
+    const auto md5_mid = rtcrypto::md5(md5_in1);
+
+    std::vector<std::uint8_t> md5_in2;
+    md5_in2.reserve(48 + 48 + 16);
+    md5_in2.insert(md5_in2.end(), master_secret_.begin(), master_secret_.end());
+    md5_in2.insert(md5_in2.end(), 48, 0x5c);
+    md5_in2.insert(md5_in2.end(), md5_mid.begin(), md5_mid.end());
+    const auto md5_final = rtcrypto::md5(md5_in2);
+
+    std::vector<std::uint8_t> sha_in1(transcript_.begin(), transcript_.end());
+    sha_in1.insert(sha_in1.end(), std::begin(sender), std::end(sender));
+    sha_in1.insert(sha_in1.end(), master_secret_.begin(), master_secret_.end());
+    sha_in1.insert(sha_in1.end(), 40, 0x36);
+    const auto sha_mid = rtcrypto::sha1(sha_in1);
+
+    std::vector<std::uint8_t> sha_in2;
+    sha_in2.reserve(48 + 40 + 20);
+    sha_in2.insert(sha_in2.end(), master_secret_.begin(), master_secret_.end());
+    sha_in2.insert(sha_in2.end(), 40, 0x5c);
+    sha_in2.insert(sha_in2.end(), sha_mid.begin(), sha_mid.end());
+    const auto sha_final = rtcrypto::sha1(sha_in2);
+
+    std::array<std::uint8_t, 36> out{};
+    std::copy(md5_final.begin(), md5_final.end(), out.begin());
+    std::copy(sha_final.begin(), sha_final.end(), out.begin() + 16);
+    return out;
+}
+
+bool SfcoSsl3Session::derive_keys(std::span<const std::uint8_t, 48> pre_master) {
+    for (int block = 0; block < 3; ++block) {
+        std::vector<std::uint8_t> sha_in(static_cast<std::size_t>(block + 1), static_cast<std::uint8_t>('A' + block));
+        sha_in.insert(sha_in.end(), pre_master.begin(), pre_master.end());
+        sha_in.insert(sha_in.end(), client_random_.begin(), client_random_.end());
+        sha_in.insert(sha_in.end(), server_random_.begin(), server_random_.end());
+        const auto sha_out = rtcrypto::sha1(sha_in);
+
+        std::vector<std::uint8_t> md5_in(pre_master.begin(), pre_master.end());
+        md5_in.insert(md5_in.end(), sha_out.begin(), sha_out.end());
+        const auto md5_out = rtcrypto::md5(md5_in);
+        std::copy(md5_out.begin(), md5_out.end(), master_secret_.begin() + 16 * block);
+    }
+
+    std::array<std::uint8_t, 64> key_block{};
+    for (int block = 0; block < 4; ++block) {
+        std::vector<std::uint8_t> sha_in(static_cast<std::size_t>(block + 1), static_cast<std::uint8_t>('A' + block));
+        sha_in.insert(sha_in.end(), master_secret_.begin(), master_secret_.end());
+        sha_in.insert(sha_in.end(), server_random_.begin(), server_random_.end());
+        sha_in.insert(sha_in.end(), client_random_.begin(), client_random_.end());
+        const auto sha_out = rtcrypto::sha1(sha_in);
+
+        std::vector<std::uint8_t> md5_in(master_secret_.begin(), master_secret_.end());
+        md5_in.insert(md5_in.end(), sha_out.begin(), sha_out.end());
+        const auto md5_out = rtcrypto::md5(md5_in);
+        std::copy(md5_out.begin(), md5_out.end(), key_block.begin() + 16 * block);
+    }
+
+    std::copy_n(key_block.begin(), 16, client_mac_secret_.begin());
+    std::copy_n(key_block.begin() + 16, 16, server_mac_secret_.begin());
+    if (cipher_suite_ == 0x0004) {
+        recv_rc4_.init(std::span<const std::uint8_t>(key_block.data() + 32, 16));
+        send_rc4_.init(std::span<const std::uint8_t>(key_block.data() + 48, 16));
+        return true;
+    }
+    if (cipher_suite_ == 0x0003) {
+        std::vector<std::uint8_t> c_in(key_block.begin() + 32, key_block.begin() + 37);
+        c_in.insert(c_in.end(), client_random_.begin(), client_random_.end());
+        c_in.insert(c_in.end(), server_random_.begin(), server_random_.end());
+        const auto c_key = rtcrypto::md5(c_in);
+
+        std::vector<std::uint8_t> s_in(key_block.begin() + 37, key_block.begin() + 42);
+        s_in.insert(s_in.end(), server_random_.begin(), server_random_.end());
+        s_in.insert(s_in.end(), client_random_.begin(), client_random_.end());
+        const auto s_key = rtcrypto::md5(s_in);
+
+        recv_rc4_.init(c_key);
+        send_rc4_.init(s_key);
+        return true;
+    }
+    return false;
+}
+
+void SfcoSsl3Session::append_encrypted_record(std::vector<std::uint8_t>& out, std::uint8_t content_type,
+                                              std::span<const std::uint8_t> content) {
+    const auto mac = compute_record_mac(server_mac_secret_, send_seq_++, content_type, content);
+    std::vector<std::uint8_t> cipher;
+    cipher.reserve(content.size() + mac.size());
+    cipher.insert(cipher.end(), content.begin(), content.end());
+    cipher.insert(cipher.end(), mac.begin(), mac.end());
+    send_rc4_.process(cipher);
+    append_plain_record(out, content_type, cipher);
+}
+
+bool SfcoSsl3Session::handle_handshake_message(std::uint8_t msg_type, std::span<const std::uint8_t> body,
+                                               std::span<const std::uint8_t> raw_msg, Output& out) {
+    if (msg_type == kHsClientHello) {
+        if (got_client_hello_ || client_cipher_active_ || body.size() < 38 || cert_der_.empty() || !rsa_key_.has_private()) {
+            out.log = "ssl3: invalid ClientHello";
+            return false;
+        }
+        if (body[0] != 3) {
+            out.log = "ssl3: unsupported ClientHello version";
+            return false;
+        }
+        std::copy_n(body.begin() + 2, 32, client_random_.begin());
+        const std::size_t sid_len = body[34];
+        if (35 + sid_len + 2 > body.size()) return false;
+        const std::size_t cs_len = get_u16_be(body, 35 + sid_len);
+        if (cs_len < 2 || (cs_len & 1) != 0 || 37 + sid_len + cs_len + 1 > body.size()) return false;
+        std::uint16_t chosen = 0;
+        for (std::size_t off = 0; off < cs_len; off += 2) {
+            const std::uint16_t cs = get_u16_be(body, 37 + sid_len + off);
+            if (cs == 0x0004) {
+                chosen = 0x0004;
+                break;
+            }
+            if (cs == 0x0003 && chosen == 0) chosen = 0x0003;
+        }
+        if (chosen == 0) {
+            out.log = "ssl3: client did not offer RC4-MD5 (0x0004/0x0003)";
+            return false;
+        }
+        cipher_suite_ = chosen;
+        got_client_hello_ = true;
+        transcript_.insert(transcript_.end(), raw_msg.begin(), raw_msg.end());
+
+        const auto rnd = random_bytes(32);
+        std::copy(rnd.begin(), rnd.end(), server_random_.begin());
+        const auto now_s = static_cast<std::uint32_t>(std::time(nullptr));
+        server_random_[0] = static_cast<std::uint8_t>((now_s >> 24) & 0xff);
+        server_random_[1] = static_cast<std::uint8_t>((now_s >> 16) & 0xff);
+        server_random_[2] = static_cast<std::uint8_t>((now_s >> 8) & 0xff);
+        server_random_[3] = static_cast<std::uint8_t>(now_s & 0xff);
+
+        std::vector<std::uint8_t> sh_body;
+        sh_body.reserve(38);
+        sh_body.push_back(3);
+        sh_body.push_back(0);
+        sh_body.insert(sh_body.end(), server_random_.begin(), server_random_.end());
+        sh_body.push_back(0);  // session_id length
+        push_u16_be(sh_body, cipher_suite_);
+        sh_body.push_back(0);  // compression null
+        const auto sh_msg = make_hs_msg(kHsServerHello, sh_body);
+
+        std::vector<std::uint8_t> cert_body;
+        cert_body.reserve(6 + cert_der_.size());
+        push_u24_be(cert_body, static_cast<std::uint32_t>(3 + cert_der_.size()));
+        push_u24_be(cert_body, static_cast<std::uint32_t>(cert_der_.size()));
+        cert_body.insert(cert_body.end(), cert_der_.begin(), cert_der_.end());
+        const auto cert_msg = make_hs_msg(kHsCertificate, cert_body);
+
+        const auto shd_msg = make_hs_msg(kHsServerHelloDone, {});
+
+        transcript_.insert(transcript_.end(), sh_msg.begin(), sh_msg.end());
+        transcript_.insert(transcript_.end(), cert_msg.begin(), cert_msg.end());
+        transcript_.insert(transcript_.end(), shd_msg.begin(), shd_msg.end());
+
+        std::vector<std::uint8_t> flight;
+        flight.reserve(sh_msg.size() + cert_msg.size() + shd_msg.size());
+        flight.insert(flight.end(), sh_msg.begin(), sh_msg.end());
+        flight.insert(flight.end(), cert_msg.begin(), cert_msg.end());
+        flight.insert(flight.end(), shd_msg.begin(), shd_msg.end());
+        append_plain_record(out.to_client, kSslHandshake, flight);
+        return true;
+    }
+
+    if (msg_type == kHsClientKeyExchange) {
+        if (!got_client_hello_ || got_client_kex_ || client_cipher_active_) return false;
+        std::span<const std::uint8_t> enc = body;
+        if (enc.size() == 66 && get_u16_be(enc, 0) == 64) enc = enc.subspan(2);
+        if (enc.size() != rtcrypto::kBlock) {
+            out.log = "ssl3: unexpected ClientKeyExchange size";
+            return false;
+        }
+        rtcrypto::Block c_le{};
+        for (std::size_t i = 0; i < rtcrypto::kBlock; ++i) c_le[i] = enc[rtcrypto::kBlock - 1 - i];
+        const rtcrypto::Block m_le = rtcrypto::modexp(c_le, rsa_key_.d, rsa_key_.n);
+        std::array<std::uint8_t, 64> m_be{};
+        for (std::size_t i = 0; i < rtcrypto::kBlock; ++i) m_be[i] = m_le[rtcrypto::kBlock - 1 - i];
+
+        if (m_be[0] != 0x00 || m_be[1] != 0x02 || m_be[15] != 0x00) {
+            out.log = "ssl3: PKCS#1 v1.5 decryption failed";
+            return false;
+        }
+        for (std::size_t i = 2; i < 15; ++i) {
+            if (m_be[i] == 0) {
+                out.log = "ssl3: invalid PKCS#1 v1.5 padding";
+                return false;
+            }
+        }
+        std::span<const std::uint8_t, 48> pre_master(m_be.data() + 16, 48);
+        if (pre_master[0] != 3) {
+            out.log = "ssl3: invalid PremasterSecret version";
+            return false;
+        }
+        if (!derive_keys(pre_master)) return false;
+        got_client_kex_ = true;
+        transcript_.insert(transcript_.end(), raw_msg.begin(), raw_msg.end());
+        return true;
+    }
+
+    if (msg_type == kHsFinished) {
+        if (!got_client_kex_ || !client_cipher_active_ || handshake_done_ || body.size() != 36) {
+            out.log = "ssl3: unexpected Finished";
+            return false;
+        }
+        const auto expected = compute_finished(false);
+        if (!equal_digest(body, expected)) {
+            out.log = "ssl3: client Finished digest mismatch";
+            return false;
+        }
+        transcript_.insert(transcript_.end(), raw_msg.begin(), raw_msg.end());
+
+        const std::uint8_t ccs[1] = {1};
+        append_plain_record(out.to_client, kSslChangeCipherSpec, ccs);
+        server_cipher_active_ = true;
+        send_seq_ = 0;
+
+        const auto srv_fin = compute_finished(true);
+        const auto srv_fin_msg = make_hs_msg(kHsFinished, srv_fin);
+        transcript_.insert(transcript_.end(), srv_fin_msg.begin(), srv_fin_msg.end());
+        append_encrypted_record(out.to_client, kSslHandshake, srv_fin_msg);
+        handshake_done_ = true;
+        out.handshake_done = true;
+        return true;
+    }
+
+    out.log = "ssl3: unsupported handshake message " + std::to_string(msg_type);
+    return false;
+}
+
+SfcoSsl3Session::Output SfcoSsl3Session::feed(std::span<const std::uint8_t> wire) {
+    Output out;
+    if (failed_) {
+        out.error = out.closed = true;
+        return out;
+    }
+    recv_buf_.insert(recv_buf_.end(), wire.begin(), wire.end());
+    if (recv_buf_.size() > 131072) {
+        failed_ = out.error = out.closed = true;
+        out.log = "ssl3: receive buffer exceeded";
+        return out;
+    }
+    std::size_t off = 0;
+    while (recv_buf_.size() - off >= 5) {
+        const std::uint8_t ctype = recv_buf_[off];
+        const std::uint8_t maj = recv_buf_[off + 1];
+        const std::uint16_t rlen = get_u16_be(recv_buf_, off + 3);
+        if (maj != 3 || rlen > 18432) {
+            failed_ = out.error = out.closed = true;
+            out.log = "ssl3: invalid record header";
+            break;
+        }
+        if (recv_buf_.size() - off - 5 < rlen) break;
+        std::vector<std::uint8_t> frag(recv_buf_.begin() + static_cast<std::ptrdiff_t>(off + 5),
+                                       recv_buf_.begin() + static_cast<std::ptrdiff_t>(off + 5 + rlen));
+        off += 5 + rlen;
+
+        if (client_cipher_active_) {
+            recv_rc4_.process(frag);
+            if (frag.size() < 16) {
+                failed_ = out.error = out.closed = true;
+                out.log = "ssl3: encrypted record shorter than MAC";
+                break;
+            }
+            const std::size_t content_len = frag.size() - 16;
+            const auto expected_mac = compute_record_mac(
+                client_mac_secret_, recv_seq_++, ctype, std::span<const std::uint8_t>(frag.data(), content_len));
+            if (!equal_digest(std::span<const std::uint8_t>(frag.data() + content_len, 16), expected_mac)) {
+                failed_ = out.error = out.closed = true;
+                out.log = "ssl3: record MAC mismatch";
+                break;
+            }
+            frag.resize(content_len);
+        }
+
+        if (ctype == kSslChangeCipherSpec) {
+            if (!got_client_kex_ || client_cipher_active_ || !hs_buf_.empty() || frag.size() != 1 || frag[0] != 1) {
+                failed_ = out.error = out.closed = true;
+                out.log = "ssl3: invalid ChangeCipherSpec";
+                break;
+            }
+            client_cipher_active_ = true;
+            recv_seq_ = 0;
+        } else if (ctype == kSslHandshake) {
+            hs_buf_.insert(hs_buf_.end(), frag.begin(), frag.end());
+            while (hs_buf_.size() >= 4) {
+                const std::uint8_t htype = hs_buf_[0];
+                const std::uint32_t hlen = get_u24_be(hs_buf_, 1);
+                if (hlen > 32768) {
+                    failed_ = out.error = out.closed = true;
+                    break;
+                }
+                if (hs_buf_.size() < 4 + hlen) break;
+                std::vector<std::uint8_t> raw_msg(hs_buf_.begin(),
+                                                  hs_buf_.begin() + static_cast<std::ptrdiff_t>(4 + hlen));
+                hs_buf_.erase(hs_buf_.begin(), hs_buf_.begin() + static_cast<std::ptrdiff_t>(4 + hlen));
+                if (!handle_handshake_message(
+                        htype, std::span<const std::uint8_t>(raw_msg.data() + 4, hlen), raw_msg, out)) {
+                    failed_ = out.error = out.closed = true;
+                    break;
+                }
+            }
+            if (failed_) break;
+        } else if (ctype == kSslAppData) {
+            if (!handshake_done_ || !client_cipher_active_) {
+                failed_ = out.error = out.closed = true;
+                out.log = "ssl3: application data before Finished";
+                break;
+            }
+            out.app_plain.insert(out.app_plain.end(), frag.begin(), frag.end());
+        } else if (ctype == kSslAlert) {
+            out.closed = true;
+            if (frag.size() != 2 || frag[1] != 0) {
+                failed_ = out.error = true;
+            }
+            break;
+        } else {
+            failed_ = out.error = out.closed = true;
+            out.log = "ssl3: unknown content type";
+            break;
+        }
+    }
+    recv_buf_.erase(recv_buf_.begin(), recv_buf_.begin() + static_cast<std::ptrdiff_t>(off));
+    return out;
+}
+
+std::vector<std::uint8_t> SfcoSsl3Session::send_app_and_close(std::span<const std::uint8_t> plain) {
+    std::vector<std::uint8_t> out;
+    if (!handshake_done_ || !server_cipher_active_) return out;
+    std::size_t off = 0;
+    while (off < plain.size()) {
+        const std::size_t chunk = std::min<std::size_t>(14336, plain.size() - off);
+        append_encrypted_record(out, kSslAppData, plain.subspan(off, chunk));
+        off += chunk;
+    }
+    const std::uint8_t close_notify[2] = {1, 0};
+    append_encrypted_record(out, kSslAlert, close_notify);
+    return out;
+}
+
+// ---- SfcoHttpReader & SfcoHttpReply -----------------------------------------------------------------------------
+
+bool SfcoHttpReader::parse_header(std::string_view header_text) {
+    const std::size_t line_end = header_text.find("\r\n");
+    if (line_end == std::string_view::npos) return false;
+    const std::string_view req_line = header_text.substr(0, line_end);
+    const std::size_t first_sp = req_line.find(' ');
+    const std::size_t last_sp = req_line.rfind(' ');
+    if (first_sp == std::string_view::npos || last_sp == std::string_view::npos || last_sp <= first_sp + 1) {
+        return false;
+    }
+    const std::string_view ver = req_line.substr(last_sp + 1);
+    if (ver != "HTTP/1.0" && ver != "HTTP/1.1") {
+        error_status_ = 505;
+        return false;
+    }
+    req_.method = std::string(req_line.substr(0, first_sp));
+    if (req_.method != "GET" && req_.method != "POST") {
+        error_status_ = 405;
+        return false;
+    }
+    const std::string_view target = req_line.substr(first_sp + 1, last_sp - first_sp - 1);
+    if (target.empty() || target[0] != '/') return false;
+    const std::size_t qpos = target.find('?');
+    req_.path = std::string(target.substr(0, qpos));
+    req_.query = (qpos == std::string_view::npos) ? std::string{} : std::string(target.substr(qpos + 1));
+
+    std::size_t pos = line_end + 2;
+    bool seen_cl = false;
+    while (pos < header_text.size()) {
+        const std::size_t next = header_text.find("\r\n", pos);
+        const std::string_view line =
+            header_text.substr(pos, next == std::string_view::npos ? std::string_view::npos : next - pos);
+        if (!line.empty()) {
+            const std::size_t colon = line.find(':');
+            if (colon == std::string_view::npos) return false;
+            std::string name(line.substr(0, colon));
+            for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            std::string_view val = line.substr(colon + 1);
+            while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+            if (name == "content-length") {
+                if (seen_cl) return false;
+                seen_cl = true;
+                std::size_t cl = 0;
+                auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), cl);
+                if (ec != std::errc{} || ptr != val.data() + val.size()) return false;
+                if (cl > kMaxBodyBytes) {
+                    error_status_ = 413;
+                    return false;
+                }
+                content_length_ = cl;
+            } else if (name == "cookie") {
+                req_.cookie = std::string(val);
+            } else if (name == "transfer-encoding") {
+                error_status_ = 501;
+                return false;
+            }
+        }
+        if (next == std::string_view::npos) break;
+        pos = next + 2;
+    }
+    return true;
+}
+
+SfcoHttpReader::State SfcoHttpReader::feed(std::span<const std::uint8_t> bytes) {
+    if (state_ != State::Incomplete) return state_;
+    buf_.insert(buf_.end(), bytes.begin(), bytes.end());
+    if (!header_parsed_) {
+        const std::string_view view(reinterpret_cast<const char*>(buf_.data()), buf_.size());
+        const std::size_t sep = view.find("\r\n\r\n");
+        if (sep == std::string_view::npos) {
+            if (buf_.size() > kMaxHeaderBytes) {
+                error_status_ = 431;
+                return state_ = State::Error;
+            }
+            return State::Incomplete;
+        }
+        if (sep > kMaxHeaderBytes || !parse_header(view.substr(0, sep))) {
+            return state_ = State::Error;
+        }
+        buf_.erase(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(sep + 4));
+        header_parsed_ = true;
+    }
+    if (buf_.size() > content_length_ && buf_.size() > kMaxBodyBytes) {
+        error_status_ = 413;
+        return state_ = State::Error;
+    }
+    if (buf_.size() < content_length_) return State::Incomplete;
+    req_.body.assign(buf_.begin(), buf_.begin() + static_cast<std::ptrdiff_t>(content_length_));
+    return state_ = State::Complete;
+}
+
+std::vector<std::uint8_t> SfcoHttpReply::serialize() const {
+    const char* reason = "OK";
+    if (status == 400) reason = "Bad Request";
+    else if (status == 404) reason = "Not Found";
+    else if (status == 405) reason = "Method Not Allowed";
+    else if (status == 413) reason = "Payload Too Large";
+    else if (status == 431) reason = "Request Header Fields Too Large";
+    else if (status == 501) reason = "Not Implemented";
+    else if (status == 505) reason = "HTTP Version Not Supported";
+
+    std::ostringstream head;
+    head << "HTTP/1.0 " << status << ' ' << reason << "\r\n"
+         << "Content-Type: " << content_type << "\r\n"
+         << "Content-Length: " << body.size() << "\r\n"
+         << "Connection: close\r\n";
+    if (!set_cookie.empty()) head << "Set-Cookie: " << set_cookie << "\r\n";
+    head << "\r\n";
+    const std::string hstr = head.str();
+    std::vector<std::uint8_t> out;
+    out.reserve(hstr.size() + body.size());
+    out.insert(out.end(), hstr.begin(), hstr.end());
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+SfcoHttpReply SfcoHttpReply::text(int status, std::string content_type, std::string_view body_text,
+                                  std::string set_cookie) {
+    SfcoHttpReply r;
+    r.status = status;
+    r.content_type = std::move(content_type);
+    r.set_cookie = std::move(set_cookie);
+    r.body.assign(body_text.begin(), body_text.end());
+    return r;
+}
+
+// ---- SfcoMissionStore -------------------------------------------------------------------------------------------
+
+int SfcoMissionStore::Mission::star_vote_count() const {
+    int n = 0;
+    for (const auto& [acct, r] : votes) {
+        (void)acct;
+        if (r >= 1 && r <= 5) ++n;
+    }
+    return n;
+}
+
+double SfcoMissionStore::Mission::average_rating() const {
+    int n = 0, sum = 0;
+    for (const auto& [acct, r] : votes) {
+        (void)acct;
+        if (r >= 1 && r <= 5) {
+            ++n;
+            sum += r;
+        }
+    }
+    return n > 0 ? static_cast<double>(sum) / static_cast<double>(n) : 0.0;
+}
+
+int SfcoMissionStore::Mission::inappropriate_report_count() const {
+    int n = 0;
+    for (const auto& [acct, r] : votes) {
+        (void)acct;
+        if (r == -2) ++n;
+    }
+    return n;
+}
+
+std::string SfcoMissionStore::encode_base64(std::span<const std::uint8_t> bytes) {
+    static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((bytes.size() + 2) / 3) * 4);
+    for (std::size_t i = 0; i < bytes.size(); i += 3) {
+        const std::uint32_t b0 = bytes[i];
+        const std::uint32_t b1 = (i + 1 < bytes.size()) ? bytes[i + 1] : 0;
+        const std::uint32_t b2 = (i + 2 < bytes.size()) ? bytes[i + 2] : 0;
+        const std::uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kTab[(triple >> 18) & 0x3f]);
+        out.push_back(kTab[(triple >> 12) & 0x3f]);
+        out.push_back((i + 1 < bytes.size()) ? kTab[(triple >> 6) & 0x3f] : '=');
+        out.push_back((i + 2 < bytes.size()) ? kTab[triple & 0x3f] : '=');
+    }
+    return out;
+}
+
+std::optional<std::vector<std::uint8_t>> SfcoMissionStore::decode_base64(std::string_view text) {
+    return omega::online::decode_base64(text);
+}
+
+void SfcoMissionStore::load() {
+    if (file_.empty() || !std::filesystem::exists(file_)) return;
+    std::ifstream in(file_, std::ios::binary);
+    if (!in) return;
+    std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (data.size() < 16 || std::memcmp(data.data(), "SFCM", 4) != 0) return;
+    ExtReader r(std::span<const std::uint8_t>(data).subspan(4));
+    const std::uint32_t ver = r.u32();
+    if (ver != 1 && ver != 2) return;
+    next_id_ = static_cast<std::int32_t>(r.u32());
+    const std::uint32_t mcount = r.u32();
+    missions_.clear();
+    for (std::uint32_t i = 0; i < mcount && r.ok(); ++i) {
+        Mission m;
+        m.id = static_cast<std::int32_t>(r.u32());
+        m.owner_account = r.u32();
+        m.hash = r.str();
+        m.name = r.str();
+        m.author = r.str();
+        m.theme = static_cast<std::int32_t>(r.u32());
+        m.combat_type = static_cast<std::int32_t>(r.u32());
+        m.terrain = static_cast<std::int32_t>(r.u32());
+        m.time_of_day = static_cast<std::int32_t>(r.u32());
+        m.weather = static_cast<std::int32_t>(r.u32());
+        m.is_inappropriate = static_cast<std::int32_t>(r.u32());
+        if (ver >= 2) m.hidden = (r.u8() != 0);
+        m.downloads = static_cast<std::int32_t>(r.u32());
+        m.plays = static_cast<std::int32_t>(r.u32());
+        m.total_play_minutes = static_cast<std::int32_t>(r.u32());
+        m.team_a_wins = static_cast<std::int32_t>(r.u32());
+        m.team_b_wins = static_cast<std::int32_t>(r.u32());
+        const std::uint32_t vcount = r.u32();
+        for (std::uint32_t k = 0; k < vcount && r.ok(); ++k) {
+            const std::uint32_t acct = r.u32();
+            const auto rating = static_cast<std::int32_t>(r.u32());
+            m.votes[acct] = rating;
+        }
+        const std::uint32_t raw_len = r.u32();
+        if (raw_len > kMaxMissionBytes) return;
+        m.raw_data.resize(raw_len);
+        for (std::uint32_t b = 0; b < raw_len && r.ok(); ++b) m.raw_data[b] = r.u8();
+        if (r.ok() && m.id > 0) {
+            next_id_ = std::max(next_id_, m.id + 1);
+            missions_[m.id] = std::move(m);
+        }
+    }
+    const std::uint32_t lcount = r.u32();
+    lists_.clear();
+    for (std::uint32_t i = 0; i < lcount && r.ok(); ++i) {
+        const std::uint32_t acct = r.u32();
+        const auto ltype = static_cast<std::int32_t>(r.u32());
+        const std::uint32_t icount = r.u32();
+        std::vector<std::int32_t> items;
+        for (std::uint32_t k = 0; k < icount && r.ok(); ++k) {
+            items.push_back(static_cast<std::int32_t>(r.u32()));
+        }
+        if (r.ok()) lists_[{acct, ltype}] = std::move(items);
+    }
+}
+
+void SfcoMissionStore::save() const {
+    if (file_.empty()) return;
+    ExtWriter w;
+    w.u32(2);
+    w.u32(static_cast<std::uint32_t>(next_id_));
+    w.u32(static_cast<std::uint32_t>(missions_.size()));
+    for (const auto& [id, m] : missions_) {
+        (void)id;
+        w.u32(static_cast<std::uint32_t>(m.id));
+        w.u32(m.owner_account);
+        w.str(m.hash);
+        w.str(m.name);
+        w.str(m.author);
+        w.u32(static_cast<std::uint32_t>(m.theme));
+        w.u32(static_cast<std::uint32_t>(m.combat_type));
+        w.u32(static_cast<std::uint32_t>(m.terrain));
+        w.u32(static_cast<std::uint32_t>(m.time_of_day));
+        w.u32(static_cast<std::uint32_t>(m.weather));
+        w.u32(static_cast<std::uint32_t>(m.is_inappropriate));
+        w.u8(m.hidden ? 1 : 0);
+        w.u32(static_cast<std::uint32_t>(m.downloads));
+        w.u32(static_cast<std::uint32_t>(m.plays));
+        w.u32(static_cast<std::uint32_t>(m.total_play_minutes));
+        w.u32(static_cast<std::uint32_t>(m.team_a_wins));
+        w.u32(static_cast<std::uint32_t>(m.team_b_wins));
+        w.u32(static_cast<std::uint32_t>(m.votes.size()));
+        for (const auto& [acct, rating] : m.votes) {
+            w.u32(acct);
+            w.u32(static_cast<std::uint32_t>(rating));
+        }
+        w.u32(static_cast<std::uint32_t>(m.raw_data.size()));
+        for (std::uint8_t b : m.raw_data) w.u8(b);
+    }
+    w.u32(static_cast<std::uint32_t>(lists_.size()));
+    for (const auto& [key, items] : lists_) {
+        w.u32(key.first);
+        w.u32(static_cast<std::uint32_t>(key.second));
+        w.u32(static_cast<std::uint32_t>(items.size()));
+        for (std::int32_t mid : items) w.u32(static_cast<std::uint32_t>(mid));
+    }
+    std::string blob = "SFCM";
+    blob.append(reinterpret_cast<const char*>(w.bytes().data()), w.bytes().size());
+    write_file_atomic(file_, blob);
+}
+
+const SfcoMissionStore::Mission* SfcoMissionStore::find_by_id(std::int32_t id) const {
+    const auto it = missions_.find(id);
+    return it == missions_.end() ? nullptr : &it->second;
+}
+
+const SfcoMissionStore::Mission* SfcoMissionStore::find_visible_by_id(std::int32_t id) const {
+    const Mission* m = find_by_id(id);
+    return (m && !m->hidden) ? m : nullptr;
+}
+
+const SfcoMissionStore::Mission* SfcoMissionStore::find_by_hash(std::string_view hash) const {
+    if (hash.empty()) return nullptr;
+    for (const auto& [id, m] : missions_) {
+        (void)id;
+        if (m.hash == hash) return &m;
+    }
+    return nullptr;
+}
+
+std::int32_t SfcoMissionStore::reserve_or_update_submit(std::uint32_t account_id, std::string name,
+                                                        std::int32_t theme, std::int32_t combat_type,
+                                                        std::string author, std::int32_t terrain, std::string hash) {
+    if (const auto* existing = find_by_hash(hash)) return existing->id;
+    Mission m;
+    m.id = next_id_++;
+    m.owner_account = account_id;
+    m.name = std::move(name);
+    m.theme = theme;
+    m.combat_type = combat_type;
+    m.author = std::move(author);
+    m.terrain = terrain;
+    m.hash = std::move(hash);
+    missions_[m.id] = std::move(m);
+    save();
+    return next_id_ - 1;
+}
+
+bool SfcoMissionStore::store_upload_bytes(std::int32_t id, std::span<const std::uint8_t> bytes) {
+    const auto it = missions_.find(id);
+    if (it == missions_.end() || bytes.size() < 12 || bytes.size() > kMaxMissionBytes) return false;
+    it->second.raw_data.assign(bytes.begin(), bytes.end());
+    save();
+    return true;
+}
+
+bool SfcoMissionStore::init_metadata(std::int32_t id, std::uint32_t account_id, std::string name, std::int32_t theme,
+                                     std::int32_t combat_type, std::string author, std::int32_t terrain,
+                                     std::string hash, std::int32_t time_of_day, std::int32_t weather) {
+    const auto it = missions_.find(id);
+    if (it == missions_.end()) return false;
+    Mission& m = it->second;
+    if (account_id != 0 && m.owner_account == 0) m.owner_account = account_id;
+    if (!name.empty()) m.name = std::move(name);
+    m.theme = theme;
+    m.combat_type = combat_type;
+    if (!author.empty()) m.author = std::move(author);
+    m.terrain = terrain;
+    if (!hash.empty()) m.hash = std::move(hash);
+    m.time_of_day = time_of_day;
+    m.weather = weather;
+    save();
+    return true;
+}
+
+const SfcoMissionStore::Mission* SfcoMissionStore::increment_download(std::int32_t id) {
+    const auto it = missions_.find(id);
+    if (it == missions_.end() || it->second.hidden || it->second.raw_data.empty()) return nullptr;
+    ++it->second.downloads;
+    save();
+    return &it->second;
+}
+
+void SfcoMissionStore::list_add(std::uint32_t account_id, std::int32_t list_type, std::int32_t mission_id) {
+    if (!missions_.contains(mission_id)) return;
+    auto& vec = lists_[{account_id, list_type}];
+    std::erase(vec, mission_id);
+    vec.insert(vec.begin(), mission_id);
+    const std::size_t cap = (list_type == 0) ? 50 : (list_type == 1 ? 100 : 25);
+    if (vec.size() > cap) vec.resize(cap);
+    save();
+}
+
+void SfcoMissionStore::list_remove(std::uint32_t account_id, std::int32_t list_type, std::int32_t mission_id) {
+    const auto it = lists_.find({account_id, list_type});
+    if (it == lists_.end()) return;
+    std::erase(it->second, mission_id);
+    if (it->second.empty()) lists_.erase(it);
+    save();
+}
+
+std::vector<const SfcoMissionStore::Mission*> SfcoMissionStore::get_list(std::uint32_t account_id,
+                                                                         std::int32_t list_type) const {
+    std::vector<const Mission*> out;
+    const auto it = lists_.find({account_id, list_type});
+    if (it == lists_.end()) return out;
+    for (std::int32_t mid : it->second) {
+        if (const Mission* m = find_visible_by_id(mid)) out.push_back(m);
+    }
+    return out;
+}
+
+std::vector<const SfcoMissionStore::Mission*> SfcoMissionStore::get_popular(std::size_t max_count) const {
+    std::vector<const Mission*> all;
+    all.reserve(missions_.size());
+    for (const auto& [id, m] : missions_) {
+        (void)id;
+        if (!m.hidden && !m.raw_data.empty()) all.push_back(&m);
+    }
+    std::sort(all.begin(), all.end(), [](const Mission* a, const Mission* b) {
+        if (a->downloads != b->downloads) return a->downloads > b->downloads;
+        if (a->plays != b->plays) return a->plays > b->plays;
+        return a->id > b->id;
+    });
+    if (all.size() > max_count) all.resize(max_count);
+    return all;
+}
+
+std::int32_t SfcoMissionStore::get_vote(std::uint32_t account_id, std::int32_t mission_id) const {
+    const Mission* m = find_by_id(mission_id);
+    if (!m) return -1;
+    const auto it = m->votes.find(account_id);
+    return it == m->votes.end() ? -1 : it->second;
+}
+
+void SfcoMissionStore::cast_vote(std::uint32_t account_id, std::int32_t mission_id, std::int32_t rating) {
+    const auto it = missions_.find(mission_id);
+    if (it == missions_.end() || account_id == 0) return;
+    if (rating == -1 || rating == -3) it->second.votes.erase(account_id);
+    else if (rating == -2 || (rating >= 1 && rating <= 5)) it->second.votes[account_id] = rating;
+    save();
+}
+
+void SfcoMissionStore::record_match_stats(std::int32_t mission_id, std::int32_t play_minutes,
+                                          std::int32_t winning_team) {
+    const auto it = missions_.find(mission_id);
+    if (it == missions_.end()) return;
+    ++it->second.plays;
+    it->second.total_play_minutes += std::max<std::int32_t>(0, play_minutes);
+    if (winning_team == 1) ++it->second.team_a_wins;
+    else if (winning_team == 2) ++it->second.team_b_wins;
+    save();
+}
+
+std::vector<const SfcoMissionStore::Mission*> SfcoMissionStore::all_missions() const {
+    std::vector<const Mission*> out;
+    out.reserve(missions_.size());
+    for (const auto& [id, m] : missions_) {
+        (void)id;
+        out.push_back(&m);
+    }
+    return out;
+}
+
+bool SfcoMissionStore::in_list(std::uint32_t account_id, std::int32_t list_type, std::int32_t mission_id) const {
+    const auto it = lists_.find({account_id, list_type});
+    if (it == lists_.end()) return false;
+    return std::find(it->second.begin(), it->second.end(), mission_id) != it->second.end();
+}
+
+bool SfcoMissionStore::set_hidden(std::int32_t id, bool hidden) {
+    const auto it = missions_.find(id);
+    if (it == missions_.end()) return false;
+    it->second.hidden = hidden;
+    save();
+    return true;
+}
+
+bool SfcoMissionStore::set_inappropriate(std::int32_t id, bool inappropriate) {
+    const auto it = missions_.find(id);
+    if (it == missions_.end()) return false;
+    it->second.is_inappropriate = inappropriate ? 1 : 0;
+    save();
+    return true;
+}
+
+bool SfcoMissionStore::set_featured(std::int32_t id, bool featured) {
+    if (!missions_.contains(id)) return false;
+    if (featured) list_add(10, 3, id);
+    else list_remove(10, 3, id);
+    return true;
+}
+
+bool SfcoMissionStore::erase_mission(std::int32_t id) {
+    if (missions_.erase(id) == 0) return false;
+    for (auto it = lists_.begin(); it != lists_.end();) {
+        std::erase(it->second, id);
+        if (it->second.empty()) it = lists_.erase(it);
+        else ++it;
+    }
+    save();
+    return true;
+}
+
+namespace {
+
+void write_mission_export_object(JsonWriter& w, const SfcoMissionStore& store, const SfcoMissionStore::Mission& m) {
+    w.begin_object()
+        .key("id").num(m.id)
+        .key("name").str(m.name)
+        .key("author").str((m.owner_account == 10 && m.author.empty()) ? "SCE" : m.author)
+        .key("owner_account").num(m.owner_account)
+        .key("hash").str(m.hash)
+        .key("theme").num(m.theme)
+        .key("combat_type").num(m.combat_type)
+        .key("terrain").num(m.terrain)
+        .key("time_of_day").num(m.time_of_day)
+        .key("weather").num(m.weather)
+        .key("is_inappropriate").num(m.is_inappropriate)
+        .key("hidden").boolean(m.hidden)
+        .key("featured").boolean(store.is_featured(m.id))
+        .key("newest").boolean(store.is_newest(m.id))
+        .key("downloads").num(m.downloads)
+        .key("plays").num(m.plays)
+        .key("total_play_minutes").num(m.total_play_minutes)
+        .key("team_a_wins").num(m.team_a_wins)
+        .key("team_b_wins").num(m.team_b_wins)
+        .key("star_votes").num(m.star_vote_count())
+        .key("average_rating").real(m.average_rating())
+        .key("inappropriate_reports").num(m.inappropriate_report_count())
+        .key("raw_size").num(m.raw_data.size())
+        .key("raw_base64").str(SfcoMissionStore::encode_base64(m.raw_data))
+        .end_object();
+}
+
+}  // namespace
+
+std::optional<std::string> SfcoMissionStore::export_json(std::optional<std::int32_t> id) const {
+    JsonWriter w;
+    if (id) {
+        const Mission* m = find_by_id(*id);
+        if (!m) return std::nullopt;
+        w.begin_object().key("format").str("openmedius.sfco.mission.v1").key("mission");
+        write_mission_export_object(w, *this, *m);
+        w.end_object();
+        return w.text();
+    }
+    w.begin_object().key("format").str("openmedius.sfco.missions.v1").key("missions").begin_array();
+    for (const auto& [mid, m] : missions_) {
+        (void)mid;
+        write_mission_export_object(w, *this, m);
+    }
+    w.end_array().end_object();
+    return w.text();
+}
+
+std::int32_t SfcoMissionStore::import_mission(ImportSpec spec, std::string* error) {
+    if (spec.raw_data.size() < 12 || spec.raw_data.size() > kMaxMissionBytes) {
+        if (error) *error = "mission binary must be between 12 and 98304 bytes";
+        return -1;
+    }
+    if (spec.name.empty()) spec.name = "Mission";
+    if (spec.name.size() > 31) spec.name.resize(31);
+    if (spec.owner_account == 10 && spec.author.empty()) spec.author = "SCE";
+    if (spec.author.size() > 15) spec.author.resize(15);
+    if (spec.hash.empty()) {
+        spec.hash = to_hex(rtcrypto::md5(spec.raw_data));
+    } else if (spec.hash.size() > 32) {
+        spec.hash.resize(32);
+    }
+
+    std::int32_t id = 0;
+    if (const Mission* existing = find_by_hash(spec.hash)) {
+        id = existing->id;
+    } else {
+        id = next_id_++;
+    }
+    Mission& m = missions_[id];
+    m.id = id;
+    m.owner_account = spec.owner_account;
+    m.name = std::move(spec.name);
+    m.author = std::move(spec.author);
+    m.hash = std::move(spec.hash);
+    m.theme = spec.theme;
+    m.combat_type = std::clamp<std::int32_t>(spec.combat_type, 0, 15);
+    m.terrain = spec.terrain;
+    m.time_of_day = spec.time_of_day;
+    m.weather = spec.weather;
+    m.is_inappropriate = spec.is_inappropriate ? 1 : 0;
+    m.hidden = spec.hidden;
+    m.raw_data = std::move(spec.raw_data);
+
+    if (m.owner_account != 0) list_add(m.owner_account, 2, id);
+    if (spec.newest) list_add(12, 2, id);
+    if (spec.featured || m.owner_account == 10) list_add(10, 3, id);
+    save();
+    return id;
+}
+
+std::vector<std::int32_t> SfcoMissionStore::import_json(std::string_view json_text,
+                                                        std::optional<std::uint32_t> override_owner,
+                                                        std::optional<bool> override_featured,
+                                                        std::string* error) {
+    std::vector<std::int32_t> imported;
+    web_uya::JsonReader::Value root;
+    try {
+        root = web_uya::JsonReader(json_text).parse();
+    } catch (const std::exception&) {
+        if (error) *error = "invalid JSON mission bundle";
+        return imported;
+    }
+    auto parse_i32 = [](const std::map<std::string, web_uya::JsonReader::Value>& obj, const char* k,
+                        std::int32_t def = 0) -> std::int32_t {
+        const auto it = obj.find(k);
+        if (it == obj.end()) return def;
+        const std::string_view src = it->second.text.empty() ? it->second.raw : std::string_view(it->second.text);
+        if (src.empty()) return def;
+        std::int32_t v = def;
+        auto [ptr, ec] = std::from_chars(src.data(), src.data() + src.size(), v);
+        return (ec == std::errc{} && ptr == src.data() + src.size()) ? v : def;
+    };
+    auto parse_bool = [](const std::map<std::string, web_uya::JsonReader::Value>& obj, const char* k,
+                         bool def = false) -> bool {
+        const auto it = obj.find(k);
+        if (it == obj.end()) return def;
+        const std::string_view src = it->second.text.empty() ? it->second.raw : std::string_view(it->second.text);
+        if (src == "true" || src == "1") return true;
+        if (src == "false" || src == "0") return false;
+        return def;
+    };
+    auto parse_one = [&](const std::map<std::string, web_uya::JsonReader::Value>& obj) -> bool {
+        const auto raw_it = obj.find("raw_base64");
+        if (raw_it == obj.end() || raw_it->second.text.empty()) {
+            if (error) *error = "mission JSON is missing raw_base64";
+            return false;
+        }
+        const auto decoded = decode_base64(raw_it->second.text);
+        if (!decoded) {
+            if (error) *error = "mission raw_base64 is not valid base64";
+            return false;
+        }
+        ImportSpec spec;
+        spec.raw_data = std::move(*decoded);
+        spec.owner_account = override_owner.value_or(
+            static_cast<std::uint32_t>(std::max<std::int32_t>(0, parse_i32(obj, "owner_account", 10))));
+        if (const auto it = obj.find("name"); it != obj.end()) spec.name = it->second.text;
+        if (const auto it = obj.find("author"); it != obj.end()) spec.author = it->second.text;
+        if (const auto it = obj.find("hash"); it != obj.end()) spec.hash = it->second.text;
+        spec.theme = parse_i32(obj, "theme", 0);
+        spec.combat_type = parse_i32(obj, "combat_type", 0);
+        spec.terrain = parse_i32(obj, "terrain", 0);
+        spec.time_of_day = parse_i32(obj, "time_of_day", 0);
+        spec.weather = parse_i32(obj, "weather", 0);
+        spec.is_inappropriate = parse_i32(obj, "is_inappropriate", 0);
+        spec.hidden = parse_bool(obj, "hidden", false);
+        spec.featured = override_featured.value_or(parse_bool(obj, "featured", spec.owner_account == 10));
+        spec.newest = parse_bool(obj, "newest", true);
+        const std::int32_t mid = import_mission(std::move(spec), error);
+        if (mid <= 0) return false;
+        imported.push_back(mid);
+        return true;
+    };
+
+    if (const auto arr_it = root.object.find("missions"); arr_it != root.object.end()) {
+        if (arr_it->second.array.empty()) {
+            if (error) *error = "missions array is empty";
+            return {};
+        }
+        for (const auto& item : arr_it->second.array) {
+            if (!parse_one(item.object)) return {};
+        }
+        return imported;
+    }
+    if (const auto one_it = root.object.find("mission"); one_it != root.object.end()) {
+        if (!parse_one(one_it->second.object)) return {};
+        return imported;
+    }
+    if (!root.object.empty()) {
+        if (!parse_one(root.object)) return {};
+        return imported;
+    }
+    if (error) *error = "unrecognized mission JSON structure";
+    return {};
+}
+
+// ---- SfcoSvoServer ----------------------------------------------------------------------------------------------
+
+SfcoSvoServer::SfcoSvoServer(std::string public_ip, std::uint32_t bind_ip, std::uint16_t http_port,
+                             std::uint16_t https_port, std::optional<rtcrypto::SfcoCertKey> tls_identity,
+                             std::filesystem::path missions_file, LogFn log)
+    : public_ip_(std::move(public_ip)),
+      bind_ip_(bind_ip),
+      http_port_(http_port),
+      https_port_(https_port),
+      tls_identity_(std::move(tls_identity)),
+      local_missions_(std::move(missions_file)),
+      log_(std::move(log)) {
+    local_missions_.load();
+}
+
+bool SfcoSvoServer::start(std::string* error) {
+    if (!http_tcp_.listen(bind_ip_, http_port_, error)) return false;
+    http_port_ = http_tcp_.port();
+
+    if (https_port_ > 0 && tls_identity_ && !tls_identity_->cert.empty() && tls_identity_->key.has_private()) {
+        std::string tls_err;
+        if (https_tcp_.listen(bind_ip_, https_port_, &tls_err)) {
+            https_port_ = https_tcp_.port();
+            https_open_ = true;
+        } else if (https_tcp_.listen(bind_ip_, 0, &tls_err)) {
+            https_port_ = https_tcp_.port();
+            https_open_ = true;
+        } else {
+            log("Combat Ops SVO SSL 3.0 listener failed (" + tls_err + "); falling back to SVO_STATE lobby bypass");
+        }
+    }
+
+    http_events_.connected = [this](std::uint32_t id, std::uint32_t ip) {
+        if (http_conns_.size() >= 64) return http_tcp_.close(id);
+        http_conns_.emplace(id, HttpConn{ip, {}, Clock::now()});
+    };
+    http_events_.raw = [this](std::uint32_t id, std::span<const std::uint8_t> bytes) {
+        const auto it = http_conns_.find(id);
+        if (it == http_conns_.end()) return;
+        const auto st = it->second.reader.feed(bytes);
+        if (st == SfcoHttpReader::State::Incomplete) return;
+        SfcoHttpReply reply;
+        if (st == SfcoHttpReader::State::Error) {
+            reply = SfcoHttpReply::text(it->second.reader.error_status(), "text/xml", "<XML/>");
+        } else {
+            reply = handle_request(it->second.reader.request(), it->second.peer_ip, false);
+        }
+        http_tcp_.send(id, reply.serialize());
+        http_conns_.erase(it);
+        http_tcp_.close(id);
+    };
+    http_events_.disconnected = [this](std::uint32_t id) { http_conns_.erase(id); };
+
+    https_events_.connected = [this](std::uint32_t id, std::uint32_t ip) {
+        if (!https_open_ || !tls_identity_ || https_conns_.size() >= 64) return https_tcp_.close(id);
+        https_conns_.emplace(
+            id, HttpsConn{ip, SfcoSsl3Session(tls_identity_->cert, tls_identity_->key), {}, Clock::now()});
+    };
+    https_events_.raw = [this](std::uint32_t id, std::span<const std::uint8_t> bytes) {
+        const auto it = https_conns_.find(id);
+        if (it == https_conns_.end()) return;
+        auto ssl_out = it->second.ssl.feed(bytes);
+        if (!ssl_out.log.empty()) log("Combat Ops SVO: " + ssl_out.log);
+        if (!ssl_out.to_client.empty()) https_tcp_.send(id, std::move(ssl_out.to_client));
+        if (ssl_out.error) {
+            https_conns_.erase(it);
+            https_tcp_.close(id);
+            return;
+        }
+        if (!ssl_out.app_plain.empty()) {
+            const auto st = it->second.reader.feed(ssl_out.app_plain);
+            if (st != SfcoHttpReader::State::Incomplete) {
+                SfcoHttpReply reply =
+                    (st == SfcoHttpReader::State::Error)
+                        ? SfcoHttpReply::text(it->second.reader.error_status(), "text/xml", "<XML/>")
+                        : handle_request(it->second.reader.request(), it->second.peer_ip, true);
+                auto enc = it->second.ssl.send_app_and_close(reply.serialize());
+                if (!enc.empty()) https_tcp_.send(id, std::move(enc));
+                https_conns_.erase(it);
+                https_tcp_.close(id);
+                return;
+            }
+        }
+        if (ssl_out.closed) {
+            https_conns_.erase(it);
+            https_tcp_.close(id);
+        }
+    };
+    https_events_.disconnected = [this](std::uint32_t id) { https_conns_.erase(id); };
+    return true;
+}
+
+void SfcoSvoServer::poll(int timeout_ms) {
+    http_tcp_.poll(timeout_ms, http_events_);
+    if (https_open_) https_tcp_.poll(0, https_events_);
+    const auto now = Clock::now();
+    for (auto it = http_conns_.begin(); it != http_conns_.end();) {
+        if (now - it->second.started > std::chrono::seconds(15)) {
+            const std::uint32_t id = it->first;
+            it = http_conns_.erase(it);
+            http_tcp_.close(id);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = https_conns_.begin(); it != https_conns_.end();) {
+        if (now - it->second.started > std::chrono::seconds(15)) {
+            const std::uint32_t id = it->first;
+            it = https_conns_.erase(it);
+            https_tcp_.close(id);
+        } else {
+            ++it;
+        }
+    }
+}
+
+std::string SfcoSvoServer::build_start_svml() const {
+    const std::string base = "http://" + public_ip_ + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/";
+    std::ostringstream out;
+    out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        << "<SVML>"
+        << "<BROWSER_INIT name=\"init\"/>"
+        << "<LOBBY_PLUGIN type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"true\"/>"
+        << "<DATA dataType=\"URI\" name=\"homeURI\" value=\"" << base << "home\"/>";
+    if (https_open_ && https_port_ > 0) {
+        out << "<DATA dataType=\"URI\" name=\"TicketLoginURI\" value=\"https://" << public_ip_ << ':' << https_port_
+            << "/SPYWARSGPS_SVML/login\"/>";
+    }
+    static constexpr std::pair<const char*, const char*> kUris[] = {
+        {"MissionListGetURI", "MissionListGet"},
+        {"MissionListGetPopularURI", "MissionListGetPopular"},
+        {"MissionListAddURI", "MissionListAdd"},
+        {"MissionListRemoveURI", "MissionListRemove"},
+        {"MissionGetIDURI", "MissionGetID"},
+        {"MissionGetMetadataURI", "MissionGetMetadata"},
+        {"MissionInitMetadataURI", "MissionInitMetadata"},
+        {"MissionSubmitURI", "MissionSubmit"},
+        {"MissionGetRawURI", "MissionGetRaw"},
+        {"MissionVoteGetURI", "MissionVoteGet"},
+        {"CellGetStatsURI", "CellGetStats"},
+        {"MissionPostStatsURI", "MissionPostStats"},
+        {"MissionVoteCastURI", "MissionVoteCast"},
+        {"finishGameURI", "finishGame"},
+        {"gameFinishURL", "finishGame"},
+    };
+    for (const auto& [name, suffix] : kUris) {
+        out << "<DATA dataType=\"URI\" name=\"" << name << "\" value=\"" << base << suffix << "\"/>";
+    }
+    out << "</SVML>";
+    return out.str();
+}
+
+SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uint32_t peer_ip, bool over_tls) {
+    (void)over_tls;
+    std::string route = req.path;
+    if (route.rfind("/SPYWARSGPS_XML/", 0) == 0) {
+        route = "/SPYWARSGPS_SVML/" + route.substr(16);
+    }
+
+    if (route == "/SPYWARSGPS_SVML/" || route == "/SPYWARSGPS_SVML") {
+        if (req.method != "GET" || !req.body.empty()) return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
+        log("Combat Ops SVO: start page served");
+        return SfcoHttpReply::text(200, "text/svml", build_start_svml());
+    }
+
+    if (route == "/SPYWARSGPS_SVML/home") {
+        if (req.method != "GET" || !req.body.empty()) return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
+        return SfcoHttpReply::text(200, "text/svml", "<SVML/>");
+    }
+
+    if (route == "/SPYWARSGPS_SVML/login") {
+        if (req.method != "POST") return SfcoHttpReply::text(405, "text/xml", "<XML/>");
+        const auto q = split_simple_params(req.query, false);
+        const std::string user_ctx = q.contains("userContext") ? q.at("userContext") : "0";
+        std::optional<std::array<std::uint8_t, 16>> open_psid;
+        if (const auto sig_it = q.find("sig"); sig_it != q.end()) {
+            if (const auto raw_sig = decode_base64(sig_it->second); raw_sig && raw_sig->size() >= 16) {
+                std::array<std::uint8_t, 16> psid{};
+                std::copy_n(raw_sig->begin(), 16, psid.begin());
+                if (std::any_of(psid.begin(), psid.end(), [](std::uint8_t v) { return v != 0; })) {
+                    open_psid = psid;
+                }
+            }
+        }
+        std::uint32_t account_id = 0;
+        std::string account_name;
+        const std::int32_t st =
+            server_ ? server_->authenticate_sfco_ticket(req.body, open_psid, peer_ip, &account_id, &account_name)
+                    : status::RequestDenied;
+        if (st != status::Success || account_id == 0) {
+            log("Combat Ops SVO: TicketLoginURI denied");
+            return SfcoHttpReply::text(
+                200, "text/xml",
+                "<XML><SP_Login><status><id>-20601</id></status><accountID>0</accountID><userContext>" +
+                    xml_escape(user_ctx) + "</userContext></SP_Login></XML>");
+        }
+        const std::string token = to_hex(random_bytes(16));
+        if (web_sessions_.size() >= 1024) web_sessions_.clear();
+        web_sessions_[token] = account_id;
+        log("Combat Ops SVO: TicketLoginURI authenticated '" + account_name + "' (id " +
+            std::to_string(account_id) + ")");
+        return SfcoHttpReply::text(
+            200, "text/xml",
+            "<XML><SP_Login><status><id>20600</id></status><accountID>" + std::to_string(account_id) +
+                "</accountID><userContext>" + xml_escape(user_ctx) + "</userContext></SP_Login></XML>",
+            "sfco_sid=" + token + "; path=/");
+    }
+
+    if (route == "/SPYWARSGPS_SVML/MissionListGet") {
+        const auto q = split_simple_params(req.query, false);
+        const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
+        const auto acct = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(q, "AccountID", 0)));
+        const std::int32_t ltype = to_i32_or(q, "MissionListType", 0);
+        auto list = missions().get_list(acct, ltype);
+        if (acct == 10 && ltype == 3 && list.empty()) list = missions().get_popular(25);
+        std::ostringstream xml;
+        xml << "<XML><SpyWars type=\"MissionListGet\"><TransactionID>" << tx << "</TransactionID>";
+        for (const auto* m : list) xml << format_mission_xml(*m);
+        xml << "</SpyWars></XML>";
+        return SfcoHttpReply::text(200, "text/xml", xml.str());
+    }
+
+    if (route == "/SPYWARSGPS_SVML/MissionListGetPopular") {
+        const auto q = split_simple_params(req.query, false);
+        const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
+        const std::size_t sz = static_cast<std::size_t>(std::clamp<std::int32_t>(to_i32_or(q, "Size", 25), 1, 50));
+        std::ostringstream xml;
+        xml << "<XML><SpyWars type=\"MissionVoteGetTopList\"><TransactionID>" << tx << "</TransactionID>";
+        for (const auto* m : missions().get_popular(sz)) xml << format_mission_xml(*m);
+        xml << "</SpyWars></XML>";
+        return SfcoHttpReply::text(200, "text/xml", xml.str());
+    }
+
+    if (route == "/SPYWARSGPS_SVML/MissionListAdd" || route == "/SPYWARSGPS_SVML/MissionListRemove") {
+        const bool add = (route.ends_with("Add"));
+        const auto q = split_simple_params(req.query, false);
+        const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
+        const auto acct = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(q, "AccountID", 0)));
+        const std::int32_t mid = to_i32_or(q, "MissionID", -1);
+        const std::int32_t ltype = to_i32_or(q, "MissionListType", 0);
+        if (mid > 0) {
+            if (add) missions().list_add(acct, ltype, mid);
+            else missions().list_remove(acct, ltype, mid);
+        }
+        const char* tag = add ? "MissionListAdd" : "MissionListRemove";
+        return SfcoHttpReply::text(200, "text/xml",
+                                   std::string("<XML><SpyWars type=\"") + tag + "\"><TransactionID>" +
+                                       std::to_string(tx) + "</TransactionID></SpyWars></XML>");
+    }
+
+    if (route == "/SPYWARSGPS_SVML/MissionGetID") {
+        const auto q = split_simple_params(req.query, false);
+        const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
+        const std::string hash = q.contains("MissionHash") ? q.at("MissionHash") : "";
+        const auto* m = missions().find_by_hash(hash);
+        const std::int32_t mid = (m && !m->hidden) ? m->id : -1;
+        return SfcoHttpReply::text(200, "text/xml",
+                                   "<XML><SpyWars type=\"MissionGetID\"><TransactionID>" + std::to_string(tx) +
+                                       "</TransactionID><Mission><MissionID>" + std::to_string(mid) +
+                                       "</MissionID></Mission></SpyWars></XML>");
+    }
+
+    if (route == "/SPYWARSGPS_SVML/MissionGetMetadata") {
+        const auto q = split_simple_params(req.query, false);
+        const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
+        const std::int32_t mid = to_i32_or(q, "MissionID", -1);
+        const auto* m = missions().find_visible_by_id(mid);
+        std::ostringstream xml;
+        xml << "<XML><SpyWars type=\"MissionGetMetadata\"><TransactionID>" << tx << "</TransactionID>";
+        if (m) xml << format_mission_xml(*m);
+        else xml << "<Mission><MissionID>-1</MissionID></Mission>";
+        xml << "</SpyWars></XML>";
+        return SfcoHttpReply::text(200, "text/xml", xml.str());
+    }
+
+    if (route == "/SPYWARSGPS_SVML/MissionSubmit") {
+        static constexpr std::string_view kKeys[] = {
+            "TransactionID", "AccountID", "MissionName", "Theme", "CombatType", "Author", "Terrain", "MissionHash"};
+        const auto q = parse_ordered_mission_query(req.query, kKeys);
+        const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
+        const auto acct = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(q, "AccountID", 0)));
+        const std::int32_t mid = missions().reserve_or_update_submit(
+            acct, q.contains("MissionName") ? q.at("MissionName") : "Mission", to_i32_or(q, "Theme", 0),
+            to_i32_or(q, "CombatType", 0), q.contains("Author") ? q.at("Author") : "", to_i32_or(q, "Terrain", 0),
+            q.contains("MissionHash") ? q.at("MissionHash") : "");
+        char fname[24];
+        std::snprintf(fname, sizeof fname, "m%06d", static_cast<int>(mid));
+        const std::string upload_url =
+            "http://" + public_ip_ + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/upload?id=" + std::to_string(mid);
+        return SfcoHttpReply::text(
+            200, "text/xml",
+            "<XML><SpyWars type=\"MissionUpload\" UploadServlet=\"" + upload_url + "\"><TransactionID>" +
+                std::to_string(tx) + "</TransactionID><GeneratedUniqueFileName>" + fname +
+                "</GeneratedUniqueFileName></SpyWars></XML>");
+    }
+
+    if (route == "/SPYWARSGPS_SVML/upload") {
+        if (req.method != "POST") return SfcoHttpReply::text(405, "text/xml", "<XML/>");
+        const auto q = split_simple_params(req.query, false);
+        const std::int32_t mid = to_i32_or(q, "id", -1);
+        if (!missions().store_upload_bytes(mid, req.body)) {
+            return SfcoHttpReply::text(400, "text/xml", "<XML><status><id>-1</id></status></XML>");
+        }
+        return SfcoHttpReply::text(200, "text/xml", "<XML><status><id>20600</id></status></XML>");
+    }
+
+    if (route == "/SPYWARSGPS_SVML/MissionInitMetadata") {
+        static constexpr std::string_view kKeys[] = {
+            "TransactionID", "MissionID",   "AccountID",   "MissionName", "Theme",
+            "CombatType",    "Author",      "Terrain",     "MissionHash", "TimeOfDay",
+            "Weather"};
+        const auto q = parse_ordered_mission_query(req.query, kKeys);
+        const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
+        const std::int32_t mid = to_i32_or(q, "MissionID", -1);
+        missions().init_metadata(
+            mid, static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(q, "AccountID", 0))),
+            q.contains("MissionName") ? q.at("MissionName") : "", to_i32_or(q, "Theme", 0),
+            to_i32_or(q, "CombatType", 0), q.contains("Author") ? q.at("Author") : "", to_i32_or(q, "Terrain", 0),
+            q.contains("MissionHash") ? q.at("MissionHash") : "", to_i32_or(q, "TimeOfDay", 0),
+            to_i32_or(q, "Weather", 0));
+        return SfcoHttpReply::text(200, "text/xml",
+                                   "<XML><SpyWars type=\"MissionInitMetadata\"><TransactionID>" + std::to_string(tx) +
+                                       "</TransactionID></SpyWars></XML>");
+    }
+
+    if (route == "/SPYWARSGPS_SVML/MissionGetRaw") {
+        const auto q = split_simple_params(req.query, false);
+        const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
+        const std::int32_t mid = to_i32_or(q, "MissionID", -1);
+        const auto* m = missions().increment_download(mid);
+        if (!m) {
+            return SfcoHttpReply::text(200, "text/xml",
+                                       "<XML><SpyWars type=\"MissionGetRaw\"><TransactionID>" + std::to_string(tx) +
+                                           "</TransactionID></SpyWars></XML>");
+        }
+        char fname[24];
+        std::snprintf(fname, sizeof fname, "m%06d", static_cast<int>(m->id));
+        const std::string dl_url =
+            "http://" + public_ip_ + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/download";
+        return SfcoHttpReply::text(
+            200, "text/xml",
+            "<XML><SpyWars type=\"MissionGetRaw\" DownloadServlet=\"" + dl_url + "\" fileID=\"" +
+                std::to_string(m->id) + "\" fileNameBeginsWith=\"" + fname + "\"><TransactionID>" +
+                std::to_string(tx) + "</TransactionID><GeneratedUniqueFileName>" + fname +
+                "</GeneratedUniqueFileName></SpyWars></XML>");
+    }
+
+    if (route == "/SPYWARSGPS_SVML/download") {
+        const auto q = split_simple_params(req.query, false);
+        const std::int32_t mid = to_i32_or(q, "fileID", -1);
+        const auto* m = missions().find_visible_by_id(mid);
+        if (!m || m->raw_data.empty()) return SfcoHttpReply::text(404, "text/xml", "<XML/>");
+        SfcoHttpReply r;
+        r.status = 200;
+        r.content_type = "application/octet-stream";
+        r.body = m->raw_data;
+        return r;
+    }
+
+    if (route == "/SPYWARSGPS_SVML/MissionVoteGet") {
+        const auto q = split_simple_params(req.query, false);
+        const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
+        const auto acct = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(q, "AccountID", 0)));
+        const std::int32_t mid = to_i32_or(q, "MissionID", -1);
+        const std::int32_t rating = missions().get_vote(acct, mid);
+        return SfcoHttpReply::text(200, "text/xml",
+                                   "<XML><SpyWars type=\"MissionVoteGet\"><TransactionID>" + std::to_string(tx) +
+                                       "</TransactionID><Rating>" + std::to_string(rating) +
+                                       "</Rating></SpyWars></XML>");
+    }
+
+    if (route == "/SPYWARSGPS_SVML/CellGetStats") {
+        const auto q = split_simple_params(req.query, false);
+        const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
+        const auto cell_id = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(q, "CellD", 0)));
+        std::string clan_name = "Cell";
+        if (server_ && cell_id != 0) {
+            if (const auto* clan = server_->social_view().clan(cell_id)) clan_name = clan->name.substr(0, 31);
+        }
+        return SfcoHttpReply::text(
+            200, "text/xml",
+            "<XML><SpyWars type=\"CellGetStats\"><TransactionID>" + std::to_string(tx) +
+                "</TransactionID><ClanName>" + xml_escape(clan_name) +
+                "</ClanName><Sabotage><PlayCount>0</PlayCount><WinCount>0</WinCount></Sabotage>"
+                "<Retrieval><PlayCount>0</PlayCount><WinCount>0</WinCount></Retrieval>"
+                "<TeamDeathmatch><PlayCount>0</PlayCount><WinCount>0</WinCount></TeamDeathmatch></SpyWars></XML>");
+    }
+
+    if (route == "/SPYWARSGPS_SVML/MissionVoteCast" || route == "/SPYWARSGPS_SVML/MissionPostStats" ||
+        route == "/SPYWARSGPS_SVML/finishGame") {
+        if (req.method != "POST") return SfcoHttpReply::text(405, "text/xml", "<XML/>");
+        const std::string_view body_view(reinterpret_cast<const char*>(req.body.data()), req.body.size());
+        const auto form = split_simple_params(body_view, true);
+        if (route.ends_with("MissionVoteCast")) {
+            const auto acct = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(form, "AccountID", 0)));
+            const std::int32_t mid = to_i32_or(form, "MissionID", -1);
+            const std::int32_t rating = to_i32_or(form, "Rating", -1);
+            if (mid > 0) missions().cast_vote(acct, mid, rating);
+        } else if (route.ends_with("MissionPostStats")) {
+            const std::int32_t mid = to_i32_or(form, "MissionID", -1);
+            if (mid > 0) {
+                missions().record_match_stats(mid, to_i32_or(form, "PlayTime", 0), to_i32_or(form, "WinningTeam", 0));
+            }
+        }
+        return SfcoHttpReply::text(200, "text/xml", "<XML><status><id>20600</id></status></XML>");
+    }
+
+    return SfcoHttpReply::text(404, "text/xml", "<XML/>");
+}
+
+}  // namespace omega::online

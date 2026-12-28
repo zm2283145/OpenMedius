@@ -84,6 +84,10 @@ void RtSession::set_security(std::shared_ptr<const rtcrypto::RsaKey> server_key,
     keys_ = std::move(keys);
 }
 
+void RtSession::set_sfco_keys(std::vector<std::shared_ptr<const rtcrypto::RsaKey>> keys) {
+    sfco_keys_ = std::move(keys);
+}
+
 void RtSession::reply(std::vector<std::uint8_t>& to, std::uint8_t type, std::span<const std::uint8_t> payload) const {
     const auto m = seal(rt_message(type, payload));
     to.insert(to.end(), m.begin(), m.end());
@@ -286,18 +290,19 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         if (!rtcrypto::hash_present(h)) {
             // no hash bits: the client sent it plain (KM_Decrypt's case 0)
         } else if (ctx == rtcrypto::kCtxRsa) {
-            if (!server_key_) {
+            const auto& rsa_key = (sfco_hello_ && sfco_active_key_) ? sfco_active_key_ : server_key_;
+            if (!rsa_key) {
                 out.log.push_back(std::string(head) + ": encrypted to the disc's Medius public key, and omega_server "
                                                       "has no original_rt_key (ONLINE_DEPLOY.md; or apply the "
                                                       "DISABLE_SECURITY patch, ONLINE.md 8.3); closing");
                 out.close = true;
                 return;
             }
-            rtcrypto::rsa_decrypt(*server_key_, data);
+            rtcrypto::rsa_decrypt(*rsa_key, data);
             if (rtcrypto::rt_hash(data, ctx) != h && data.size() == rtcrypto::kBlock) {  // KM_RSAAdjust
                 rtcrypto::Block b;
                 std::copy(data.begin(), data.end(), b.begin());
-                b = rtcrypto::add_mod_2_512(b, server_key_->n);
+                b = rtcrypto::add_mod_2_512(b, rsa_key->n);
                 std::copy(b.begin(), b.end(), data.begin());
             }
             if (rtcrypto::rt_hash(data, ctx) != h) {
@@ -342,18 +347,38 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         for (unsigned i = 0; i < count && hello.ok(); ++i)
             if (hello.u16() == 1) level_one = true;
         const auto certificate_size = hello.u16();
-        for (unsigned i = 0; i < certificate_size && hello.ok(); ++i) hello.u8();
+        std::vector<std::uint8_t> cert_bytes;
+        cert_bytes.reserve(certificate_size);
+        for (unsigned i = 0; i < certificate_size && hello.ok(); ++i) cert_bytes.push_back(hello.u8());
         const auto previous = hello.u32();
         if (previous) {
             for (int i = 0; i < 16; ++i) hello.u8();
         }
-        if (type != base || sfco_hello_ || secure_ || connected_ || uya_only_ || !server_key_ || !encrypt_replies_ ||
+        std::shared_ptr<const rtcrypto::RsaKey> chosen_key;
+        if (!cert_bytes.empty()) {
+            if (const auto mod = rtcrypto::extract_der_rsa512_modulus(cert_bytes)) {
+                for (const auto& k : sfco_keys_) {
+                    if (k && k->n == *mod) {
+                        chosen_key = k;
+                        break;
+                    }
+                }
+                if (!chosen_key && server_key_ && server_key_->n == *mod) chosen_key = server_key_;
+            }
+            if (!chosen_key && sfco_keys_.size() == 1) chosen_key = sfco_keys_.front();
+            else if (!chosen_key && sfco_keys_.empty()) chosen_key = server_key_;
+        } else {
+            if (!sfco_keys_.empty()) chosen_key = sfco_keys_.front();
+            else chosen_key = server_key_;
+        }
+        if (type != base || sfco_hello_ || secure_ || connected_ || uya_only_ || !chosen_key || !encrypt_replies_ ||
             format != 1 || version != 113 || !level_one || !hello.ok() || !hello.at_end()) {
             out.log.push_back("rt: invalid or unsupported hello, closing");
             out.close = true;
             return;
         }
         sfco_hello_ = true;
+        sfco_active_key_ = std::move(chosen_key);
         reply(out.to_client, rtmsg::ServerHello, ExtWriter().u16(113).u16(1).bytes());
         return;
     }
@@ -423,7 +448,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         return;
     }
     case rtmsg::ClientCryptKeyPublic:
-        if (!server_key_) {
+        if (!active_rsa_key()) {
             out.log.push_back(std::string(head) + ": the client's RSA public key (it holds an encryption key: the "
                                                   "DISABLE_SECURITY patch is not applied) and omega_server has no "
                                                   "original_rt_key (ONLINE.md 8.7); closing");

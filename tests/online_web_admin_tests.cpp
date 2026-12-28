@@ -6,6 +6,7 @@
 #include "online_hash.hpp"
 #include "online_protocol.hpp"
 #include "online_server.hpp"
+#include "online_sfco_svo.hpp"
 #include "online_stats.hpp"
 #include "online_tcp.hpp"
 #include "online_web_admin.hpp"
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1441,6 +1443,155 @@ void test_moderator_and_mfa() {
     std::filesystem::remove_all(dir);
 }
 
+void test_sfco_mission_moderation() {
+    auto dir = std::filesystem::temp_directory_path() / "omega_sfco_mission_admin_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto mission_file = dir / "sfco_missions.bin";
+
+    WebHarness h;
+    h.server.sfco_missions().set_file(mission_file);
+    SfcoSvoServer svo("127.0.0.1", 0x7f000001u, 10070, 0, std::nullopt);
+    svo.attach(&h.server);
+
+    // 1. Seed a player-submitted mission with votes + an inappropriate report.
+    std::vector<std::uint8_t> encb = {'E', 'N', 'C', 'B', 3, 0, 0, 0, 32, 0, 0, 0};
+    for (int i = 0; i < 40; ++i) encb.push_back(static_cast<std::uint8_t>(0x30 + (i % 10)));
+    const std::int32_t m1 = h.server.sfco_missions().reserve_or_update_submit(
+        13, "Harbor Raid", 2, 1, "VitaAgent", 3, "0123456789abcdef0123456789abcdef");
+    require(m1 == 1 && h.server.sfco_missions().store_upload_bytes(m1, encb), "seed mission 1 uploaded");
+    h.server.sfco_missions().init_metadata(m1, 13, "Harbor Raid", 2, 1, "VitaAgent", 3,
+                                           "0123456789abcdef0123456789abcdef", 1, 2);
+    h.server.sfco_missions().list_add(13, 2, m1);
+    h.server.sfco_missions().list_add(12, 2, m1);
+    h.server.sfco_missions().cast_vote(14, m1, 5);
+    h.server.sfco_missions().cast_vote(15, m1, -2);  // inappropriate report
+
+    // Anonymous denied; sign in as admin.
+    require(h.http("GET", "/api/sfco/missions").status == 401, "mission list requires auth");
+    require(h.sign_in_web("", "tok-secret").status == 200, "admin sign in");
+    const std::string admin_cookie = h.cookie, admin_csrf = h.csrf;
+
+    // 2. LIST: Admin sees full metadata, ratings, inappropriate reports, size, and visibility.
+    auto list_res = h.http("GET", "/api/sfco/missions");
+    require(list_res.status == 200 && has(list_res.body, "\"total\":1") &&
+                has(list_res.body, "\"name\":\"Harbor Raid\"") &&
+                has(list_res.body, "\"author\":\"VitaAgent\"") &&
+                has(list_res.body, "\"inappropriate_reports\":1") &&
+                has(list_res.body, "\"hidden\":false") &&
+                has(list_res.body, "\"raw_size\":" + std::to_string(encb.size())),
+            "admin mission list returns full moderation metadata");
+
+    // 3. HIDE / UNHIDE + INAPPROPRIATE + FEATURE: hidden missions disappear from player SVO endpoints, remain in admin list!
+    auto svo_body = [&](const SfcoHttpRequest& req) {
+        const auto rep = svo.handle_request(req, 0x7f000001u, false);
+        return std::string(rep.body.begin(), rep.body.end());
+    };
+    require(has(svo_body({"GET", "/SPYWARSGPS_SVML/MissionListGetPopular", "TransactionID=1&AccountID=13&Size=25", "", {}}),
+                "Harbor Raid"),
+            "visible mission appears in player popular list");
+
+    require(h.http("POST", "/api/action", "action=sfco_mission&operation=hide&mission_id=1").status == 403,
+            "mission hide requires CSRF");
+    auto hide_res = h.act("action=sfco_mission&operation=hide&mission_id=1");
+    require(hide_res.status == 200 && has(hide_res.body, "\"ok\":true"), "admin hides mission 1");
+    require(!has(svo_body({"GET", "/SPYWARSGPS_SVML/MissionListGetPopular", "TransactionID=2&AccountID=13&Size=25", "", {}}),
+                 "Harbor Raid") &&
+                !has(svo_body({"GET", "/SPYWARSGPS_SVML/MissionListGet", "TransactionID=3&AccountID=12&MissionListType=2", "", {}}),
+                     "Harbor Raid") &&
+                has(svo_body({"GET", "/SPYWARSGPS_SVML/MissionGetMetadata", "TransactionID=4&MissionID=1&AccountID=13", "", {}}),
+                    "<MissionID>-1</MissionID>") &&
+                svo.handle_request({"GET", "/SPYWARSGPS_SVML/download", "fileID=1", "", {}}, 0x7f000001u, false).status == 404,
+            "hidden mission is suppressed from player discovery, metadata, and raw download");
+    require(has(h.http("GET", "/api/sfco/missions?filter=hidden").body, "\"name\":\"Harbor Raid\"") &&
+                has(h.http("GET", "/api/sfco/missions?filter=visible").body, "\"total\":0"),
+            "admin hidden/visible filters reflect hidden status");
+
+    require(h.act("action=sfco_mission&operation=inappropriate&mission_id=1&enabled=1").status == 200 &&
+                h.act("action=sfco_mission&operation=feature&mission_id=1&enabled=1").status == 200 &&
+                h.act("action=sfco_mission&operation=unhide&mission_id=1").status == 200,
+            "admin flags, features, and unhides mission 1");
+    require(has(svo_body({"GET", "/SPYWARSGPS_SVML/MissionListGet", "TransactionID=5&AccountID=10&MissionListType=3", "", {}}),
+                "<IsInappropriate>1</IsInappropriate>"),
+            "unhidden featured mission is restored to Account 10 featured list with IsInappropriate=1");
+
+    // 4. EXPORT (single JSON, bulk JSON, and raw ENCB).
+    const auto exp_one = h.http("GET", "/api/sfco/missions/export?id=1");
+    require(exp_one.status == 200 && has(exp_one.body, "\"format\":\"openmedius.sfco.mission.v1\"") &&
+                has(exp_one.body, "\"name\":\"Harbor Raid\"") && has(exp_one.body, "\"raw_base64\":\""),
+            "single mission JSON export");
+    const auto exp_raw = h.http("GET", "/api/sfco/missions/export?id=1&raw=1");
+    require(exp_raw.status == 200 && has(exp_raw.head, "Content-Type: application/octet-stream") &&
+                exp_raw.body.size() == encb.size() &&
+                std::memcmp(exp_raw.body.data(), encb.data(), encb.size()) == 0,
+            "raw ENCB mission export matches uploaded binary byte-for-byte");
+    const auto exp_all = h.http("GET", "/api/sfco/missions/export");
+    require(exp_all.status == 200 && has(exp_all.body, "\"format\":\"openmedius.sfco.missions.v1\""),
+            "bulk mission JSON export");
+
+    // 5. DELETE: permanently removes mission and cleans up list references, persisted to disk.
+    require(h.act("action=sfco_mission&operation=delete&mission_id=1").status == 200 &&
+                has(h.http("GET", "/api/sfco/missions").body, "\"total\":0") &&
+                h.http("GET", "/api/sfco/missions/export?id=1").status == 404 &&
+                !has(svo_body({"GET", "/SPYWARSGPS_SVML/MissionListGet", "TransactionID=6&AccountID=10&MissionListType=3", "", {}}),
+                     "Harbor Raid"),
+            "delete removes mission from backend, exports, and player lists");
+
+    // 6. IMPORT (both JSON bundle re-import and raw ENCB import assigned to Featured Account 10 / SCE) + RBAC!
+    auto pct_enc = [](std::string_view s) {
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        std::string out;
+        for (unsigned char c : s) {
+            if (std::isalnum(c) || c == '-' || c == '_' || c == '.') out.push_back(static_cast<char>(c));
+            else {
+                out.push_back('%');
+                out.push_back(kHex[c >> 4]);
+                out.push_back(kHex[c & 0xf]);
+            }
+        }
+        return out;
+    };
+    const auto imp_json = h.act("action=sfco_mission&operation=import_json&bundle=" + pct_enc(exp_one.body));
+    require(imp_json.status == 200 && has(imp_json.body, "\"ok\":true") &&
+                has(h.http("GET", "/api/sfco/missions").body, "\"name\":\"Harbor Raid\""),
+            "re-importing exported JSON bundle restores mission");
+
+    std::vector<std::uint8_t> encb2 = {'E', 'N', 'C', 'B', 3, 0, 0, 0, 16, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+    const auto imp_raw = h.act("action=sfco_mission&operation=import_raw&raw_base64=" +
+                               pct_enc(SfcoMissionStore::encode_base64(encb2)) +
+                               "&mission_name=Agency+HQ&author=&owner_account=10&theme=4&combat_type=2&terrain=1&featured=1&hidden=0");
+    require(imp_raw.status == 200 && has(imp_raw.body, "\"ok\":true") &&
+                has(svo_body({"GET", "/SPYWARSGPS_SVML/MissionListGet", "TransactionID=7&AccountID=10&MissionListType=3", "", {}}),
+                    "<MissionName>Agency HQ</MissionName><Author>SCE</Author>"),
+            "raw ENCB import to Account 10 curates featured SCE mission");
+
+    // Verify disk persistence across reload + scoped moderator RBAC (mod:sfco allowed, mod:sfos forbidden).
+    SfcoMissionStore reloaded(mission_file);
+    reloaded.load();
+    require(reloaded.all_missions().size() == 2, "imported missions persisted to disk");
+
+    require(h.act("action=create_account&name=SfcoMod&password=mod-pw-1&game_id=sfco&role=mod:sfco").status == 200 &&
+                h.act("action=create_account&name=SfosMod&password=mod-pw-2&game_id=sfos&role=mod:sfos").status == 200,
+            "create scoped moderators");
+    require(h.sign_in_web("SfosMod", "mod-pw-2").status == 200 &&
+                h.http("GET", "/api/sfco/missions").status == 403 &&
+                h.http("GET", "/api/sfco/missions/export").status == 403 &&
+                h.act("action=sfco_mission&operation=hide&mission_id=2").status == 403,
+            "non-SFCO game moderator cannot list, export, or modify Combat Ops missions");
+    require(h.sign_in_web("SfcoMod", "mod-pw-1").status == 200 &&
+                h.http("GET", "/api/sfco/missions").status == 200 &&
+                h.http("GET", "/api/sfco/missions/export?id=2").status == 200 &&
+                h.act("action=sfco_mission&operation=hide&mission_id=2").status == 200 &&
+                h.act("action=sfco_mission&operation=unhide&mission_id=2").status == 200,
+            "SFCO game moderator can list, export, hide, and unhide Combat Ops missions");
+
+    h.cookie = admin_cookie;
+    h.csrf = admin_csrf;
+    require(has(h.server.admin_command("sfco_missions list", "console"), "Agency HQ"),
+            "CLI sfco_missions list shows moderated missions");
+    std::filesystem::remove_all(dir);
+}
+
 }  // namespace
 
 void test_online_web_admin() {
@@ -1455,5 +1606,6 @@ void test_online_web_admin() {
     test_uya_web_control();
     test_native_uya_protocol_and_web();
     test_moderator_and_mfa();
+    test_sfco_mission_moderation();
     test_web_admin_loopback();
 }

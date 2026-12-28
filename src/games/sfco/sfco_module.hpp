@@ -14,7 +14,7 @@ inline ServerConfig::GameModuleConfig make_sfco_module() {
     m.id = "sfco";
     m.name = "Syphon Filter: Combat Ops";
     m.platform_family = "PSP";
-    m.status = "maintenance";
+    m.status = "online";
     m.pool_mode = "local";
     m.separate_users = true;
     m.app_ids = {kSfcoUs, kSfcoEu};

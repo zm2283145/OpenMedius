@@ -84,6 +84,7 @@ void AccountStore::load(std::istream& in) {
         std::uint64_t last_step = 0;
     };
     std::vector<PendingTotp> pending_totps;
+    std::vector<std::pair<std::uint32_t, std::string>> pending_sfco_psids;
     while (std::getline(in, line)) {
         ++number;
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -139,6 +140,16 @@ void AccountStore::load(std::istream& in) {
                         const std::uint64_t step = f.size() >= 3 ? std::stoull(f[2]) : 0;
                         pending_totps.push_back(PendingTotp{id, f[1], step});
                     }
+                } catch (const std::exception&) {
+                }
+            }
+        } else if (line.rfind("# sfco-psid\t", 0) == 0) {
+            const auto f = split_tabs(line.substr(12), 2);
+            if (f.size() == 2 && !f[1].empty()) {
+                try {
+                    const auto id = static_cast<std::uint32_t>(std::stoul(f[0]));
+                    (void)from_hex(f[1]);
+                    if (id != 0) pending_sfco_psids.emplace_back(id, f[1]);
                 } catch (const std::exception&) {
                 }
             }
@@ -211,6 +222,14 @@ void AccountStore::load(std::istream& in) {
             }
         }
     }
+    for (const auto& [id, psid] : pending_sfco_psids) {
+        for (auto& a : accounts_) {
+            if (a.id == id) {
+                a.sfco_psid_hash = psid;
+                break;
+            }
+        }
+    }
     std::erase_if(accounts_, [this](const Account& a) { return deleted_ids_.contains(a.id); });
 }
 
@@ -231,6 +250,8 @@ void AccountStore::save() const {
             if (!gid.empty()) out << "# mod-game\t" << a.id << '\t' << one_line(gid) << '\n';
     for (const auto& a : accounts_)
         if (!a.totp_secret.empty()) out << "# totp\t" << a.id << '\t' << a.totp_secret << '\t' << a.totp_last_step << '\n';
+    for (const auto& a : accounts_)
+        if (!a.sfco_psid_hash.empty()) out << "# sfco-psid\t" << a.id << '\t' << one_line(a.sfco_psid_hash) << '\n';
     for (const auto& a : accounts_)
         out << "account\t" << a.id << '\t' << a.name << '\t' << a.salt_hex << '\t' << a.digest_hex << '\t'
             << a.iterations << '\t' << (a.admin ? 1 : 0) << '\t' << a.ban_until << '\t' << a.created << '\t'
@@ -277,6 +298,7 @@ CreateResult AccountStore::create_with_digest(std::string_view name, const HashP
                                               std::uint32_t* id_out) {
     if (!valid_name(name)) return CreateResult::BadName;
     if (find(name)) return CreateResult::NameTaken;  // (taken while the digest was computed)
+    while (next_id_ >= 10 && next_id_ <= 12) ++next_id_;  // Reserve IDs 10..12 for Combat Ops service lists.
     if (next_id_ == UINT32_MAX || digest.size() != 32) return CreateResult::BadName;
     Account a;
     a.id = next_id_++;
@@ -431,6 +453,14 @@ bool AccountStore::set_last_ip(std::uint32_t id, std::uint32_t ip) {
     Account* a = const_cast<Account*>(find(id));
     if (!a || a->last_ip == ip) return false;
     a->last_ip = ip;
+    return true;
+}
+
+bool AccountStore::set_sfco_psid_hash(std::uint32_t id, std::string_view hash_hex) {
+    Account* a = const_cast<Account*>(find(id));
+    if (!a) return false;
+    if (!hash_hex.empty()) (void)from_hex(hash_hex);
+    a->sfco_psid_hash = std::string(hash_hex);
     return true;
 }
 

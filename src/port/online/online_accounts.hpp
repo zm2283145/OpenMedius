@@ -50,6 +50,7 @@ struct Account {
     std::uint32_t accepted_policy = 0;  // the policy version accepted at the last login (0: never)
     std::string ban_reason;
     std::uint32_t last_ip = 0;          // most recent IPv4 address used by this account (0: unknown)
+    std::string sfco_psid_hash;         // SHA-256 hex digest of bound 16-byte OpenPSID for Combat Ops (empty: unbound)
 
     bool banned_at(std::uint64_t now) const { return ban_until != 0 && (ban_until == kBanForever || now < ban_until); }
     bool can_moderate_game(std::string_view gid) const {
@@ -118,6 +119,7 @@ public:
                                   std::span<const std::uint8_t> digest);
     bool set_accepted_policy(std::uint32_t id, std::uint32_t version);
     bool set_last_ip(std::uint32_t id, std::uint32_t ip);
+    bool set_sfco_psid_hash(std::uint32_t id, std::string_view hash_hex);
     const Account* active_ban_for_ip(std::uint32_t ip, std::uint64_t now) const;
     const std::vector<Account>& accounts() const { return accounts_; }
 

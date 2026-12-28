@@ -58,6 +58,8 @@
 #include "online_files.hpp"
 #include "online_mod_report.hpp"
 #include "online_postgres.hpp"
+#include "online_sfco_dme.hpp"
+#include "online_sfco_svo.hpp"
 #include "online_uya_dme.hpp"
 #include "online_rt.hpp"
 #include "online_rt_crypto.hpp"
@@ -683,11 +685,16 @@ std::string json_log_line(const std::string& line) {
 
 int usage() {
     std::cerr << "usage:\n"
-                 "  omega_server [--config FILE] [--bind IP] [--port N] [--accounts FILE] [--policy FILE] [--log FILE]\n"
+                 "  omega_server [--config FILE] [--bind IP] [--public-ip IP] [--port N] [--accounts FILE]\n"
+                 "               [--policy FILE] [--log FILE]\n"
                  "               [--stats FILE] [--log-format text|json] [--no-console] [--run-seconds N]\n"
                  "               [--mod-policy gameplay|any|cosmetic|none] [--relay-port N|any] [--social FILE]\n"
                  "               [--data-dir DIR] [--parent-pid N] [--service] [--original-port N|any]\n"
-                 "               [--original-rt-key FILE] [--original-rt-elf FILE] [--dns PORT] [--dns-upstream IP]\n"
+                 "               [--original-rt-key FILE] [--original-rt-elf FILE]\n"
+                 "               [--sfco-port N|any|off] [--sfco-rt-elf FILE] [--sfco-rt-key FILE]\n"
+                 "               [--sfco-http-port N|any|off] [--sfco-https-port N|any|off]\n"
+                 "               [--sfco-dme-port N|any|off] [--sfco-missions FILE]\n"
+                 "               [--dns PORT] [--dns-upstream IP]\n"
                  "               [--nat-port N|any|off] [--web-admin] [--web-port N] [--web-bind IP]\n"
                  "               [--umbrellanet-http-port N] [--umbrellanet-https-port N]\n"
                  "               [--umbrellanet-tls-cert FILE] [--umbrellanet-tls-key FILE]\n"
@@ -727,10 +734,16 @@ struct Settings {
     // -1: off, 0: a free port. The disc's INI names MAS_PORT=10075, so a PS2 / PCSX2 deployment gives 10075 to this
     // listener and moves the port framing (`port`) elsewhere.
     int original_port = -1;
+    int sfco_port = -1;  // Dedicated Combat Ops SCE-RT TCP port (-1: off / fall back to original_port, 0: OS-picked)
     // 134on5 (ONLINE.md §8.7): the private key for the disc's Medius public key (original_rt_key=, a file the
     // operator supplies; none in this repository), the operator's own retail executable to check it against
     // (original_rt_elf=), and whether the session's own messages are encrypted after the key exchange.
     std::string rt_key_path, rt_elf_path;
+    std::vector<std::string> sfco_rt_elf_paths, sfco_rt_key_paths;
+    std::string sfco_missions_path = "omega_sfco_missions.bin";
+    int sfco_http_port = -1;   // -1: off, 0: OS-picked, >0: explicit port
+    int sfco_https_port = -2;  // -2: auto (10072 when sfco_http_port > 0 and cert loaded), -1: off, 0: OS-picked
+    int sfco_dme_port = -2;    // -2: auto (10074 when original_port > 0 and SFCO keys loaded), -1: off, 0: OS-picked
     bool rt_encrypt_replies = true;
     std::uint16_t uya_backend_mas = 0, uya_backend_mls = 0, uya_lobby_port = 0;
     // 134on5 (online_dns.hpp): the optional DNS responder. dns_port -1: off. dns_ip: the address our names answer
@@ -755,10 +768,16 @@ struct CommandLine {
     int port_override = -1;  // 0: a system-picked port (the log's "listening on" line names it)
     int relay_port_override = -1;
     int original_port_override = -2;  // 133on1: -2 none, -1 off, 0 any
+    int sfco_port_override = -2;      // -2 none, -1 off, 0 any, >0 port
     int dns_port_override = -2;       // 134on5: -2 none, -1 off
     int nat_port_override = -2;       // 134on7: -2 none, -1 off, -3 any
     std::optional<std::string> rt_key, rt_elf, dns_upstream, role;
-    std::optional<std::string> bind, accounts, policy, log, stats, log_format, mod_policy, social;
+    std::vector<std::string> sfco_rt_elfs, sfco_rt_keys;
+    std::optional<std::string> sfco_missions;
+    int sfco_http_port_override = -2;   // -2: none, -1: off, 0: any, >0: port
+    int sfco_https_port_override = -2;  // -2: none, -1: off, 0: any, >0: port
+    int sfco_dme_port_override = -2;    // -2: none, -1: off, 0: any, >0: port
+    std::optional<std::string> bind, public_ip, accounts, policy, log, stats, log_format, mod_policy, social;
     bool web_admin = false;  // 134web1
     int web_port_override = -1;
     std::optional<std::string> web_bind;
@@ -813,8 +832,42 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
             if (p < -1 || p > 65535) throw std::runtime_error("bad original_port " + it->second);
             s.original_port = p;
         }
+        if (auto it = extra.find("sfco_port"); it != extra.end()) {
+            if (it->second == "off" || it->second == "-1") s.sfco_port = -1;
+            else if (it->second == "any" || it->second == "0") s.sfco_port = 0;
+            else {
+                const int p = std::atoi(it->second.c_str());
+                if (p < 1 || p > 65535) throw std::runtime_error("bad sfco_port " + it->second);
+                s.sfco_port = p;
+            }
+        }
         take("original_rt_key", s.rt_key_path);
         take("original_rt_elf", s.rt_elf_path);
+        auto split_path_list = [](std::string_view raw, std::vector<std::string>& dest) {
+            std::size_t pos = 0;
+            while (pos < raw.size()) {
+                const std::size_t sep = raw.find_first_of(";, ", pos) == std::string_view::npos
+                                            ? std::string_view::npos
+                                            : raw.find_first_of(";,", pos);
+                std::string_view part =
+                    raw.substr(pos, sep == std::string_view::npos ? std::string_view::npos : sep - pos);
+                while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+                while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
+                if (!part.empty()) dest.emplace_back(part);
+                if (sep == std::string_view::npos) break;
+                pos = sep + 1;
+            }
+        };
+        if (auto it = extra.find("sfco_rt_elf"); it != extra.end()) split_path_list(it->second, s.sfco_rt_elf_paths);
+        if (auto it = extra.find("sfco_rt_key"); it != extra.end()) split_path_list(it->second, s.sfco_rt_key_paths);
+        take("sfco_missions_file", s.sfco_missions_path);
+        if (cfg.sfco_start_port > 0) s.sfco_http_port = cfg.sfco_start_port;
+        if (auto it = extra.find("sfco_https_port"); it != extra.end()) {
+            s.sfco_https_port = cfg.sfco_https_port == 0 ? -1 : static_cast<int>(cfg.sfco_https_port);
+        }
+        if (auto it = extra.find("sfco_dme_port"); it != extra.end()) {
+            s.sfco_dme_port = cfg.sfco_dme_port == 0 ? -1 : static_cast<int>(cfg.sfco_dme_port);
+        }
         auto uya_port = [&](const char* key) -> std::uint16_t {
             const auto it = extra.find(key);
             if (it == extra.end()) return 0;
@@ -901,6 +954,7 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
         s.web.enabled = true;
         s.player_web.enabled = true;
         s.original_port = -1;
+        s.sfco_port = -1;
         s.nat_port = -1;
         s.dns_port = -1;
         cfg.relay_port = 0;
@@ -909,12 +963,56 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
     }
     apply_web_admin_config({}, s.web);  // a non-loopback --web-bind is refused too
     if (cl.original_port_override != -2) s.original_port = cl.original_port_override;
+    if (cl.sfco_port_override != -2) s.sfco_port = cl.sfco_port_override;
     if (cl.dns_port_override != -2) s.dns_port = cl.dns_port_override;
     if (cl.nat_port_override != -2) s.nat_port = cl.nat_port_override;
     if (cl.rt_key) s.rt_key_path = *cl.rt_key;
     if (cl.rt_elf) s.rt_elf_path = *cl.rt_elf;
+    if (!cl.sfco_rt_elfs.empty()) {
+        s.sfco_rt_elf_paths.clear();
+        for (const auto& item : cl.sfco_rt_elfs) {
+            std::size_t pos = 0;
+            while (pos < item.size()) {
+                const std::size_t sep = item.find_first_of(";,", pos);
+                std::string_view part =
+                    std::string_view(item).substr(pos, sep == std::string::npos ? std::string_view::npos : sep - pos);
+                while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+                while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
+                if (!part.empty()) s.sfco_rt_elf_paths.emplace_back(part);
+                if (sep == std::string::npos) break;
+                pos = sep + 1;
+            }
+        }
+    }
+    if (!cl.sfco_rt_keys.empty()) {
+        s.sfco_rt_key_paths.clear();
+        for (const auto& item : cl.sfco_rt_keys) {
+            std::size_t pos = 0;
+            while (pos < item.size()) {
+                const std::size_t sep = item.find_first_of(";,", pos);
+                std::string_view part =
+                    std::string_view(item).substr(pos, sep == std::string::npos ? std::string_view::npos : sep - pos);
+                while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+                while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
+                if (!part.empty()) s.sfco_rt_key_paths.emplace_back(part);
+                if (sep == std::string::npos) break;
+                pos = sep + 1;
+            }
+        }
+    }
+    if (cl.sfco_missions) s.sfco_missions_path = *cl.sfco_missions;
+    if (cl.sfco_http_port_override != -2) s.sfco_http_port = cl.sfco_http_port_override;
+    if (cl.sfco_https_port_override != -2) s.sfco_https_port = cl.sfco_https_port_override;
+    if (cl.sfco_dme_port_override != -2) s.sfco_dme_port = cl.sfco_dme_port_override;
+    if (s.role == "web") {
+        s.sfco_port = -1;
+        s.sfco_http_port = -1;
+        s.sfco_https_port = -1;
+        s.sfco_dme_port = -1;
+    }
     if (cl.dns_upstream) s.dns_upstream = *cl.dns_upstream;
     if (cl.bind) s.bind_text = *cl.bind;
+    if (cl.public_ip) cfg.public_ip = *cl.public_ip;
     if (cl.accounts) s.accounts_path = *cl.accounts;
     if (cl.policy) s.policy_path = *cl.policy;
     if (cl.log) s.log_path = *cl.log;
@@ -1014,6 +1112,59 @@ std::shared_ptr<const rtcrypto::RsaKey> load_rt_key(const Settings& s, std::stri
     return key;
 }
 
+struct LoadedSfcoKeys {
+    std::vector<std::shared_ptr<const rtcrypto::RsaKey>> rsa_keys;
+    std::optional<rtcrypto::SfcoCertKey> primary_tls;
+};
+
+LoadedSfcoKeys load_sfco_rt_keys(const Settings& s, std::string* detail) {
+    LoadedSfcoKeys out;
+    auto add_key = [&](rtcrypto::SfcoCertKey entry) {
+        for (const auto& existing : out.rsa_keys) {
+            if (existing->n == entry.key.n) {
+                if (!entry.cert.empty() && (!out.primary_tls || (out.primary_tls->app_id == 0 && entry.app_id != 0))) {
+                    out.primary_tls = std::move(entry);
+                }
+                return;
+            }
+        }
+        out.rsa_keys.push_back(std::make_shared<rtcrypto::RsaKey>(entry.key));
+        if (!entry.cert.empty()) {
+            if (!out.primary_tls || (out.primary_tls->app_id == 0 && entry.app_id != 0)) {
+                out.primary_tls = std::move(entry);
+            }
+        }
+    };
+    for (const auto& elf_path : s.sfco_rt_elf_paths) {
+        bool ok = false;
+        const std::string elf = read_file(elf_path, &ok);
+        if (!ok) throw std::runtime_error("cannot read sfco_rt_elf " + elf_path);
+        auto extracted = rtcrypto::read_sfco_elf_keys(
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(elf.data()), elf.size()));
+        if (extracted.empty()) {
+            throw std::runtime_error("sfco_rt_elf " + elf_path + ": no consistent 512-bit RSA key pair found");
+        }
+        for (auto& entry : extracted) add_key(std::move(entry));
+    }
+    for (const auto& key_path : s.sfco_rt_key_paths) {
+        bool ok = false;
+        const std::string text = read_file(key_path, &ok);
+        if (!ok) throw std::runtime_error("cannot read sfco_rt_key " + key_path);
+        rtcrypto::SfcoCertKey entry;
+        try {
+            entry = rtcrypto::parse_sfco_cert_key(text);
+        } catch (const std::exception& e) {
+            throw std::runtime_error("sfco_rt_key " + key_path + ": " + e.what());
+        }
+        add_key(std::move(entry));
+    }
+    if (detail && !out.rsa_keys.empty()) {
+        *detail = std::to_string(out.rsa_keys.size()) + " verified 512-bit key pair(s)" +
+                  (out.primary_tls ? ", SSL 3.0 certificate ready" : "");
+    }
+    return out;
+}
+
 // 134on5 (online_dns.hpp): the DNS responder's names and upstream from the settings. Throws on a bad address.
 struct DnsSetup {
     DnsResponder rules;
@@ -1052,6 +1203,20 @@ DnsSetup make_dns(const Settings& s) {
         for (const char* n : kOutbreakHostNames) d.rules.add(n, own);
 #endif
         d.summary += ", Outbreak (app01/snap01/regweb/kddi-mmbb) -> " + own_text;
+    }
+    bool sfco_dns_enabled = false;
+    for (const auto& gm : s.cfg.game_modules) {
+        if (gm.id == "sfco" && gm.status != "disabled" && gm.pool_mode == "local") {
+            sfco_dns_enabled = true;
+            break;
+        }
+    }
+    if (sfco_dns_enabled) {
+        d.rules.add("combatops.psp.online.scea.com", own);
+        d.rules.add("combatopspsp.online.scee.com", own);
+        d.rules.add("combatops.psp.online.scee.com", own);
+        d.rules.add("blob160.scea.com", own);
+        d.summary += ", Combat Ops (scea/scee) -> " + own_text;
     }
     std::stringstream names(s.dns_names);
     for (std::string item; std::getline(names, item, ',');) {
@@ -1104,13 +1269,17 @@ int run_sfco_prelogin(int argc, char** argv) try {
     for (int i = 4; i < argc; i += 2) {
         const std::string_view flag = argv[i], value = argv[i + 1];
         if (flag == "--original-rt-key" && !value.empty()) settings.rt_key_path = value;
+        else if (flag == "--sfco-rt-elf" && !value.empty()) settings.sfco_rt_elf_paths.emplace_back(value);
+        else if (flag == "--sfco-rt-key" && !value.empty()) settings.sfco_rt_key_paths.emplace_back(value);
         else if (flag == "--run-seconds") {
             auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), seconds);
             if (ec != std::errc{} || end != value.data() + value.size() || seconds < 1 || seconds > 1500) return usage();
         } else return usage();
     }
-    std::string detail;
+    std::string detail, sfco_detail;
     const auto key = load_rt_key(settings, &detail);
+    const auto sfco_keys = load_sfco_rt_keys(settings, &sfco_detail);
+    const bool have_transport_key = (key != nullptr) || !sfco_keys.rsa_keys.empty();
     auto& cfg = settings.cfg;
     cfg.public_ip = ip_text(*ip);
     cfg.original_port = 10071;
@@ -1157,6 +1326,7 @@ int run_sfco_prelogin(int argc, char** argv) try {
         if (!local(addr) || peers.size() >= 16) return rt.close(id);
         auto& peer = peers.emplace(id, Peer{RtSession(0, addr), Clock::now()}).first->second;
         peer.session.set_security(key);
+        peer.session.set_sfco_keys(sfco_keys.rsa_keys);
         server.on_connect(id, addr, ClientKind::Original);
         stage("TCP connected");
     };
@@ -1172,7 +1342,7 @@ int run_sfco_prelogin(int argc, char** argv) try {
                 return rt.abort(id);
             }
             stage("hello started");
-            if (!key) {
+            if (!have_transport_key) {
                 stage("stopped: transport key not configured");
                 return rt.abort(id);
             }
@@ -1249,7 +1419,7 @@ int run_sfco_prelogin(int argc, char** argv) try {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     stage("pre-login ready");
-    if (!key) stage("transport key not configured: hello observation only");
+    if (!have_transport_key) stage("transport key not configured: hello observation only");
     const auto deadline = Clock::now() + std::chrono::seconds(seconds);
     while (!g_stop && Clock::now() < deadline) {
         rt.poll(10, transport);
@@ -1399,6 +1569,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "--config") cl.config_path = next();
         else if (a == "--bind") cl.bind = next();
+        else if (a == "--public-ip") cl.public_ip = next();
         else if (a == "--port") cl.port_override = std::atoi(next().c_str());
         else if (a == "--accounts") cl.accounts = next();
         else if (a == "--policy") cl.policy = next();
@@ -1419,6 +1590,18 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             const std::string v = next();
             cl.original_port_override = v == "any" ? 0 : v == "off" ? -1 : std::atoi(v.c_str());
             if (cl.original_port_override < -1 || cl.original_port_override > 65535) return usage();
+        }
+        else if (a == "--sfco-port") {
+            const std::string v = next();
+            if (v.empty()) return usage();
+            if (v == "off" || v == "-1") cl.sfco_port_override = -1;
+            else if (v == "any" || v == "0") cl.sfco_port_override = 0;
+            else {
+                char* end = nullptr;
+                const long p = std::strtol(v.c_str(), &end, 10);
+                if (!end || *end != '\0' || p < 1 || p > 65535) return usage();
+                cl.sfco_port_override = static_cast<int>(p);
+            }
         }
         else if (a == "--dns") {
             const std::string v = next();
@@ -1467,6 +1650,37 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         else if (a == "--game-only") cl.role = "game";
         else if (a == "--original-rt-key") cl.rt_key = next();
         else if (a == "--original-rt-elf") cl.rt_elf = next();
+        else if (a == "--sfco-rt-elf") {
+            const std::string v = next();
+            if (v.empty()) return usage();
+            cl.sfco_rt_elfs.push_back(v);
+        }
+        else if (a == "--sfco-rt-key") {
+            const std::string v = next();
+            if (v.empty()) return usage();
+            cl.sfco_rt_keys.push_back(v);
+        }
+        else if (a == "--sfco-missions") {
+            const std::string v = next();
+            if (v.empty()) return usage();
+            cl.sfco_missions = v;
+        }
+        else if (a == "--sfco-http-port" || a == "--sfco-https-port" || a == "--sfco-dme-port") {
+            const std::string v = next();
+            if (v.empty()) return usage();
+            int parsed = -2;
+            if (v == "off" || v == "0") parsed = -1;
+            else if (v == "any") parsed = 0;
+            else {
+                char* end = nullptr;
+                const long p = std::strtol(v.c_str(), &end, 10);
+                if (!end || *end != '\0' || p < 1 || p > 65535) return usage();
+                parsed = static_cast<int>(p);
+            }
+            if (a == "--sfco-http-port") cl.sfco_http_port_override = parsed;
+            else if (a == "--sfco-https-port") cl.sfco_https_port_override = parsed;
+            else cl.sfco_dme_port_override = parsed;
+        }
         else if (a == "--parent-pid") parent_pid = std::strtoul(next().c_str(), nullptr, 10);
         else if (a == "--data-dir") data_dir = next();
         else if (a == "--empty" && mode == ServerMode::Import) import_empty = true;
@@ -1576,6 +1790,15 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 report("original_rt_key", false, e.what());
             }
         }
+        if (!s.sfco_rt_elf_paths.empty() || !s.sfco_rt_key_paths.empty()) {
+            try {
+                std::string sfco_detail;
+                (void)load_sfco_rt_keys(s, &sfco_detail);
+                report("sfco_rt", true, sfco_detail);
+            } catch (const std::exception& e) {
+                report("sfco_rt", false, e.what());
+            }
+        }
         const auto web_detail = [](const auto& web) {
             if (!web.enabled) return std::string("off");
             return "on, http://" + web.bind + ":" + std::to_string(web.port) +
@@ -1639,12 +1862,23 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
     }
 
     // 133on1: the original clients' listener (SCE-RT); their connection ids carry kOriginalConn so the server core
-    // and the two TCP servers keep them apart.
-    TcpServer original;
+    // and the TCP servers keep them apart. Dedicated Combat Ops SCE-RT connections on sfco_tcp also carry
+    // kSfcoListenerConn inside rt_sessions / rt_live.
+    TcpServer original, sfco_tcp;
     constexpr std::uint32_t kOriginalConn = 0x40000000u;
-    if (s.original_port >= 0 && !original.listen(*bind_ip, static_cast<std::uint16_t>(s.original_port), &error)) {
+    constexpr std::uint32_t kSfcoListenerConn = 0x20000000u;
+    const bool original_open = (s.role != "web" && s.original_port >= 0);
+    if (original_open && !original.listen(*bind_ip, static_cast<std::uint16_t>(s.original_port), &error)) {
         std::cerr << "omega_server: original-client port " << s.original_port << " failed: " << error << "\n";
         log("omega_server: original-client port " + std::to_string(s.original_port) + " failed: " + error);
+        return 1;
+    }
+    const bool sfco_shares_original =
+        (original_open && s.sfco_port > 0 && s.original_port > 0 && s.sfco_port == s.original_port);
+    const bool sfco_tcp_open = (s.role != "web" && s.sfco_port >= 0 && !sfco_shares_original);
+    if (sfco_tcp_open && !sfco_tcp.listen(*bind_ip, static_cast<std::uint16_t>(s.sfco_port), &error)) {
+        std::cerr << "omega_server: sfco-port " << s.sfco_port << " failed: " << error << "\n";
+        log("omega_server: sfco-port " + std::to_string(s.sfco_port) + " failed: " + error);
         return 1;
     }
     std::map<std::uint32_t, RtSession> rt_sessions;
@@ -1748,6 +1982,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         }
     } web_log_reset{log_mutex, web_log};
     std::shared_ptr<const rtcrypto::RsaKey> rt_key;
+    LoadedSfcoKeys sfco_rt;
     std::optional<DnsSetup> dns_setup;
     UdpSocket dns_socket, dns_upstream_socket;
     DnsForwarder dns_forwarder;
@@ -1755,6 +1990,11 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         std::string detail;
         rt_key = load_rt_key(s, &detail);
         if (rt_key) log("original clients: RT security key " + detail);
+        if (!s.sfco_rt_elf_paths.empty() || !s.sfco_rt_key_paths.empty()) {
+            std::string sfco_detail;
+            sfco_rt = load_sfco_rt_keys(s, &sfco_detail);
+            if (!sfco_detail.empty()) log("Combat Ops RT security: " + sfco_detail);
+        }
         if (s.role != "web" && s.uya_lobby_port) {
             if (!rt_key || !s.rt_encrypt_replies)
                 throw std::runtime_error("shared UYA routing requires encrypted original RT with a verified key");
@@ -1833,7 +2073,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         ServerConfig cfg = s.cfg;
         cfg.port = s.role == "web" ? s.cfg.port : tcp.port();
         cfg.relay_port = udp.is_open() ? udp.port() : 0;
-        cfg.original_port = s.original_port >= 0 ? original.port() : 0;
+        cfg.original_port = original_open ? original.port() : 0;
+        cfg.sfco_port = sfco_tcp_open ? sfco_tcp.port() : (sfco_shares_original ? original.port() : 0);
         cfg.nat_port = nat_socket.is_open() ? nat_socket.port()
                                             : (s.nat_port > 0 ? static_cast<std::uint16_t>(s.nat_port) : 0);
         if (rt_key) cfg.uya_rsa_public_key = rt_key->n;
@@ -1859,6 +2100,73 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             } else {
                 uya_dme.reset();
             }
+        }
+        std::optional<SfcoSvoServer> sfco_svo;
+        if (s.sfco_http_port >= 0 && s.role != "web") {
+            const auto want_http = static_cast<std::uint16_t>(s.sfco_http_port);
+            std::uint16_t want_https = 0;
+            if (sfco_rt.primary_tls && s.sfco_https_port != -1) {
+                if (s.sfco_https_port > 0) want_https = static_cast<std::uint16_t>(s.sfco_https_port);
+                else if (s.sfco_https_port == 0) want_https = 0;  // OS-picked: pass 10072 with ephemeral fallback or 0
+                else want_https = (want_http == 0) ? 0 : 10072;
+            }
+            if (sfco_rt.primary_tls && s.sfco_https_port == 0) {
+                // Explicit `any`: pick ephemeral port by passing 10072 or binding 0 directly.
+                TcpServer probe_tls;
+                std::string ign;
+                if (probe_tls.listen(*bind_ip, 0, &ign)) want_https = probe_tls.port();
+            }
+            sfco_svo.emplace(cfg.public_ip, *bind_ip, want_http, want_https, sfco_rt.primary_tls,
+                             std::filesystem::path{}, log);
+            std::string svo_err;
+            if (sfco_svo->start(&svo_err)) {
+                cfg.sfco_start_port = sfco_svo->http_port();
+                cfg.sfco_https_port = sfco_svo->https_port();
+                log("Combat Ops SVO: HTTP " + first_bind + ":" + std::to_string(cfg.sfco_start_port) +
+                    (cfg.sfco_https_port
+                         ? (" + SSL 3.0 HTTPS :" + std::to_string(cfg.sfco_https_port))
+                         : " (SVO_STATE fallback mode)"));
+            } else {
+                sfco_svo.reset();
+                cfg.sfco_start_port = 0;
+                cfg.sfco_https_port = 0;
+                log("Combat Ops SVO listener failed: " + svo_err);
+            }
+        } else {
+            cfg.sfco_start_port = 0;
+            cfg.sfco_https_port = 0;
+        }
+        std::optional<SfcoDmeServer> sfco_dme;
+        const bool have_any_sfco_key = !sfco_rt.rsa_keys.empty() || rt_key != nullptr;
+        if ((original_open || sfco_tcp_open) && s.role != "web" && s.sfco_dme_port != -1 &&
+            (have_any_sfco_key || s.sfco_dme_port >= 0)) {
+            const bool ephemeral_rt = (sfco_tcp_open && s.sfco_port == 0) || (!sfco_tcp_open && s.original_port == 0);
+            const std::uint16_t want_dme =
+                s.sfco_dme_port > 0 ? static_cast<std::uint16_t>(s.sfco_dme_port)
+                                    : ((s.sfco_dme_port == 0 || ephemeral_rt) ? 0 : 10074);
+            const std::uint16_t want_udp = (want_dme == 0) ? 0 : cfg.sfco_dme_udp_base;
+            sfco_dme.emplace(cfg.public_ip, *bind_ip, want_dme, want_udp, sfco_rt.rsa_keys, rt_key, log);
+            std::string sfco_dme_err;
+            if (sfco_dme->start(&sfco_dme_err)) {
+                cfg.sfco_dme_port = sfco_dme->tcp_port();
+                log("Combat Ops DME: TCP " + first_bind + ":" + std::to_string(cfg.sfco_dme_port) +
+                    " + Aux UDP base :" + std::to_string(want_udp));
+            } else if (want_dme != 0) {
+                sfco_dme.emplace(cfg.public_ip, *bind_ip, 0, 0, sfco_rt.rsa_keys, rt_key, log);
+                if (sfco_dme->start(&sfco_dme_err)) {
+                    cfg.sfco_dme_port = sfco_dme->tcp_port();
+                    log("Combat Ops DME: TCP " + first_bind + ":" + std::to_string(cfg.sfco_dme_port) + " (fallback port)");
+                } else {
+                    sfco_dme.reset();
+                    cfg.sfco_dme_port = 0;
+                    log("Combat Ops DME listener failed: " + sfco_dme_err);
+                }
+            } else {
+                sfco_dme.reset();
+                cfg.sfco_dme_port = 0;
+            }
+        } else {
+            cfg.sfco_dme_port = 0;
         }
         AccountStore accounts(s.accounts_path, s.iterations);
         accounts.set_backups(s.backups, s.backup_interval);
@@ -1927,28 +2235,36 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                     tcp.send(conn, std::move(frame));
                     return;
                 }
+                const std::uint32_t rt_id = conn & ~kOriginalConn;
+                TcpServer& target_rt = (rt_id & kSfcoListenerConn) ? sfco_tcp : original;
+                const std::uint32_t raw_conn = rt_id & ~kSfcoListenerConn;
                 FrameReader r;  // 133on1: the core's frame, re-wrapped as the original's RT message
                 r.feed(frame);
                 while (auto f = r.next()) {
                     std::string note;
                     auto bytes = RtSession::from_server_frame(*f, &note);
-                    const auto rs = rt_sessions.find(conn & ~kOriginalConn);
+                    const auto rs = rt_sessions.find(rt_id);
                     if (rs != rt_sessions.end() && !bytes.empty())
                         bytes = rs->second.seal(bytes);  // 134on5: encrypted after the key exchange
-                    if (!note.empty()) log("rt conn " + std::to_string(conn & ~kOriginalConn) + ": " + note);
+                    if (!note.empty()) log("rt conn " + std::to_string(rt_id) + ": " + note);
                     if (!bytes.empty()) {
                         if (!(f->type == rt::MemoryPoke && f->body.size() >= 512)) {
-                            log("rt conn " + std::to_string(conn & ~kOriginalConn) + " <- Medius " + std::to_string(f->type) +
+                            log("rt conn " + std::to_string(rt_id) + " <- Medius " + std::to_string(f->type) +
                                 " (" + std::to_string(f->body.size()) + " bytes)" +
                                 (rs != rt_sessions.end() && rs->second.combat_ops() ? "" : ": " + hex_preview(f->body, 32)));
                         }
-                        original.send(conn & ~kOriginalConn, std::move(bytes));
+                        target_rt.send(raw_conn, std::move(bytes));
                     }
                 }
             },
             [&](std::uint32_t conn) {
-                if (conn & kOriginalConn) original.close(conn & ~kOriginalConn);
-                else tcp.close(conn);
+                if (conn & kOriginalConn) {
+                    const std::uint32_t rt_id = conn & ~kOriginalConn;
+                    if (rt_id & kSfcoListenerConn) sfco_tcp.close(rt_id & ~kSfcoListenerConn);
+                    else original.close(rt_id);
+                } else {
+                    tcp.close(conn);
+                }
             },
             log, unix_now);
         server.set_p2p_relay_bind_ip(*bind_ip);
@@ -2147,6 +2463,11 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         });
         web.attach(&server);  // 134web1: this life's server (a restart signs the web admins out)
         player_web.attach(&server);
+        if (!s.sfco_missions_path.empty()) {
+            server.sfco_missions().set_file(s.sfco_missions_path);
+            server.sfco_missions().load();
+        }
+        if (sfco_svo) sfco_svo->attach(&server);
         server.set_policy_file(s.policy_path, s.backups);
         server.stats() = std::move(stats);
         server.social() = std::move(social);
@@ -2186,9 +2507,11 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 " relay_idle=" + std::to_string(cfg.relay_idle) + ")");
         else
             log("relay: off (relay_port=0)");
-        if (s.original_port >= 0)
+        if (original_open)
             log("original clients (SCE-RT, " + std::string(rt_key ? "encrypted or unencrypted" : "unencrypted only") +
                 "): TCP " + first_bind + ":" + std::to_string(original.port()) + " (ONLINE.md 8.4, 8.7)");
+        if (sfco_tcp_open)
+            log("Combat Ops Medius (SCE-RT): TCP " + first_bind + ":" + std::to_string(sfco_tcp.port()));
 
         auto last_flush = std::chrono::steady_clock::now();
         auto last_relay_log = last_flush, last_parent_check = last_flush;
@@ -2203,77 +2526,93 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             update_player_data([&] { server.on_frame(conn, f); });
         };
         events.disconnected = [&](std::uint32_t conn) { update_player_data([&] { server.on_disconnect(conn); }); };
-        TcpServer::Events rt_events;
-        rt_events.connected = [&](std::uint32_t conn, std::uint32_t ip) {
-            rt_sessions.erase(conn);
-            rt_live.erase(conn);
-            const std::string from = std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 0xff) + "." +
-                                     std::to_string((ip >> 8) & 0xff) + "." + std::to_string(ip & 0xff);
-            std::uint16_t index = 0;
-            for (std::uint16_t i = 1; i < 32 && !index; ++i)
-                if (std::none_of(rt_live.begin(), rt_live.end(), [i](const auto& e) { return e.second.index == i; }))
-                    index = i;
-            if (!index) index = static_cast<std::uint16_t>(1 + ((conn - 1) % 31));
-            rt_live[conn] = RtLive{index, ip, steady_ms(), false};
-            rt_sessions.emplace(conn, RtSession(index, ip));
-            rt_sessions.at(conn).set_security(rt_key, s.rt_encrypt_replies);
-            if (uya_mas_gateway) rt_sessions.at(conn).enable_uya_handoff();
-            log("rt conn " + std::to_string(conn) + " connected from " + from + " (original client, index " +
-                std::to_string(index) + ")");
-            server.on_connect(conn | kOriginalConn, ip, ClientKind::Original);
-        };
-        rt_events.raw = [&](std::uint32_t conn, std::span<const std::uint8_t> bytes) {
-            if (uya_mas_gateway && uya_mas_gateway->contains(conn)) {
-                if (!uya_mas_gateway->queue(conn, bytes, steady_ms())) {
-                    log("UYA gateway: backend send queue limit exceeded");
-                    original.abort(conn);
-                }
-                return;
-            }
-            auto it = rt_sessions.find(conn);
-            if (it == rt_sessions.end()) return;
-            if (auto lv = rt_live.find(conn); lv != rt_live.end()) lv->second.last_ms = steady_ms();
-            if (!uya_mas_gateway)
-                log("rt conn " + std::to_string(conn) + " -> " + std::to_string(bytes.size()) + " byte(s): " +
-                    hex_preview(bytes, 64));
-            auto out = it->second.feed(bytes);
-            for (const auto& line : out.log) log("rt conn " + std::to_string(conn) + ": " + line);
-            if (out.uya) {
-                const auto ip = rt_live.at(conn).peer_ip;
-                if (!uya_mas_gateway->attach(conn, ip, std::move(*out.uya), steady_ms())) {
-                    log("UYA gateway: could not open the private authentication backend");
-                    original.abort(conn);
+        auto make_rt_events = [&](TcpServer& listener, std::uint32_t id_flag, bool allow_uya_gateway) {
+            TcpServer::Events ev;
+            ev.connected = [&, id_flag, allow_uya_gateway](std::uint32_t raw_conn, std::uint32_t ip) {
+                const std::uint32_t rt_id = raw_conn | id_flag;
+                rt_sessions.erase(rt_id);
+                rt_live.erase(rt_id);
+                const std::string from = std::to_string(ip >> 24) + "." + std::to_string((ip >> 16) & 0xff) + "." +
+                                         std::to_string((ip >> 8) & 0xff) + "." + std::to_string(ip & 0xff);
+                std::uint16_t index = 0;
+                for (std::uint16_t i = 1; i < 32 && !index; ++i)
+                    if (std::none_of(rt_live.begin(), rt_live.end(), [i](const auto& e) { return e.second.index == i; }))
+                        index = i;
+                if (!index) index = static_cast<std::uint16_t>(1 + ((raw_conn - 1) % 31));
+                rt_live[rt_id] = RtLive{index, ip, steady_ms(), false};
+                rt_sessions.emplace(rt_id, RtSession(index, ip));
+                rt_sessions.at(rt_id).set_security(rt_key, s.rt_encrypt_replies);
+                rt_sessions.at(rt_id).set_sfco_keys(sfco_rt.rsa_keys);
+                if (allow_uya_gateway && uya_mas_gateway) rt_sessions.at(rt_id).enable_uya_handoff();
+                log("rt conn " + std::to_string(rt_id) + " connected from " + from + " (original client, index " +
+                    std::to_string(index) + ")");
+                server.on_connect(rt_id | kOriginalConn, ip, ClientKind::Original);
+            };
+            ev.raw = [&, id_flag, allow_uya_gateway](std::uint32_t raw_conn, std::span<const std::uint8_t> bytes) {
+                const std::uint32_t rt_id = raw_conn | id_flag;
+                if (allow_uya_gateway && uya_mas_gateway && uya_mas_gateway->contains(raw_conn)) {
+                    if (!uya_mas_gateway->queue(raw_conn, bytes, steady_ms())) {
+                        log("UYA gateway: backend send queue limit exceeded");
+                        listener.abort(raw_conn);
+                    }
                     return;
                 }
-                if (!out.to_client.empty()) original.send(conn, std::move(out.to_client));
-                rt_sessions.erase(it);
-                rt_live.erase(conn);
-                update_player_data([&] { server.on_disconnect(conn | kOriginalConn); });
-                return;
-            }
-            if (out.connected && !server.accept_original_client(conn | kOriginalConn, out.app_id,
-                                                                it->second.client_info(), out.connect_session_key)) {
-                original.close(conn);
-                return;
-            }
-            if (out.connected) log("rt conn " + std::to_string(conn) + ": connect accepted");
-            if (!out.to_client.empty()) original.send(conn, std::move(out.to_client));
-            for (const auto& f : out.medius) {
-                ++frames_this_tick;
-                log("rt conn " + std::to_string(conn) + " -> Medius " + std::to_string(f.type) + " (" +
-                    std::to_string(f.body.size()) + " bytes)" + (it->second.combat_ops() ? "" : ": " + hex_preview(f.body, 32)));
-                update_player_data([&] { server.on_frame(conn | kOriginalConn, f); });
-            }
-            if (out.close) original.close(conn);
+                auto it = rt_sessions.find(rt_id);
+                if (it == rt_sessions.end()) return;
+                if (auto lv = rt_live.find(rt_id); lv != rt_live.end()) lv->second.last_ms = steady_ms();
+                const bool hide_wire_bytes =
+                    it->second.combat_ops() || (!bytes.empty() && bytes.front() == rtmsg::ClientHello);
+                if ((!allow_uya_gateway || !uya_mas_gateway) && !hide_wire_bytes)
+                    log("rt conn " + std::to_string(rt_id) + " -> " + std::to_string(bytes.size()) + " byte(s): " +
+                        hex_preview(bytes, 64));
+                auto out = it->second.feed(bytes);
+                for (const auto& line : out.log) log("rt conn " + std::to_string(rt_id) + ": " + line);
+                if (allow_uya_gateway && out.uya) {
+                    const auto ip = rt_live.at(rt_id).peer_ip;
+                    if (!uya_mas_gateway->attach(raw_conn, ip, std::move(*out.uya), steady_ms())) {
+                        log("UYA gateway: could not open the private authentication backend");
+                        listener.abort(raw_conn);
+                        return;
+                    }
+                    if (!out.to_client.empty()) listener.send(raw_conn, std::move(out.to_client));
+                    rt_sessions.erase(it);
+                    rt_live.erase(rt_id);
+                    update_player_data([&] { server.on_disconnect(rt_id | kOriginalConn); });
+                    return;
+                }
+                if (out.connected && it->second.combat_ops()) {
+                    if (const auto* active_key = it->second.active_rsa_key()) {
+                        server.set_conn_sfco_rsa_public_key(rt_id | kOriginalConn, active_key->n);
+                    }
+                }
+                if (out.connected && !server.accept_original_client(rt_id | kOriginalConn, out.app_id,
+                                                                    it->second.client_info(), out.connect_session_key)) {
+                    listener.close(raw_conn);
+                    return;
+                }
+                if (out.connected) log("rt conn " + std::to_string(rt_id) + ": connect accepted");
+                if (!out.to_client.empty()) listener.send(raw_conn, std::move(out.to_client));
+                for (const auto& f : out.medius) {
+                    ++frames_this_tick;
+                    log("rt conn " + std::to_string(rt_id) + " -> Medius " + std::to_string(f.type) + " (" +
+                        std::to_string(f.body.size()) + " bytes)" + (it->second.combat_ops() ? "" : ": " + hex_preview(f.body, 32)));
+                    update_player_data([&] { server.on_frame(rt_id | kOriginalConn, f); });
+                }
+                if (out.close) listener.close(raw_conn);
+            };
+            ev.frame = [](std::uint32_t, const Frame&) {};
+            ev.disconnected = [&, id_flag, allow_uya_gateway](std::uint32_t raw_conn) {
+                const std::uint32_t rt_id = raw_conn | id_flag;
+                if (allow_uya_gateway && uya_mas_gateway && uya_mas_gateway->detach(raw_conn)) return;
+                rt_sessions.erase(rt_id);
+                if (!rt_live.erase(rt_id)) return;
+                log("rt conn " + std::to_string(rt_id) + " closed");
+                update_player_data([&] { server.on_disconnect(rt_id | kOriginalConn); });
+            };
+            return ev;
         };
-        rt_events.frame = [](std::uint32_t, const Frame&) {};
-        rt_events.disconnected = [&](std::uint32_t conn) {
-            if (uya_mas_gateway && uya_mas_gateway->detach(conn)) return;
-            rt_sessions.erase(conn);
-            if (!rt_live.erase(conn)) return;
-            log("rt conn " + std::to_string(conn) + " closed");
-            update_player_data([&] { server.on_disconnect(conn | kOriginalConn); });
-        };
+        TcpServer::Events rt_events = make_rt_events(original, 0u, true);
+        TcpServer::Events sfco_rt_events = make_rt_events(sfco_tcp, kSfcoListenerConn, false);
         TcpServer::Events uya_lobby_events;
         uya_lobby_events.connected = [&](std::uint32_t conn, std::uint32_t ip) {
             if (uya_lobby.connection_count() > 256) {
@@ -2337,31 +2676,39 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             // sessions are still closed and the stores saved).
             const bool pending_now = server.lifecycle_pending() == OmegaServer::Lifecycle::Shutdown;
             if (g_stop && !pending_now) request_shutdown("the server is stopping");
+            const bool any_rt_open = (original_open || sfco_tcp_open);
             const int poll_ms = (passwords.outstanding() || server.p2p_relay().active_world_count() > 0)
                                     ? 1
-                                    : (s.original_port >= 0 ? 20 : 50);
+                                    : (any_rt_open ? 20 : 50);
             tcp.poll(poll_ms, events, relay ? &udp : nullptr);
-            if (s.original_port >= 0) {
-                original.poll(0, rt_events);
-                if (uya_dme) uya_dme->poll(0);
+            if (sfco_svo) sfco_svo->poll(0);
+            if (original_open) original.poll(0, rt_events);
+            if (sfco_tcp_open) sfco_tcp.poll(0, sfco_rt_events);
+            if (uya_dme) uya_dme->poll(0);
+            if (sfco_dme) sfco_dme->poll(0);
+            if (original_open) {
 #ifdef OPENMEDIUS_UMBRELLANET
                 if (outbreak_host) outbreak_host->poll(0);
 #endif
-                const std::uint64_t now_ms = steady_ms();
-                for (auto& [conn, lv] : rt_live) {
-                    if (lv.closing || now_ms - lv.last_ms < kRtIdleMs) continue;
-                    lv.closing = true;
-                    log("rt conn " + std::to_string(conn) + " idle for " + std::to_string(kRtIdleMs / 1000) +
-                        " s: closed (frees client index " + std::to_string(lv.index) + ")");
-                    original.close(conn);
-                }
                 if (uya_mas_gateway) {
+                    const std::uint64_t now_ms = steady_ms();
                     uya_mas_gateway->poll(original, now_ms, log);
                     uya_lobby.poll(0, uya_lobby_events);
                     const auto lobby_now = steady_ms();
                     for (const auto& [conn, peer] : uya_lobby_peers)
                         if (lobby_now - peer.started >= 5000) uya_lobby.abort(conn);
                     uya_mls_gateway->poll(uya_lobby, lobby_now, log);
+                }
+            }
+            if (any_rt_open) {
+                const std::uint64_t now_ms = steady_ms();
+                for (auto& [rt_id, lv] : rt_live) {
+                    if (lv.closing || now_ms - lv.last_ms < kRtIdleMs) continue;
+                    lv.closing = true;
+                    log("rt conn " + std::to_string(rt_id) + " idle for " + std::to_string(kRtIdleMs / 1000) +
+                        " s: closed (frees client index " + std::to_string(lv.index) + ")");
+                    if (rt_id & kSfcoListenerConn) sfco_tcp.close(rt_id & ~kSfcoListenerConn);
+                    else original.close(rt_id);
                 }
             }
             if (web_open) {  // 134web1
