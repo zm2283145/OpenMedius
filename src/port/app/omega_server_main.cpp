@@ -2514,6 +2514,12 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 sfco_svo->set_data_guard([&](const std::function<void()>& fn) { update_player_data(fn); });
             }
         }
+        if (sfco_dme) {
+            sfco_dme->set_on_player_disconnected(
+                [&](std::uint32_t world_id, const std::string& session_key, bool any_left) {
+                    update_player_data([&] { server.on_psp_dme_disconnect(world_id, session_key, any_left); });
+                });
+        }
         server.set_policy_file(s.policy_path, s.backups);
         server.stats() = std::move(stats);
         server.social() = std::move(social);
@@ -2723,9 +2729,13 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             const bool pending_now = server.lifecycle_pending() == OmegaServer::Lifecycle::Shutdown;
             if (g_stop && !pending_now) request_shutdown("the server is stopping");
             const bool any_rt_open = (original_open || sfco_tcp_open);
-            const int poll_ms = (passwords.outstanding() || server.p2p_relay().active_world_count() > 0)
-                                    ? 1
-                                    : (any_rt_open ? 20 : 50);
+            const bool fast_psp =
+                (sfco_svo && sfco_svo->has_active_connections()) ||
+                (sfco_dme && sfco_dme->has_active_clients());
+            const int poll_ms =
+                (passwords.outstanding() || server.p2p_relay().active_world_count() > 0 || fast_psp)
+                    ? 1
+                    : (any_rt_open ? 5 : 50);
             tcp.poll(poll_ms, events, relay ? &udp : nullptr);
             if (sfco_svo) sfco_svo->poll(0);
             if (original_open) original.poll(0, rt_events);
@@ -2863,6 +2873,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             } else {
                 server.tick(!s.postgres_shared);
             }
+            if (sfco_svo) sfco_svo->poll(0);
+            if (sfco_dme) sfco_dme->poll(0);
             ending = server.lifecycle_due();
             if (!s.postgres_shared && now - last_flush > std::chrono::seconds(30)) {
                 server.flush_stats();

@@ -4089,6 +4089,15 @@ void OmegaServer::on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req
     g.game_name = get_str(req, 0x38, 64);
     g.password = get_str(req, 0x78, 32);
     g.game_host_type = get_i32(req, 0xe0);
+    const int max_allowed = std::max(config_.max_players, 8);
+    if (!module || module->status != "online" || g.app_id != c.app_id ||
+        g.game_host_type != 4 || g.min_players < 0 || g.min_players > g.max_players ||
+        g.max_players < 1 || g.max_players > max_allowed ||
+        g.game_name.empty() || g.game_name.size() > 63 || g.password.size() > 31) {
+        put_i32(r, kStatusOffset, status::RequestDenied);
+        send(c.id, mid::sfco::CreateGameResponse, r);
+        return;
+    }
     if (c.world_id != 0) {
         if (const auto existing = games_.find(c.world_id);
             existing != games_.end() && existing->second.world_status != kWorldClosed &&
@@ -4098,15 +4107,7 @@ void OmegaServer::on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req
             send(c.id, mid::sfco::CreateGameResponse, r);
             return;
         }
-    }
-    const int max_allowed = std::max(config_.max_players, 8);
-    if (!module || module->status != "online" || g.app_id != c.app_id || c.world_id ||
-        g.game_host_type != 4 || g.min_players < 0 || g.min_players > g.max_players ||
-        g.max_players < 1 || g.max_players > max_allowed ||
-        g.game_name.empty() || g.game_name.size() > 63 || g.password.size() > 31) {
-        put_i32(r, kStatusOffset, status::RequestDenied);
-        send(c.id, mid::sfco::CreateGameResponse, r);
-        return;
+        leave_world(c);
     }
     g.world_id = next_world_++;
     g.host_conn = c.id;
@@ -8225,6 +8226,33 @@ void OmegaServer::set_conn_sfco_rsa_public_key(std::uint32_t conn, const std::ar
     }
 }
 
+void OmegaServer::on_psp_dme_disconnect(std::uint32_t world_id, std::string_view session_key, bool any_left) {
+    if (world_id == 0) return;
+    const auto git = games_.find(world_id);
+    if (git == games_.end() || !games::is_psp_syphon(git->second.app_id)) return;
+
+    Conn* member = nullptr;
+    if (!session_key.empty()) {
+        for (auto& [cid, c] : conns_) {
+            (void)cid;
+            if (!c.closing && c.world_id == world_id && c.session_key == session_key) {
+                member = &c;
+                break;
+            }
+        }
+    }
+
+    if (!any_left || (member && member->id == git->second.host_conn)) {
+        close_world(world_id, "dme disconnected");
+        broadcast_roster();
+        return;
+    }
+    if (member) {
+        leave_world(*member);
+        broadcast_roster();
+    }
+}
+
 std::int32_t OmegaServer::authenticate_sfco_ticket(std::span<const std::uint8_t> ticket,
                                                    std::optional<std::array<std::uint8_t, 16>> open_psid,
                                                    std::uint32_t peer_ip, std::uint32_t* account_id_out,
@@ -8900,6 +8928,8 @@ void OmegaServer::shutdown_sessions(const std::string& reason) {
     }
     flush_stats();
     save_social();
+    sfco_missions_.flush();
+    sfls_missions_.flush();
     flush_stores(true);
     log("lifecycle: " + std::to_string(conns_.size()) + " connection(s) closed (" + reason + ")");
     stop_ = Stop{};

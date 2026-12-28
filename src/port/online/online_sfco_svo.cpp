@@ -927,7 +927,44 @@ std::optional<std::vector<std::uint8_t>> SfcoMissionStore::decode_base64(std::st
     return omega::online::decode_base64(text);
 }
 
+SfcoMissionStore::~SfcoMissionStore() noexcept {
+    try {
+        flush();
+    } catch (...) {
+    }
+}
+
+SfcoMissionStore::SfcoMissionStore(SfcoMissionStore&& other) noexcept
+    : file_(std::move(other.file_)),
+      next_id_(other.next_id_),
+      missions_(std::move(other.missions_)),
+      lists_(std::move(other.lists_)),
+      dirty_(other.dirty_) {
+    other.dirty_ = false;
+}
+
+SfcoMissionStore& SfcoMissionStore::operator=(SfcoMissionStore&& other) noexcept {
+    if (this != &other) {
+        try {
+            flush();
+        } catch (...) {
+        }
+        file_ = std::move(other.file_);
+        next_id_ = other.next_id_;
+        missions_ = std::move(other.missions_);
+        lists_ = std::move(other.lists_);
+        dirty_ = other.dirty_;
+        other.dirty_ = false;
+    }
+    return *this;
+}
+
+void SfcoMissionStore::flush() const {
+    if (dirty_) save();
+}
+
 void SfcoMissionStore::load() {
+    dirty_ = false;
     if (file_.empty() || !std::filesystem::exists(file_)) return;
     std::ifstream in(file_, std::ios::binary);
     if (!in) return;
@@ -988,6 +1025,7 @@ void SfcoMissionStore::load() {
 }
 
 void SfcoMissionStore::save() const {
+    dirty_ = false;
     if (file_.empty()) return;
     ExtWriter w;
     w.u32(2);
@@ -1100,7 +1138,7 @@ const SfcoMissionStore::Mission* SfcoMissionStore::increment_download(std::int32
     const auto it = missions_.find(id);
     if (it == missions_.end() || it->second.hidden || it->second.raw_data.empty()) return nullptr;
     ++it->second.downloads;
-    save();
+    dirty_ = true;
     return &it->second;
 }
 
@@ -1450,9 +1488,10 @@ bool SfcoSvoServer::start(std::string* error) {
         if (st == SfcoHttpReader::State::Incomplete) return;
         SfcoHttpReply reply;
         if (st == SfcoHttpReader::State::Error) {
-            reply = SfcoHttpReply::text(it->second.reader.error_status(), "text/xml", "<XML/>");
-        } else if (data_guard_) {
-            data_guard_([&] { reply = handle_request(it->second.reader.request(), it->second.peer_ip, false); });
+            const int err = it->second.reader.error_status();
+            log("Combat Ops SVO: HTTP request error status=" + std::to_string(err) + " peer=" +
+                ipv4_text(it->second.peer_ip) + " path=" + it->second.reader.request().path);
+            reply = SfcoHttpReply::text(err, "text/xml", "<XML/>");
         } else {
             reply = handle_request(it->second.reader.request(), it->second.peer_ip, false);
         }
@@ -1483,9 +1522,10 @@ bool SfcoSvoServer::start(std::string* error) {
             if (st != SfcoHttpReader::State::Incomplete) {
                 SfcoHttpReply reply;
                 if (st == SfcoHttpReader::State::Error) {
-                    reply = SfcoHttpReply::text(it->second.reader.error_status(), "text/xml", "<XML/>");
-                } else if (data_guard_) {
-                    data_guard_([&] { reply = handle_request(it->second.reader.request(), it->second.peer_ip, true); });
+                    const int err = it->second.reader.error_status();
+                    log("Combat Ops SVO: HTTPS request error status=" + std::to_string(err) + " peer=" +
+                        ipv4_text(it->second.peer_ip) + " path=" + it->second.reader.request().path);
+                    reply = SfcoHttpReply::text(err, "text/xml", "<XML/>");
                 } else {
                     reply = handle_request(it->second.reader.request(), it->second.peer_ip, true);
                 }
@@ -1512,6 +1552,11 @@ void SfcoSvoServer::poll(int timeout_ms) {
     for (auto it = http_conns_.begin(); it != http_conns_.end();) {
         if (now - it->second.started > std::chrono::seconds(15)) {
             const std::uint32_t id = it->first;
+            const std::uint32_t peer = it->second.peer_ip;
+            const std::string path = it->second.reader.request().path;
+            log("Combat Ops SVO: HTTP timeout status=408 peer=" + ipv4_text(peer) +
+                " path=" + (path.empty() ? std::string("<incomplete>") : path));
+            http_tcp_.send(id, SfcoHttpReply::text(408, "text/xml", "<XML/>").serialize());
             it = http_conns_.erase(it);
             http_tcp_.close(id);
         } else {
@@ -1521,11 +1566,20 @@ void SfcoSvoServer::poll(int timeout_ms) {
     for (auto it = https_conns_.begin(); it != https_conns_.end();) {
         if (now - it->second.started > std::chrono::seconds(15)) {
             const std::uint32_t id = it->first;
+            const std::uint32_t peer = it->second.peer_ip;
+            const std::string path = it->second.reader.request().path;
+            log("Combat Ops SVO: HTTPS timeout status=408 peer=" + ipv4_text(peer) +
+                " path=" + (path.empty() ? std::string("<incomplete>") : path));
             it = https_conns_.erase(it);
             https_tcp_.close(id);
         } else {
             ++it;
         }
+    }
+    if (http_conns_.empty() && https_conns_.empty() && now - last_mission_flush_ >= std::chrono::seconds(5)) {
+        missions().flush();
+        sfls_missions().flush();
+        last_mission_flush_ = now;
     }
 }
 
@@ -1916,7 +1970,10 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
     }
 
     if (route == "/SPYWARSGPS_SVML/login" || route == "/SPYWARSGPS_SVML/loginEncrypted") {
-        if (req.method != "POST") return SfcoHttpReply::text(405, "text/xml", "<XML/>");
+        if (req.method != "POST") {
+            log(std::string(game_label) + ": bad method status=405 peer=" + ipv4_text(peer_ip) + " route=" + route);
+            return SfcoHttpReply::text(405, "text/xml", "<XML/>");
+        }
         const auto q = split_simple_params(req.query, false);
         const std::string_view body_view(reinterpret_cast<const char*>(req.body.data()), req.body.size());
         const bool looks_printable_form =
@@ -1942,9 +1999,15 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
                                              : (q.contains("userContext") ? q.at("userContext") : "0");
             std::uint32_t account_id = 0;
             std::string account_name;
-            const std::int32_t st =
-                server_ ? server_->authenticate_sfls_credentials(user_name, pass_word, peer_ip, &account_id, &account_name)
-                        : status::RequestDenied;
+            std::int32_t st = status::RequestDenied;
+            if (server_) {
+                auto auth_fn = [&] {
+                    st = server_->authenticate_sfls_credentials(user_name, pass_word, peer_ip, &account_id,
+                                                                &account_name);
+                };
+                if (data_guard_) data_guard_(auth_fn);
+                else auth_fn();
+            }
             if (st != status::Success || account_id == 0) {
                 const int svo_err = (st == status::InvalidPassword) ? -20147
                                   : (st == status::AccountBanned)   ? -21002
@@ -1982,9 +2045,14 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         }
         std::uint32_t account_id = 0;
         std::string account_name;
-        const std::int32_t st =
-            server_ ? server_->authenticate_sfco_ticket(req.body, open_psid, peer_ip, &account_id, &account_name)
-                    : status::RequestDenied;
+        std::int32_t st = status::RequestDenied;
+        if (server_) {
+            auto auth_fn = [&] {
+                st = server_->authenticate_sfco_ticket(req.body, open_psid, peer_ip, &account_id, &account_name);
+            };
+            if (data_guard_) data_guard_(auth_fn);
+            else auth_fn();
+        }
         if (st != status::Success || account_id == 0) {
             log("Combat Ops SVO: TicketLoginURI denied");
             return SfcoHttpReply::text(
@@ -2124,7 +2192,7 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         if (mid <= 0 && q.contains("fileNameBeginsWith")) mid = parse_mid_from_fname(q.at("fileNameBeginsWith"));
         if (!up_store.store_upload_bytes(mid, req.body)) {
             log(std::string(game_label) + ": upload failed id=" + std::to_string(mid) + " status=400 bytes=" +
-                std::to_string(req.body.size()));
+                std::to_string(req.body.size()) + " peer=" + ipv4_text(peer_ip) + " route=" + route);
             return SfcoHttpReply::text(
                 400, "text/xml",
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<XML><status><id>-1</id></status></XML>");
@@ -2162,7 +2230,8 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         const std::int32_t mid = to_i32_or(q, "MissionID", -1);
         const auto* m = mstore.increment_download(mid);
         if (!m) {
-            log(std::string(game_label) + ": MissionGetRaw miss id=" + std::to_string(mid) + " status=404 bytes=0");
+            log(std::string(game_label) + ": MissionGetRaw miss id=" + std::to_string(mid) +
+                " status=404 bytes=0 peer=" + ipv4_text(peer_ip) + " route=" + route);
             return SfcoHttpReply::text(200, "text/xml",
                                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                                        "<XML><SpyWars type=\"MissionGetRaw\"><TransactionID>" +
@@ -2191,7 +2260,8 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         if (mid <= 0 && q.contains("fileNameBeginsWith")) mid = parse_mid_from_fname(q.at("fileNameBeginsWith"));
         const auto* m = dl_store.find_visible_by_id(mid);
         if (!m || m->raw_data.empty()) {
-            log(std::string(game_label) + ": download miss fileID=" + std::to_string(mid) + " status=404 bytes=0");
+            log(std::string(game_label) + ": download miss fileID=" + std::to_string(mid) +
+                " status=404 bytes=0 peer=" + ipv4_text(peer_ip) + " route=" + route);
             return SfcoHttpReply::text(404, "text/xml", "<XML/>");
         }
         SfcoHttpReply r;
@@ -2257,13 +2327,18 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
             if (mid > 0) {
                 mstore.record_match_stats(mid, to_i32_or(form, "PlayTime", 0), to_i32_or(form, "WinningTeam", 0));
             }
-            if (server_) server_->record_psp_finish_game(gid, cookie_acct, form);
+            if (server_) {
+                auto rec_fn = [&] { server_->record_psp_finish_game(gid, cookie_acct, form); };
+                if (data_guard_) data_guard_(rec_fn);
+                else rec_fn();
+            }
         }
         return SfcoHttpReply::text(
             200, "text/xml",
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<XML><status><id>20600</id></status></XML>");
     }
 
+    log(std::string(game_label) + ": unknown route status=404 peer=" + ipv4_text(peer_ip) + " path=" + req.path);
     return SfcoHttpReply::text(404, "text/xml", "<XML/>");
 }
 

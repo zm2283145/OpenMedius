@@ -27,6 +27,8 @@ namespace omega::online {
 class SfcoDmeServer {
 public:
     using LogFn = std::function<void(const std::string& line)>;
+    using PlayerDisconnectedFn =
+        std::function<void(std::uint32_t world_id, const std::string& session_key, bool any_left)>;
 
     SfcoDmeServer(std::string public_ip, std::uint32_t bind_ip, std::uint16_t tcp_port, std::uint16_t udp_base_port,
                   std::vector<std::shared_ptr<const rtcrypto::RsaKey>> sfco_keys,
@@ -49,6 +51,8 @@ public:
     }
 
     std::uint16_t tcp_port() const { return tcp_port_; }
+    bool has_active_clients() const { return !clients_.empty(); }
+    void set_on_player_disconnected(PlayerDisconnectedFn fn) { on_player_disconnected_ = std::move(fn); }
 
     void poll(int timeout_ms = 0) {
         tcp_.poll(timeout_ms, events_);
@@ -257,22 +261,31 @@ private:
         if (it == clients_.end()) return;
         const Client removed = std::move(it->second);
         clients_.erase(it);
-        if (removed.ready && removed.world_id != 0) {
+        if ((removed.ready || removed.connected) && removed.world_id != 0) {
             // RT 3.02 ServerDisconnectNotify (0x09, 22 bytes: u16 pid, u32 0, char[16] ip).
             std::vector<std::uint8_t> notify(22, 0);
             put_u16_le(notify, 0, removed.dme_player_id);
             put_str(notify, 6, 16, ipv4_text(removed.peer_ip));
             bool any_left = false;
+            bool same_session_remaining = false;
             for (const auto& [id, other] : clients_) {
                 (void)id;
-                if (other.ready && other.world_id == removed.world_id) {
+                if ((other.ready || other.connected) && other.world_id == removed.world_id) {
                     any_left = true;
-                    send_tcp_ctrl(other, kRtServerDisconnectNotify, notify);
+                    if (!removed.session_key.empty() && other.session_key == removed.session_key) {
+                        same_session_remaining = true;
+                    }
+                    if (removed.ready && other.ready) {
+                        send_tcp_ctrl(other, kRtServerDisconnectNotify, notify);
+                    }
                 }
             }
             if (!any_left) world_start_ms_.erase(removed.world_id);
             log("sfco dme: player " + std::to_string(removed.dme_player_id) + " disconnected from world " +
                 std::to_string(removed.world_id));
+            if (on_player_disconnected_ && !same_session_remaining) {
+                on_player_disconnected_(removed.world_id, removed.session_key, any_left);
+            }
         }
     }
 
@@ -741,6 +754,7 @@ private:
     std::vector<std::shared_ptr<const rtcrypto::RsaKey>> sfco_keys_;
     std::shared_ptr<const rtcrypto::RsaKey> fallback_key_;
     LogFn log_;
+    PlayerDisconnectedFn on_player_disconnected_;
     TcpServer tcp_;
     TcpServer::Events events_;
     std::map<std::uint32_t, Client> clients_;

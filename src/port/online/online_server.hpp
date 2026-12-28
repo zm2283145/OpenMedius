@@ -680,6 +680,7 @@ public:
     bool accept_original_client(std::uint32_t conn, std::int32_t app_id, std::string note,
                                 std::string_view connect_session_key = {});
     void set_conn_sfco_rsa_public_key(std::uint32_t conn, const std::array<std::uint8_t, 64>& modulus);
+    void on_psp_dme_disconnect(std::uint32_t world_id, std::string_view session_key, bool any_left);
     // Parses an NP Ticket v2.1/v3.0, auto-creates or resolves the OpenMedius Combat Ops account (reserving IDs 10..12),
     // and enforces or binds the console's 16-byte OpenPSID. Returns 0 on success or a negative Medius status code.
     std::int32_t authenticate_sfco_ticket(std::span<const std::uint8_t> ticket,

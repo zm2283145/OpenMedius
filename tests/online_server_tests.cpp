@@ -8686,6 +8686,345 @@ void test_psp_stats_leaderboards_and_isolation() {
     std::filesystem::remove(stats_path);
 }
 
+void test_psp_svo_latency_and_dme_staging_cleanup() {
+    const auto tmp = std::filesystem::temp_directory_path();
+    const auto mpath = tmp / "omega_test_foxhand_missions.bin";
+    const auto ls_mpath = tmp / "omega_test_foxhand_sfls_missions.bin";
+    std::filesystem::remove(mpath);
+    std::filesystem::remove(ls_mpath);
+
+    std::uint64_t now = 1713600000;
+    AccountStore store({}, 1000);
+    std::uint32_t fox_id = 0, guest_id = 0, ls_host_id = 0;
+    require(store.create("FoxHand", "fox-pw-1", now, &fox_id, "sfco") == CreateResult::Created, "create FoxHand");
+    require(store.create("GuestAgent", "guest-pw-1", now, &guest_id, "sfco") == CreateResult::Created, "create GuestAgent");
+    require(store.create("ShadowFox", "ls-pw-1", now, &ls_host_id, "sfls") == CreateResult::Created, "create ShadowFox");
+
+    ServerConfig cfg;
+    cfg.public_ip = "127.0.0.1";
+    cfg.sfco_port = 10071;
+    cfg.sfco_start_port = 10070;
+    cfg.sfco_dme_port = 10074;
+
+    std::map<std::uint32_t, std::vector<Frame>> inbox;
+    std::vector<std::string> svo_logs;
+    OmegaServer srv(
+        store, cfg,
+        [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
+            FrameReader fr;
+            fr.feed(bytes);
+            while (auto f = fr.next()) inbox[c].push_back(std::move(*f));
+        },
+        [](std::uint32_t) {}, nullptr, [&] { return now; });
+    srv.sfco_missions().set_file(mpath);
+    srv.sfls_missions().set_file(ls_mpath);
+
+    SfcoMissionStore::ImportSpec spec;
+    spec.owner_account = 10;
+    spec.name = "FoxHand Depot";
+    spec.author = "FoxHand";
+    spec.theme = 2;
+    spec.combat_type = 3;
+    spec.featured = true;
+    spec.raw_data = {'E', 'N', 'C', 'B', 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0};
+    const std::int32_t mid = srv.sfco_missions().import_mission(spec);
+    require(mid == 1 && !srv.sfco_missions().dirty(), "initial mission import saved cleanly");
+
+    SfcoMissionStore::ImportSpec ls_spec = spec;
+    ls_spec.name = "Canyon Retrieval";
+    ls_spec.author = "Bend Studio";
+    ls_spec.theme = 10;
+    const std::int32_t ls_mid = srv.sfls_missions().import_mission(ls_spec);
+    require(ls_mid == 1 && !srv.sfls_missions().dirty(), "initial SFLS mission import saved cleanly");
+
+    SfcoSvoServer svo("127.0.0.1", 0x7f000001u, 10070, 0, std::nullopt, {},
+                      [&](const std::string& line) { svo_logs.push_back(line); });
+    svo.attach(&srv);
+    int guard_calls = 0;
+    svo.set_data_guard([&](const std::function<void()>& fn) {
+        ++guard_calls;
+        fn();
+    });
+
+    // 1. Hot SVO mission/read routes bypass data_guard_ AND defer disk writes on MissionGetRaw!
+    require(svo.handle_request(SfcoHttpRequest{"GET", "/SPYWARSGPS_SVML/", "", "", {}, "127.0.0.1", 21064},
+                               0x5abcee01u, false)
+                    .status == 200,
+            "SVO start page ok");
+    require(svo.handle_request(SfcoHttpRequest{"GET", "/SPYWARSGPS_SVML/home", "", "", {}, "127.0.0.1", 21064},
+                               0x5abcee01u, false)
+                    .status == 200,
+            "SVO home ok");
+    require(svo.handle_request(SfcoHttpRequest{"GET", "/SPYWARSGPS_SVML/MissionListGet",
+                                               "TransactionID=1&AccountID=10&MissionListType=3", "", {}, "127.0.0.1",
+                                               21064},
+                               0x5abcee01u, false)
+                    .status == 200,
+            "SVO MissionListGet ok");
+    require(svo.handle_request(SfcoHttpRequest{"GET", "/SPYWARSGPS_SVML/MissionVoteGet",
+                                               "TransactionID=2&AccountID=1&MissionID=1", "", {}, "127.0.0.1", 21064},
+                               0x5abcee01u, false)
+                    .status == 200,
+            "SVO MissionVoteGet ok");
+    require(svo.handle_request(SfcoHttpRequest{"GET", "/SPYWARSGPS_SVML/MissionGetRaw",
+                                               "TransactionID=3&MissionID=1", "", {}, "127.0.0.1", 21064},
+                               0x5abcee01u, false)
+                    .status == 200,
+            "SVO MissionGetRaw ok");
+    require(svo.handle_request(SfcoHttpRequest{"GET", "/SPYWARSGPS_SVML/download",
+                                               "fileID=1&fileNameBeginsWith=m000001", "", {}, "127.0.0.1", 21064},
+                               0x5abcee01u, false)
+                    .status == 200,
+            "SVO download ok");
+    require(svo.handle_request(SfcoHttpRequest{"GET", "/SPYWARSGPS_SVML/MissionGetRaw",
+                                               "TransactionID=4&MissionID=1", "", {},
+                                               "loganshadow.psp.online.scea.com", 21514},
+                               0x5abcee01u, false)
+                    .status == 200 &&
+                svo.handle_request(SfcoHttpRequest{"GET", "/SPYWARSGPS_SVML/download_sfls",
+                                                   "fileID=1&fileNameBeginsWith=m000001", "", {},
+                                                   "loganshadow.psp.online.scea.com", 0},
+                                   0x5abcee01u, false)
+                        .status == 200,
+            "SFLS MissionGetRaw + download_sfls ok");
+    require(guard_calls == 0, "Zero PostgreSQL data_guard_ invocations across all SFCO & SFLS SVO mission/read routes");
+    require(srv.sfco_missions().dirty() && srv.sfco_missions().find_by_id(1)->downloads == 1 &&
+                srv.sfls_missions().dirty() && srv.sfls_missions().find_by_id(1)->downloads == 1,
+            "MissionGetRaw increments downloads in memory and marks both SFCO and SFLS stores dirty");
+
+    {
+        SfcoMissionStore on_disk_before_flush(mpath);
+        on_disk_before_flush.load();
+        SfcoMissionStore ls_before_flush(ls_mpath);
+        ls_before_flush.load();
+        require(on_disk_before_flush.find_by_id(1) && on_disk_before_flush.find_by_id(1)->downloads == 0 &&
+                    ls_before_flush.find_by_id(1) && ls_before_flush.find_by_id(1)->downloads == 0,
+                "MissionGetRaw does NOT synchronously rewrite SFCO or SFLS mission files on hot path");
+    }
+    srv.sfco_missions().flush();
+    srv.sfls_missions().flush();
+    require(!srv.sfco_missions().dirty() && !srv.sfls_missions().dirty(), "flush() clears dirty flags on SFCO & SFLS");
+    {
+        SfcoMissionStore scoped_store(mpath);
+        scoped_store.load();
+        require(scoped_store.find_by_id(1) && scoped_store.find_by_id(1)->downloads == 1,
+                "flush() persists deferred download counter");
+        require(scoped_store.increment_download(1) != nullptr && scoped_store.dirty(),
+                "second increment_download marks scoped store dirty");
+    }
+    {
+        SfcoMissionStore after_dtor(mpath);
+        after_dtor.load();
+        require(after_dtor.find_by_id(1) && after_dtor.find_by_id(1)->downloads == 2,
+                "~SfcoMissionStore() flushes dirty download counter on scope exit");
+    }
+
+    // Auth & finishGame routes DO invoke data_guard_, and missing downloads log status=404 + peer IP:
+    const std::string fin = "AccountID=" + std::to_string(fox_id) + "&scertGameID=910&wins=1&totalKills=5";
+    require(svo.handle_request(SfcoHttpRequest{"POST", "/SPYWARSGPS_SVML/finishGame", "", "",
+                                               {fin.begin(), fin.end()}, "127.0.0.1", 21064},
+                               0x5abcee01u, false)
+                    .status == 200 &&
+                guard_calls == 1,
+            "finishGame invokes data_guard_ once");
+    require(svo.handle_request(SfcoHttpRequest{"GET", "/SPYWARSGPS_SVML/download", "fileID=999", "", {}, "127.0.0.1",
+                                               21064},
+                               0x5abcee01u, false)
+                    .status == 404 &&
+                std::any_of(svo_logs.begin(), svo_logs.end(), [](const std::string& l) {
+                    return l.find("status=404") != std::string::npos && l.find("peer=90.188.238.1") != std::string::npos;
+                }),
+            "Failed SVO download logs status=404 and peer IP");
+
+    // 2. CreateGame stale-staging replacement + SfcoDmeServer disconnect world cleanup (FoxHand reproduction):
+    auto login_sfco = [&](std::uint32_t cid, const char* uname, const char* pw) {
+        srv.on_connect(cid, 0x5abcee00u + cid, ClientKind::Original);
+        require(srv.accept_original_client(cid, 21064, "RT 1.13, software id 21064"), "accept SFCO client");
+        srv.on_frame(cid, Frame{mid::sfco::SessionBegin, original_request(0x28, "sb", "")});
+        const std::string sk = get_str(inbox[cid].back().body, 0x1c, 17);
+        srv.on_frame(cid, Frame{mid::GetPolicy, request::policy(sk, false)});
+        srv.on_frame(cid, Frame{mid::AccountLogin, request::login(sk, uname, pw)});
+        require(get_i32(inbox[cid].back().body, 0x18) == status::Success, "SFCO login ok");
+        auto ch_req = original_request(0x1a, "cl", "");
+        put_i32(ch_req, 0x16, 0x000a0001);
+        srv.on_frame(cid, Frame{mid::ChannelListExtraInfo, ch_req});
+        const std::int32_t ch_id = get_i32(inbox[cid].back().body, 0x1c);
+        auto jc = original_request(0x4c, "jc", sk);
+        put_i32(jc, 0x28, ch_id);
+        srv.on_frame(cid, Frame{mid::JoinChannel, jc});
+        require(get_i32(inbox[cid].back().body, 0x18) == status::Success, "SFCO join channel ok");
+        return sk;
+    };
+    const std::string fox_sk = login_sfco(601, "FoxHand", "fox-pw-1");
+    const std::string guest_sk = login_sfco(602, "GuestAgent", "guest-pw-1");
+
+    auto make_cg = [&](const std::string& sk, const char* gname) {
+        auto cg = original_request(0xe8, "cg", sk);
+        put_i32(cg, 0x28, 21064);
+        put_i32(cg, 0x2c, 2);
+        put_i32(cg, 0x30, 8);
+        put_str(cg, 0x38, 64, gname);
+        put_i32(cg, 0xe0, 4);
+        return cg;
+    };
+
+    srv.on_frame(601, Frame{mid::sfco::CreateGame, make_cg(fox_sk, "FoxHand_Room_A")});
+    const auto w1 = static_cast<std::uint32_t>(get_i32(inbox[601].back().body, 0x1c));
+    require(get_i32(inbox[601].back().body, 0x18) == status::Success && w1 != 0, "FoxHand creates Room A");
+
+    // Re-hosting with a new game_name while c.world_id != 0 closes Room A and creates Room B cleanly:
+    srv.on_frame(601, Frame{mid::sfco::CreateGame, make_cg(fox_sk, "FoxHand_Room_B")});
+    const auto w2 = static_cast<std::uint32_t>(get_i32(inbox[601].back().body, 0x1c));
+    require(get_i32(inbox[601].back().body, 0x18) == status::Success && w2 != 0 && w2 != w1 &&
+                !srv.games().contains(w1) && srv.games().contains(w2),
+            "CreateGame with new game_name automatically closes stale staging room and opens new room");
+
+    // Both FoxHand (host) and GuestAgent join Room B and connect to SfcoDmeServer:
+    auto jg_fox = request::join_game(fox_sk, w2, "");
+    put_i32(jg_fox, 0x50, 4);
+    srv.on_frame(601, Frame{mid::JoinGameRequest, jg_fox});
+    require(get_i32(inbox[601].back().body, 0x18) == status::Success, "FoxHand joins Room B");
+
+    auto jg_guest = request::join_game(guest_sk, w2, "");
+    put_i32(jg_guest, 0x50, 4);
+    srv.on_frame(602, Frame{mid::JoinGameRequest, jg_guest});
+    require(get_i32(inbox[602].back().body, 0x18) == status::Success && srv.games().at(w2).players.size() == 2,
+            "GuestAgent joins Room B");
+
+    auto dme_rsa = std::make_shared<rtcrypto::RsaKey>();
+    dme_rsa->n.fill(0);
+    dme_rsa->n[0] = 1;
+    dme_rsa->n[63] = 0x80;
+    dme_rsa->d.fill(0);
+    dme_rsa->d[0] = 1;
+    SfcoDmeServer dme("127.0.0.1", 0x7f000001u, 0, 0, {dme_rsa});
+    dme.set_on_player_disconnected([&](std::uint32_t wid, const std::string& sk, bool any_left) {
+        srv.on_psp_dme_disconnect(wid, sk, any_left);
+    });
+    std::string dme_err;
+    if (dme.start(&dme_err)) {
+        auto connect_dme_plain = [&](TcpRawClient& cli, const std::string& sk) {
+            require(cli.start_loopback(dme.tcp_port()), "DME loopback TCP start");
+            const auto hello = rt_message(0x24, ExtWriter().u16(1).u16(113).u16(1).u16(1).u16(0).u32(0).bytes());
+            require(cli.queue(hello, 65536), "queue DME hello");
+            std::vector<std::uint8_t> rx;
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (rx.size() < 7 && std::chrono::steady_clock::now() < dl) {
+                dme.poll(1);
+                cli.poll(rx);
+            }
+            require(rx.size() >= 7 && rx[0] == 0x25, "DME ServerHello");
+            rx.clear();
+            std::vector<std::uint8_t> c00(106, 0);
+            put_i32(c00, 0, static_cast<std::int32_t>(w2));
+            put_i32(c00, 4, 21064);
+            put_str(c00, 72, 17, sk);
+            require(cli.queue(rt_message(0x00, c00), 65536), "queue DME ClientConnectTcp");
+            require(cli.queue(rt_message(0x21, {}), 65536), "queue DME ClientConnectReadyTcp");
+            while (rx.size() < 27 + 5 && std::chrono::steady_clock::now() < dl) {
+                dme.poll(1);
+                cli.poll(rx);
+            }
+            require(rx.size() >= 32, "DME connect + ready complete");
+        };
+
+        auto fox_dme = std::make_unique<TcpRawClient>();
+        auto guest_dme = std::make_unique<TcpRawClient>();
+        connect_dme_plain(*fox_dme, fox_sk);
+        connect_dme_plain(*guest_dme, guest_sk);
+        require(dme.has_active_clients(), "SfcoDmeServer reports active clients while staging");
+
+        // Guest backs out of DME first -> Guest leaves w2, FoxHand's Room B stays open with 1 player:
+        guest_dme.reset();
+        const auto dl1 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (srv.games().at(w2).players.size() != 1 && std::chrono::steady_clock::now() < dl1) {
+            dme.poll(1);
+        }
+        require(srv.games().contains(w2) && srv.games().at(w2).players.size() == 1,
+                "Joiner DME disconnect removes joiner while keeping host staging room alive");
+
+        // Host (FoxHand) backs out of DME without sending EndGameReport -> Room B closes and FoxHand can host Room C!
+        fox_dme.reset();
+        const auto dl2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (srv.games().contains(w2) && std::chrono::steady_clock::now() < dl2) {
+            dme.poll(1);
+        }
+        require(!dme.has_active_clients() && !srv.games().contains(w2),
+                "Host DME disconnect closes staging world without requiring EndGameReport");
+
+        srv.on_frame(601, Frame{mid::sfco::CreateGame, make_cg(fox_sk, "FoxHand_Room_C")});
+        require(get_i32(inbox[601].back().body, 0x18) == status::Success &&
+                    get_i32(inbox[601].back().body, 0x1c) > static_cast<std::int32_t>(w2),
+                "FoxHand can immediately create a new game after backing out of DME staging");
+
+        // Verify exact same CreateGame replacement + DME-disconnect staging cleanup for Logan's Shadow ("sfls", 21514):
+        srv.on_connect(603, 0x5abcee03u, ClientKind::Original);
+        require(srv.accept_original_client(603, 21514, "RT 1.13, software id 21514"), "accept SFLS client");
+        srv.on_frame(603, Frame{mid::sfco::SessionBegin, original_request(0x28, "lsb", "")});
+        const std::string ls_sk = get_str(inbox[603].back().body, 0x1c, 17);
+        srv.on_frame(603, Frame{mid::GetPolicy, request::policy(ls_sk, false)});
+        srv.on_frame(603, Frame{mid::AccountLogin, request::login(ls_sk, "ShadowFox", "ls-pw-1")});
+        auto ls_ch_req = original_request(0x1a, "lcl", "");
+        put_i32(ls_ch_req, 0x16, 0x000a0001);
+        srv.on_frame(603, Frame{mid::ChannelListExtraInfo, ls_ch_req});
+        const std::int32_t ls_ch_id = get_i32(inbox[603].back().body, 0x1c);
+        auto ls_jc = original_request(0x4c, "ljc", ls_sk);
+        put_i32(ls_jc, 0x28, ls_ch_id);
+        srv.on_frame(603, Frame{mid::JoinChannel, ls_jc});
+
+        auto make_ls_cg = [&](const char* gname) {
+            auto cg = original_request(0xe8, "lcg", ls_sk);
+            put_i32(cg, 0x28, 21514);
+            put_i32(cg, 0x2c, 2);
+            put_i32(cg, 0x30, 8);
+            put_str(cg, 0x38, 64, gname);
+            put_i32(cg, 0xe0, 4);
+            return cg;
+        };
+        srv.on_frame(603, Frame{mid::sfco::CreateGame, make_ls_cg("SFLS_Staging_A")});
+        const auto lsw1 = static_cast<std::uint32_t>(get_i32(inbox[603].back().body, 0x1c));
+        srv.on_frame(603, Frame{mid::sfco::CreateGame, make_ls_cg("SFLS_Staging_B")});
+        const auto lsw2 = static_cast<std::uint32_t>(get_i32(inbox[603].back().body, 0x1c));
+        require(lsw1 != 0 && lsw2 != 0 && lsw2 != lsw1 && !srv.games().contains(lsw1) && srv.games().contains(lsw2),
+                "SFLS CreateGame replaces stale staging world when hosting a new room");
+
+        auto ls_dme = std::make_unique<TcpRawClient>();
+        require(ls_dme->start_loopback(dme.tcp_port()), "SFLS DME loopback TCP start");
+        require(ls_dme->queue(rt_message(0x24, ExtWriter().u16(1).u16(113).u16(1).u16(1).u16(0).u32(0).bytes()), 65536),
+                "SFLS DME hello");
+        std::vector<std::uint8_t> ls_rx;
+        const auto ls_dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (ls_rx.size() < 7 && std::chrono::steady_clock::now() < ls_dl) {
+            dme.poll(1);
+            ls_dme->poll(ls_rx);
+        }
+        ls_rx.clear();
+        std::vector<std::uint8_t> ls_c00(106, 0);
+        put_i32(ls_c00, 0, static_cast<std::int32_t>(lsw2));
+        put_i32(ls_c00, 4, 21514);
+        put_str(ls_c00, 72, 17, ls_sk);
+        require(ls_dme->queue(rt_message(0x00, ls_c00), 65536), "SFLS DME ClientConnectTcp");
+        require(ls_dme->queue(rt_message(0x21, {}), 65536), "SFLS DME ClientConnectReadyTcp");
+        while (ls_rx.size() < 32 && std::chrono::steady_clock::now() < ls_dl) {
+            dme.poll(1);
+            ls_dme->poll(ls_rx);
+        }
+        ls_dme.reset();
+        const auto ls_dl2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (srv.games().contains(lsw2) && std::chrono::steady_clock::now() < ls_dl2) {
+            dme.poll(1);
+        }
+        require(!srv.games().contains(lsw2), "SFLS host DME disconnect closes staging world");
+        srv.on_frame(603, Frame{mid::sfco::CreateGame, make_ls_cg("SFLS_Staging_C")});
+        require(get_i32(inbox[603].back().body, 0x18) == status::Success,
+                "SFLS host can immediately create a new game after backing out of DME staging");
+    }
+
+    std::filesystem::remove(mpath);
+    std::filesystem::remove(ls_mpath);
+    std::filesystem::remove(std::filesystem::path(mpath.string() + ".stats"));
+}
+
 void test_online_server() {
     test_hashes();
     test_discord_and_mission_decode();
@@ -8726,6 +9065,7 @@ void test_online_server() {
     test_logans_shadow_online();
     test_psp_cells_buddies_and_ignore();
     test_psp_stats_leaderboards_and_isolation();
+    test_psp_svo_latency_and_dme_staging_cleanup();
     test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();

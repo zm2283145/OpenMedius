@@ -63,12 +63,19 @@ public:
     };
 
     explicit SfcoMissionStore(std::filesystem::path file = {}) : file_(std::move(file)) {}
+    ~SfcoMissionStore() noexcept;
+    SfcoMissionStore(const SfcoMissionStore&) = default;
+    SfcoMissionStore& operator=(const SfcoMissionStore&) = default;
+    SfcoMissionStore(SfcoMissionStore&& other) noexcept;
+    SfcoMissionStore& operator=(SfcoMissionStore&& other) noexcept;
 
     void set_file(std::filesystem::path file) { file_ = std::move(file); }
     const std::filesystem::path& file() const { return file_; }
 
     void load();
     void save() const;
+    bool dirty() const { return dirty_; }
+    void flush() const;
 
     const Mission* find_by_id(std::int32_t id) const;
     const Mission* find_visible_by_id(std::int32_t id) const;
@@ -113,6 +120,7 @@ private:
     std::int32_t next_id_ = 1;
     std::map<std::int32_t, Mission> missions_;
     std::map<std::pair<std::uint32_t, std::int32_t>, std::vector<std::int32_t>> lists_;
+    mutable bool dirty_ = false;
 };
 
 }  // namespace omega::online

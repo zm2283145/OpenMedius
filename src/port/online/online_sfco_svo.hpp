@@ -148,6 +148,7 @@ public:
     std::uint16_t http_port() const { return http_port_; }
     std::uint16_t https_port() const { return https_open_ ? https_port_ : 0; }
     bool https_enabled() const { return https_open_; }
+    bool has_active_connections() const { return !http_conns_.empty() || !https_conns_.empty(); }
 
     SfcoHttpReply handle_request(const SfcoHttpRequest& req, std::uint32_t peer_ip, bool over_tls);
     SfcoMissionStore& missions() { return server_ ? server_->sfco_missions() : local_missions_; }
@@ -206,6 +207,7 @@ private:
     std::map<std::uint32_t, HttpConn> http_conns_;
     std::map<std::uint32_t, HttpsConn> https_conns_;
     std::map<std::string, std::uint32_t> web_sessions_;
+    Clock::time_point last_mission_flush_ = Clock::now();
 };
 
 }  // namespace omega::online
