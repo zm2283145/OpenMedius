@@ -6326,6 +6326,115 @@ void test_combat_ops_vita_signin_svo_and_dme() {
         require(!out2.error && out2.handshake_done && out2.app_plain == http_raw,
                 "SSL 3.0 handshake completes and decrypts pipelined TicketLoginURI POST");
 
+        // Also verify RFC 6101 Appendix E SSLv2-compatible ClientHello (16-byte challenge left-padded to 32 bytes +
+        // 66-byte length-prefixed CKE) as sent by Sony's rt_ssl 3.02 on real PS Vita / PSP hardware!
+        {
+            SfcoSsl3Session ssl2(cert_us, key_us);
+            std::array<std::uint8_t, 16> ch16{};
+            for (std::size_t i = 0; i < 16; ++i) ch16[i] = static_cast<std::uint8_t>(0x90 + i);
+            const auto v2_wire = SfcoSsl3Session::build_test_ssl2_client_hello(ch16, 0x000004);
+            auto v2_part = ssl2.feed(std::span<const std::uint8_t>(v2_wire.data(), 1));
+            require(!v2_part.error && v2_part.to_client.empty(), "SSLv2 1-byte partial header buffered");
+            auto v2_out1 = ssl2.feed(std::span<const std::uint8_t>(v2_wire.data() + 1, v2_wire.size() - 1));
+            require(!v2_out1.error && !v2_out1.to_client.empty() && v2_out1.to_client[0] == 22,
+                    "SSLv2-compatible ClientHello produces SSL 3.0 ServerHello flight");
+
+            std::array<std::uint8_t, 32> v2_crand{};
+            std::copy(ch16.begin(), ch16.end(), v2_crand.begin() + 16);
+            std::array<std::uint8_t, 32> v2_srand{};
+            std::copy_n(v2_out1.to_client.begin() + 11, 32, v2_srand.begin());
+            std::vector<std::uint8_t> cke66 = {16, 0, 0, 66, 0, 64};
+            cke66.insert(cke66.end(), cke_msg.begin() + 4, cke_msg.end());
+            std::vector<std::uint8_t> v2_tx(v2_wire.begin() + 2, v2_wire.end());
+            const std::size_t v2_sh_len = (static_cast<std::size_t>(v2_out1.to_client[3]) << 8) | v2_out1.to_client[4];
+            v2_tx.insert(v2_tx.end(), v2_out1.to_client.begin() + 5,
+                         v2_out1.to_client.begin() + 5 + static_cast<std::ptrdiff_t>(v2_sh_len));
+            v2_tx.insert(v2_tx.end(), cke66.begin(), cke66.end());
+
+            std::array<std::uint8_t, 48> v2_master{};
+            for (int b = 0; b < 3; ++b) {
+                std::vector<std::uint8_t> sin(static_cast<std::size_t>(b + 1), static_cast<std::uint8_t>('A' + b));
+                sin.insert(sin.end(), pms.begin(), pms.end());
+                sin.insert(sin.end(), v2_crand.begin(), v2_crand.end());
+                sin.insert(sin.end(), v2_srand.begin(), v2_srand.end());
+                const auto sh = rtcrypto::sha1(sin);
+                std::vector<std::uint8_t> min(pms.begin(), pms.end());
+                min.insert(min.end(), sh.begin(), sh.end());
+                const auto md = rtcrypto::md5(min);
+                std::copy(md.begin(), md.end(), v2_master.begin() + 16 * b);
+            }
+            std::array<std::uint8_t, 64> v2_kb{};
+            for (int b = 0; b < 4; ++b) {
+                std::vector<std::uint8_t> sin(static_cast<std::size_t>(b + 1), static_cast<std::uint8_t>('A' + b));
+                sin.insert(sin.end(), v2_master.begin(), v2_master.end());
+                sin.insert(sin.end(), v2_srand.begin(), v2_srand.end());
+                sin.insert(sin.end(), v2_crand.begin(), v2_crand.end());
+                const auto sh = rtcrypto::sha1(sin);
+                std::vector<std::uint8_t> min(v2_master.begin(), v2_master.end());
+                min.insert(min.end(), sh.begin(), sh.end());
+                const auto md = rtcrypto::md5(min);
+                std::copy(md.begin(), md.end(), v2_kb.begin() + 16 * b);
+            }
+            SimpleRc4 v2_cw;
+            v2_cw.init(v2_kb.data() + 32);
+            auto v2_seal = [&](std::uint8_t ctype, std::uint64_t seq, std::span<const std::uint8_t> content) {
+                std::vector<std::uint8_t> in1(v2_kb.begin(), v2_kb.begin() + 16);
+                in1.insert(in1.end(), 48, 0x36);
+                for (int k = 7; k >= 0; --k) in1.push_back(static_cast<std::uint8_t>((seq >> (8 * k)) & 0xff));
+                in1.push_back(ctype);
+                in1.push_back(static_cast<std::uint8_t>(content.size() >> 8));
+                in1.push_back(static_cast<std::uint8_t>(content.size() & 0xff));
+                in1.insert(in1.end(), content.begin(), content.end());
+                const auto m1 = rtcrypto::md5(in1);
+                std::vector<std::uint8_t> in2(v2_kb.begin(), v2_kb.begin() + 16);
+                in2.insert(in2.end(), 48, 0x5c);
+                in2.insert(in2.end(), m1.begin(), m1.end());
+                const auto mac = rtcrypto::md5(in2);
+                std::vector<std::uint8_t> frag(content.begin(), content.end());
+                frag.insert(frag.end(), mac.begin(), mac.end());
+                v2_cw.run(frag);
+                std::vector<std::uint8_t> rec = {ctype, 3, 0, static_cast<std::uint8_t>(frag.size() >> 8),
+                                                 static_cast<std::uint8_t>(frag.size() & 0xff)};
+                rec.insert(rec.end(), frag.begin(), frag.end());
+                return rec;
+            };
+            std::vector<std::uint8_t> m_a = v2_tx;
+            m_a.insert(m_a.end(), {'C', 'L', 'N', 'T'});
+            m_a.insert(m_a.end(), v2_master.begin(), v2_master.end());
+            m_a.insert(m_a.end(), 48, 0x36);
+            const auto d1 = rtcrypto::md5(m_a);
+            std::vector<std::uint8_t> m_b(v2_master.begin(), v2_master.end());
+            m_b.insert(m_b.end(), 48, 0x5c);
+            m_b.insert(m_b.end(), d1.begin(), d1.end());
+            const auto d2 = rtcrypto::md5(m_b);
+
+            std::vector<std::uint8_t> s_a = v2_tx;
+            s_a.insert(s_a.end(), {'C', 'L', 'N', 'T'});
+            s_a.insert(s_a.end(), v2_master.begin(), v2_master.end());
+            s_a.insert(s_a.end(), 40, 0x36);
+            const auto e1 = rtcrypto::sha1(s_a);
+            std::vector<std::uint8_t> s_b(v2_master.begin(), v2_master.end());
+            s_b.insert(s_b.end(), 40, 0x5c);
+            s_b.insert(s_b.end(), e1.begin(), e1.end());
+            const auto e2 = rtcrypto::sha1(s_b);
+
+            std::vector<std::uint8_t> v2_fin = {20, 0, 0, 36};
+            v2_fin.insert(v2_fin.end(), d2.begin(), d2.end());
+            v2_fin.insert(v2_fin.end(), e2.begin(), e2.end());
+
+            std::vector<std::uint8_t> v2_f2 = {22, 3, 0, 0, static_cast<std::uint8_t>(cke66.size())};
+            v2_f2.insert(v2_f2.end(), cke66.begin(), cke66.end());
+            v2_f2.insert(v2_f2.end(), std::begin(ccs_rec), std::end(ccs_rec));
+            const auto v2_enc_fin = v2_seal(22, 0, v2_fin);
+            v2_f2.insert(v2_f2.end(), v2_enc_fin.begin(), v2_enc_fin.end());
+            const auto v2_enc_app = v2_seal(23, 1, http_raw);
+            v2_f2.insert(v2_f2.end(), v2_enc_app.begin(), v2_enc_app.end());
+
+            auto v2_out2 = ssl2.feed(v2_f2);
+            require(!v2_out2.error && v2_out2.handshake_done && v2_out2.app_plain == http_raw,
+                    "SSLv2 ClientHello + 66B CKE completes SSL 3.0 handshake and decrypts TicketLoginURI POST");
+        }
+
         SfcoSvoServer svo("10.1.1.146", 0x7f000001u, 10070, 10072, rtcrypto::SfcoCertKey{key_us, cert_us, 21064});
         svo.attach(&srv);
         SfcoHttpReader reader;
@@ -6356,7 +6465,7 @@ void test_combat_ops_vita_signin_svo_and_dme() {
         const std::string start_body(start_rep.body.begin(), start_rep.body.end());
         require(start_rep.content_type == "text/svml" &&
                     start_body.find("<BROWSER_INIT name=\"init\"/>") != std::string::npos &&
-                    start_body.find("<LOBBY_PLUGIN type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"true\"/>") !=
+                    start_body.find("<LOBBY_PLUGIN name=\"notify\" type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"true\"/>") !=
                         std::string::npos &&
                     start_body.find("MissionListGetURI") != std::string::npos,
                 "SVML start page includes BROWSER_INIT, SVO_STATE fallback, and all Mission*URIs");
@@ -6661,6 +6770,41 @@ void test_combat_ops_vita_signin_svo_and_dme() {
                 "0x35 ClientMaxMsglen answered with 0x36 ServerMaxMsglen");
 
         inbox[203].clear();
+        // Verify pre-channel PlayerInfo (0x31 -> 0x32) BEFORE ChannelListExtraInfo / JoinChannel (live Vita step)!
+        const std::uint32_t eu_acct_id = store.find("Ppsspp_EU")->id;
+        auto pre_pinfo = original_request(0x2c, "pinf", eu_mls_skey);
+        put_i32(pre_pinfo, 0x28, static_cast<std::int32_t>(eu_acct_id));
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(mid::PlayerInfo, pre_pinfo), 3, mls_rc)).medius.at(0));
+        require(inbox[203].size() == 1 && inbox[203].back().type == mid::PlayerInfoResponse &&
+                    get_i32(inbox[203].back().body, 0x18) == 0 &&
+                    get_str(inbox[203].back().body, 0x1c, 32) == "Ppsspp_EU" &&
+                    get_i32(inbox[203].back().body, 0x3c) == 21074 &&
+                    get_i32(inbox[203].back().body, 0x40) == 1 &&
+                    get_i32(inbox[203].back().body, 0x44) == 1,
+                "Pre-channel PlayerInfo (0x31 -> 0x32) succeeds with status 0 and online state 1 before JoinChannel");
+        inbox[203].clear();
+
+        // Also verify offline PlayerInfo fallback + FileDownload (0xAC -> 0xAD) pre-channel!
+        auto off_pinfo = original_request(0x2c, "oinf", eu_mls_skey);
+        put_i32(off_pinfo, 0x28, 1);  // Filler1 (offline account)
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(mid::PlayerInfo, off_pinfo), 3, mls_rc)).medius.at(0));
+        require(inbox[203].back().type == mid::PlayerInfoResponse &&
+                    get_i32(inbox[203].back().body, 0x18) == 0 &&
+                    get_str(inbox[203].back().body, 0x1c, 32) == "Filler1" &&
+                    get_i32(inbox[203].back().body, 0x40) == 0,
+                "Offline PlayerInfo returns status 0 and offline state 0");
+        inbox[203].clear();
+
+        std::vector<std::uint8_t> fdl(0xc1, 0);
+        put_str(fdl, 0xac, 21, "fdl1");
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(0xac, fdl), 3, mls_rc)).medius.at(0));
+        require(inbox[203].back().type == 0xad && inbox[203].back().body.size() == 0x1fc &&
+                    get_i32(inbox[203].back().body, 0x1dc) == 3 &&
+                    get_i32(inbox[203].back().body, 0x1e0) < 0 &&
+                    get_str(inbox[203].back().body, 0x1e4, 21) == "fdl1",
+                "FileDownload (0xAC -> 0xAD) returns XferComplete=3 immediately when no cloud file exists");
+        inbox[203].clear();
+
         auto ch_req = original_request(0x1a, "mch", "");
         put_i32(ch_req, 0x16, 0x000a0001);
         auto ch_out = mls_rt.feed(encrypted_message(0x0b, wrap_med(mid::ChannelListExtraInfo, ch_req), 3, mls_rc));

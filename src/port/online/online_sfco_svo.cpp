@@ -276,6 +276,27 @@ std::vector<std::uint8_t> SfcoSsl3Session::build_test_client_hello(const std::ar
     return rec;
 }
 
+std::vector<std::uint8_t> SfcoSsl3Session::build_test_ssl2_client_hello(std::span<const std::uint8_t> challenge,
+                                                                        std::uint32_t cipher_spec) {
+    std::vector<std::uint8_t> msg;
+    msg.push_back(kHsClientHello);  // 0x01
+    push_u16_be(msg, 0x0300);       // SSL 3.0
+    push_u16_be(msg, 3);            // cipher_specs_length
+    push_u16_be(msg, 0);            // session_id_length
+    push_u16_be(msg, static_cast<std::uint16_t>(challenge.size()));
+    msg.push_back(static_cast<std::uint8_t>((cipher_spec >> 16) & 0xff));
+    msg.push_back(static_cast<std::uint8_t>((cipher_spec >> 8) & 0xff));
+    msg.push_back(static_cast<std::uint8_t>(cipher_spec & 0xff));
+    msg.insert(msg.end(), challenge.begin(), challenge.end());
+
+    std::vector<std::uint8_t> rec;
+    rec.reserve(2 + msg.size());
+    rec.push_back(static_cast<std::uint8_t>(0x80u | ((msg.size() >> 8) & 0x7fu)));
+    rec.push_back(static_cast<std::uint8_t>(msg.size() & 0xffu));
+    rec.insert(rec.end(), msg.begin(), msg.end());
+    return rec;
+}
+
 rtcrypto::Md5Digest SfcoSsl3Session::compute_record_mac(const std::array<std::uint8_t, 16>& mac_secret,
                                                         std::uint64_t seq, std::uint8_t content_type,
                                                         std::span<const std::uint8_t> content) const {
@@ -401,6 +422,46 @@ void SfcoSsl3Session::append_encrypted_record(std::vector<std::uint8_t>& out, st
     append_plain_record(out, content_type, cipher);
 }
 
+void SfcoSsl3Session::emit_server_hello_flight(Output& out) {
+    const auto rnd = random_bytes(32);
+    std::copy(rnd.begin(), rnd.end(), server_random_.begin());
+    const auto now_s = static_cast<std::uint32_t>(std::time(nullptr));
+    server_random_[0] = static_cast<std::uint8_t>((now_s >> 24) & 0xff);
+    server_random_[1] = static_cast<std::uint8_t>((now_s >> 16) & 0xff);
+    server_random_[2] = static_cast<std::uint8_t>((now_s >> 8) & 0xff);
+    server_random_[3] = static_cast<std::uint8_t>(now_s & 0xff);
+
+    std::vector<std::uint8_t> sh_body;
+    sh_body.reserve(38);
+    sh_body.push_back(3);
+    sh_body.push_back(0);
+    sh_body.insert(sh_body.end(), server_random_.begin(), server_random_.end());
+    sh_body.push_back(0);  // session_id length
+    push_u16_be(sh_body, cipher_suite_);
+    sh_body.push_back(0);  // compression null
+    const auto sh_msg = make_hs_msg(kHsServerHello, sh_body);
+
+    std::vector<std::uint8_t> cert_body;
+    cert_body.reserve(6 + cert_der_.size());
+    push_u24_be(cert_body, static_cast<std::uint32_t>(3 + cert_der_.size()));
+    push_u24_be(cert_body, static_cast<std::uint32_t>(cert_der_.size()));
+    cert_body.insert(cert_body.end(), cert_der_.begin(), cert_der_.end());
+    const auto cert_msg = make_hs_msg(kHsCertificate, cert_body);
+
+    const auto shd_msg = make_hs_msg(kHsServerHelloDone, {});
+
+    transcript_.insert(transcript_.end(), sh_msg.begin(), sh_msg.end());
+    transcript_.insert(transcript_.end(), cert_msg.begin(), cert_msg.end());
+    transcript_.insert(transcript_.end(), shd_msg.begin(), shd_msg.end());
+
+    std::vector<std::uint8_t> flight;
+    flight.reserve(sh_msg.size() + cert_msg.size() + shd_msg.size());
+    flight.insert(flight.end(), sh_msg.begin(), sh_msg.end());
+    flight.insert(flight.end(), cert_msg.begin(), cert_msg.end());
+    flight.insert(flight.end(), shd_msg.begin(), shd_msg.end());
+    append_plain_record(out.to_client, kSslHandshake, flight);
+}
+
 bool SfcoSsl3Session::handle_handshake_message(std::uint8_t msg_type, std::span<const std::uint8_t> body,
                                                std::span<const std::uint8_t> raw_msg, Output& out) {
     if (msg_type == kHsClientHello) {
@@ -433,44 +494,7 @@ bool SfcoSsl3Session::handle_handshake_message(std::uint8_t msg_type, std::span<
         cipher_suite_ = chosen;
         got_client_hello_ = true;
         transcript_.insert(transcript_.end(), raw_msg.begin(), raw_msg.end());
-
-        const auto rnd = random_bytes(32);
-        std::copy(rnd.begin(), rnd.end(), server_random_.begin());
-        const auto now_s = static_cast<std::uint32_t>(std::time(nullptr));
-        server_random_[0] = static_cast<std::uint8_t>((now_s >> 24) & 0xff);
-        server_random_[1] = static_cast<std::uint8_t>((now_s >> 16) & 0xff);
-        server_random_[2] = static_cast<std::uint8_t>((now_s >> 8) & 0xff);
-        server_random_[3] = static_cast<std::uint8_t>(now_s & 0xff);
-
-        std::vector<std::uint8_t> sh_body;
-        sh_body.reserve(38);
-        sh_body.push_back(3);
-        sh_body.push_back(0);
-        sh_body.insert(sh_body.end(), server_random_.begin(), server_random_.end());
-        sh_body.push_back(0);  // session_id length
-        push_u16_be(sh_body, cipher_suite_);
-        sh_body.push_back(0);  // compression null
-        const auto sh_msg = make_hs_msg(kHsServerHello, sh_body);
-
-        std::vector<std::uint8_t> cert_body;
-        cert_body.reserve(6 + cert_der_.size());
-        push_u24_be(cert_body, static_cast<std::uint32_t>(3 + cert_der_.size()));
-        push_u24_be(cert_body, static_cast<std::uint32_t>(cert_der_.size()));
-        cert_body.insert(cert_body.end(), cert_der_.begin(), cert_der_.end());
-        const auto cert_msg = make_hs_msg(kHsCertificate, cert_body);
-
-        const auto shd_msg = make_hs_msg(kHsServerHelloDone, {});
-
-        transcript_.insert(transcript_.end(), sh_msg.begin(), sh_msg.end());
-        transcript_.insert(transcript_.end(), cert_msg.begin(), cert_msg.end());
-        transcript_.insert(transcript_.end(), shd_msg.begin(), shd_msg.end());
-
-        std::vector<std::uint8_t> flight;
-        flight.reserve(sh_msg.size() + cert_msg.size() + shd_msg.size());
-        flight.insert(flight.end(), sh_msg.begin(), sh_msg.end());
-        flight.insert(flight.end(), cert_msg.begin(), cert_msg.end());
-        flight.insert(flight.end(), shd_msg.begin(), shd_msg.end());
-        append_plain_record(out.to_client, kSslHandshake, flight);
+        emit_server_hello_flight(out);
         return true;
     }
 
@@ -552,7 +576,58 @@ SfcoSsl3Session::Output SfcoSsl3Session::feed(std::span<const std::uint8_t> wire
         return out;
     }
     std::size_t off = 0;
-    while (recv_buf_.size() - off >= 5) {
+    while (recv_buf_.size() > off) {
+        // RFC 6101 Appendix E: Sony's rt_ssl 3.02 opens with a 2-byte-header SSLv2-compatible ClientHello
+        // (`0x80 | len_hi, len_lo`, followed by `[0x01][version_be16][cs_len][sid_len][ch_len][cs][sid][challenge]`).
+        if (!got_client_hello_ && hs_buf_.empty() && !client_cipher_active_ && (recv_buf_[off] & 0x80) != 0) {
+            if (recv_buf_.size() - off < 2) break;
+            const std::size_t v2_len =
+                (static_cast<std::size_t>(recv_buf_[off] & 0x7f) << 8) | recv_buf_[off + 1];
+            if (v2_len < 9 || v2_len > 4096) {
+                failed_ = out.error = out.closed = true;
+                out.log = "ssl3: invalid SSLv2 ClientHello length";
+                break;
+            }
+            if (recv_buf_.size() - off < 2 + v2_len) break;
+            std::span<const std::uint8_t> msg(recv_buf_.data() + off + 2, v2_len);
+            off += 2 + v2_len;
+            const std::uint16_t ver = get_u16_be(msg, 1);
+            const std::uint16_t cs_len = get_u16_be(msg, 3);
+            const std::uint16_t sid_len = get_u16_be(msg, 5);
+            const std::uint16_t ch_len = get_u16_be(msg, 7);
+            if (cert_der_.empty() || !rsa_key_.has_private() || msg[0] != kHsClientHello || ver < 0x0300 ||
+                cs_len < 3 || (cs_len % 3) != 0 || ch_len < 16 || ch_len > 32 ||
+                9u + static_cast<std::size_t>(cs_len) + sid_len + ch_len > msg.size()) {
+                failed_ = out.error = out.closed = true;
+                out.log = "ssl3: malformed SSLv2 ClientHello";
+                break;
+            }
+            std::uint16_t chosen = 0;
+            for (std::size_t i = 0; i < cs_len; i += 3) {
+                const std::uint32_t spec = (static_cast<std::uint32_t>(msg[9 + i]) << 16) |
+                                           (static_cast<std::uint32_t>(msg[9 + i + 1]) << 8) |
+                                           msg[9 + i + 2];
+                if (spec == 0x000004u) {
+                    chosen = 0x0004;
+                    break;
+                }
+                if (spec == 0x000003u && chosen == 0) chosen = 0x0003;
+            }
+            if (chosen == 0) {
+                failed_ = out.error = out.closed = true;
+                out.log = "ssl3: SSLv2 ClientHello did not offer RC4-MD5 (0x000004/0x000003)";
+                break;
+            }
+            cipher_suite_ = chosen;
+            got_client_hello_ = true;
+            transcript_.insert(transcript_.end(), msg.begin(), msg.end());
+            client_random_.fill(0);
+            const auto ch_span = msg.subspan(9u + cs_len + sid_len, ch_len);
+            std::copy(ch_span.begin(), ch_span.end(), client_random_.end() - static_cast<std::ptrdiff_t>(ch_len));
+            emit_server_hello_flight(out);
+            continue;
+        }
+        if (recv_buf_.size() - off < 5) break;
         const std::uint8_t ctype = recv_buf_[off];
         const std::uint8_t maj = recv_buf_[off + 1];
         const std::uint16_t rlen = get_u16_be(recv_buf_, off + 3);
@@ -1431,7 +1506,7 @@ std::string SfcoSvoServer::build_start_svml() const {
     out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         << "<SVML>"
         << "<BROWSER_INIT name=\"init\"/>"
-        << "<LOBBY_PLUGIN type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"true\"/>"
+        << "<LOBBY_PLUGIN name=\"notify\" type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"true\"/>"
         << "<DATA dataType=\"URI\" name=\"homeURI\" value=\"" << base << "home\"/>";
     if (https_open_ && https_port_ > 0) {
         out << "<DATA dataType=\"URI\" name=\"TicketLoginURI\" value=\"https://" << public_ip_ << ':' << https_port_

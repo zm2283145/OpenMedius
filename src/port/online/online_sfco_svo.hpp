@@ -41,9 +41,11 @@ public:
     std::vector<std::uint8_t> send_app_and_close(std::span<const std::uint8_t> plain);
     bool handshake_complete() const { return handshake_done_; }
 
-    // RFC 6101 SSL 3.0 client helper for synthetic end-to-end verification.
+    // RFC 6101 SSL 3.0 client helpers for synthetic end-to-end verification.
     static std::vector<std::uint8_t> build_test_client_hello(const std::array<std::uint8_t, 32>& client_random,
                                                              std::uint16_t cipher_suite = 0x0004);
+    static std::vector<std::uint8_t> build_test_ssl2_client_hello(std::span<const std::uint8_t> challenge,
+                                                                  std::uint32_t cipher_spec = 0x000004);
 
 private:
     struct Rc4Stream {
@@ -54,6 +56,7 @@ private:
         void process(std::span<std::uint8_t> data);
     };
 
+    void emit_server_hello_flight(Output& out);
     bool handle_handshake_message(std::uint8_t msg_type, std::span<const std::uint8_t> body,
                                   std::span<const std::uint8_t> raw_msg, Output& out);
     bool derive_keys(std::span<const std::uint8_t, 48> pre_master);

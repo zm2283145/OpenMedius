@@ -2130,11 +2130,19 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         if (b.size() != msize::JoinChannel || !valid_key()) break;
         on_join_channel(c, b);
         return;
-    case mid::LobbyWorldPlayerList:
-        if (b.size() != 0x2c || !valid_key() || !c.account_id || !channel_of(c) ||
-            static_cast<std::uint32_t>(get_i32(b, 0x28)) != channel_of(c)) break;
+    case mid::LobbyWorldPlayerList: {
+        if (b.size() != 0x2c) break;
+        if (!valid_key() || !c.account_id) {
+            empty_list(mid::LobbyWorldPlayerListResponse, 0x14c, 0x148);
+            return;
+        }
+        if (!channel_of(c) || static_cast<std::uint32_t>(get_i32(b, 0x28)) != channel_of(c)) {
+            empty_list(mid::LobbyWorldPlayerListResponse, 0x14c, 0x148);
+            return;
+        }
         on_lobby_world_player_list(c, b);
         return;
+    }
     case mid::AccountUpdateStats: {
         if (b.size() != msize::AccountUpdateStats) break;
         if (!valid_key() || !c.account_id) return deny(mid::AccountUpdateStatsResponse, msize::AccountUpdateStatsResponse);
@@ -2145,17 +2153,28 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
     }
     case mid::PlayerInfo: {
         if (b.size() != msize::GetAccountStats) break;
-        if (!valid_key() || !channel_of(c)) return deny(mid::PlayerInfoResponse, msize::GetAccountStatsResponse);
+        if (!valid_key() || !c.account_id) return deny(mid::PlayerInfoResponse, msize::GetAccountStatsResponse);
         auto r = response(b, msize::GetAccountStatsResponse);
-        const auto* player = conn_of_account(static_cast<std::uint32_t>(get_i32(b, 0x28)));
-        if (!player || player->closing || player->game_id != "sfco" || channel_of(*player) != channel_of(c)) {
-            put_i32(r, kStatusOffset, status::AccountNotFound);
-        } else {
+        const auto target_id = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const auto* player = conn_of_account(target_id);
+        if (player && !player->closing && (player->game_id == "sfco" || player->game_id == "sfls")) {
+            put_i32(r, kStatusOffset, status::Success);
             put_str(r, 0x1c, 32, player->name);
-            put_i32(r, 0x3c, player->app_id);
-            put_i32(r, 0x40, player->world_id ? 3 : 2);
+            put_i32(r, 0x3c, player->app_id ? player->app_id : c.app_id);
+            put_i32(r, 0x40, player->world_id ? 3 : (channel_of(*player) ? 2 : 1));
             put_i32(r, 0x44, 1);
-            std::copy(player->sfco_profile.begin(), player->sfco_profile.end(), r.begin() + 0x48);
+            if (!player->sfco_profile.empty()) {
+                const std::size_t n = std::min<std::size_t>(player->sfco_profile.size(), r.size() - 0x48);
+                std::copy_n(player->sfco_profile.begin(), n, r.begin() + 0x48);
+            }
+        } else if (const Account* acc = accounts_.find(target_id)) {
+            put_i32(r, kStatusOffset, status::Success);
+            put_str(r, 0x1c, 32, acc->name);
+            put_i32(r, 0x3c, c.app_id);
+            put_i32(r, 0x40, 0);
+            put_i32(r, 0x44, 1);
+        } else {
+            put_i32(r, kStatusOffset, status::AccountNotFound);
         }
         send(c.id, mid::PlayerInfoResponse, r);
         return;
@@ -2290,21 +2309,56 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         empty_list(mid::GetBuddyInvitationsResponse, 0x48, 0x44);
         return;
     case mid::CheckMyClanInvitations:
-        if (b.size() != 0x30 || !valid_key()) break;
+        if (b.size() != 0x30) break;
+        if (!valid_key()) return deny(mid::CheckMyClanInvitationsResponse, 0x118);
         empty_list(mid::CheckMyClanInvitationsResponse, 0x118, 0x114);
         return;
     case mid::GetIgnoreList:
-        if (b.size() != 0x26 || !valid_key()) break;
+        if (b.size() != 0x26) break;
+        if (!valid_key()) return deny(mid::GetIgnoreListResponse, 0x48);
         empty_list(mid::GetIgnoreListResponse, 0x48, 0x44);
         return;
     case mid::GetMyClans:
-        if (b.size() != msize::GetMyClans || !valid_key()) break;
+        if (b.size() != msize::GetMyClans) break;
+        if (!valid_key()) return deny(mid::GetMyClansResponse, msize::GetMyClansResponse);
         empty_list(mid::GetMyClansResponse, msize::GetMyClansResponse, 0x16c);
         return;
     case mid::GetMyClanMessages:
-        if (b.size() != msize::GetMyClanMessages || !valid_key()) break;
+        if (b.size() != msize::GetMyClanMessages) break;
+        if (!valid_key()) {
+            auto r = response(b, 0xea);
+            put_i32(r, 0x15, status::RequestDenied);
+            r[0xe9] = 1;
+            send(c.id, mid::sfco::ClanMessagesResponse, r);
+            return;
+        }
         empty_list(mid::sfco::ClanMessagesResponse, 0xea, 0xe9, 0x15);
         return;
+    case 0xa5: {  // FileCreate (0x1d5) -> FileCreateResponse (0xa6, 0xc8)
+        if (b.size() != 0x1d5) break;
+        std::vector<std::uint8_t> r(0xc8, 0);
+        put_i32(r, 0xac, c.account_id ? -960 : status::RequestDenied);
+        std::copy_n(b.begin() + 0x1c0, kMessageIdLength, r.begin() + 0xb0);
+        send(c.id, 0xa6, r);
+        return;
+    }
+    case 0xaa: {  // FileClose (0xc1) -> FileCloseResponse (0xab, 0xc8)
+        if (b.size() != 0xc1) break;
+        std::vector<std::uint8_t> r(0xc8, 0);
+        put_i32(r, 0xac, c.account_id ? status::Success : status::RequestDenied);
+        std::copy_n(b.begin() + 0xac, kMessageIdLength, r.begin() + 0xb0);
+        send(c.id, 0xab, r);
+        return;
+    }
+    case 0xac: {  // FileDownload (0xc1) -> FileDownloadResponse (0xad, 0x1fc: iXferStatus=3 at +0x1dc, StatusCode at +0x1e0, MessageID at +0x1e4)
+        if (b.size() != 0xc1) break;
+        std::vector<std::uint8_t> r(0x1fc, 0);
+        put_i32(r, 0x1dc, 3);  // XferComplete / end-of-transfer so callback does not wait for more chunks
+        put_i32(r, 0x1e0, c.account_id ? -960 : status::RequestDenied);
+        std::copy_n(b.begin() + 0xac, kMessageIdLength, r.begin() + 0x1e4);
+        send(c.id, 0xad, r);
+        return;
+    }
     }
     unsigned msg_class = 1, msg_id = frame.type;
     if (frame.type >= mid::kClass4Base && frame.type < mid::kClass4Base + mid::kClass4Count) {
