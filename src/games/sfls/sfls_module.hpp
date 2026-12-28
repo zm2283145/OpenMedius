@@ -1,5 +1,6 @@
 #pragma once
 #include "online_server.hpp"
+#include "sfdm/sfdm_module.hpp"
 #include "sfco/sfco_module.hpp"
 
 namespace omega::online::games {
@@ -11,11 +12,11 @@ inline constexpr bool is_sfls(std::int32_t app) {
 }
 
 inline constexpr bool is_psp_syphon(std::int32_t app) {
-    return is_sfco(app) || is_sfls(app);
+    return is_sfco(app) || is_sfls(app) || is_sfdm(app);
 }
 
 inline constexpr bool is_psp_syphon_game(std::string_view game_id) {
-    return game_id == "sfco" || game_id == "sfls";
+    return game_id == "sfco" || game_id == "sfls" || game_id == "sfdm";
 }
 
 inline ServerConfig::GameModuleConfig make_sfls_module() {

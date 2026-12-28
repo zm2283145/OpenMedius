@@ -372,16 +372,33 @@ private:
             return true;
         }
         if (ctx == rtcrypto::kCtxRsa) {
-            if (!c.rsa_key || raw.size() < 4 + rtcrypto::kBlock) return false;
-            plain_out.assign(raw.begin() + 4, raw.end());
-            rtcrypto::rsa_decrypt(*c.rsa_key, plain_out);
-            if (rtcrypto::rt_hash(plain_out, ctx) != h && plain_out.size() == rtcrypto::kBlock) {
-                rtcrypto::Block b;
-                std::copy(plain_out.begin(), plain_out.end(), b.begin());
-                b = rtcrypto::add_mod_2_512(b, c.rsa_key->n);
-                std::copy(b.begin(), b.end(), plain_out.begin());
+            if (raw.size() != 4 + rtcrypto::kBlock) return false;
+            auto try_key = [&](const std::shared_ptr<const rtcrypto::RsaKey>& key,
+                               std::vector<std::uint8_t>& out_buf) -> bool {
+                if (!key) return false;
+                out_buf.assign(raw.begin() + 4, raw.end());
+                rtcrypto::rsa_decrypt(*key, out_buf);
+                if (rtcrypto::rt_hash(out_buf, ctx) != h && out_buf.size() == rtcrypto::kBlock) {
+                    rtcrypto::Block b;
+                    std::copy(out_buf.begin(), out_buf.end(), b.begin());
+                    b = rtcrypto::add_mod_2_512(b, key->n);
+                    std::copy(b.begin(), b.end(), out_buf.begin());
+                }
+                return rtcrypto::rt_hash(out_buf, ctx) == h;
+            };
+            if (c.rsa_key && try_key(c.rsa_key, plain_out)) return true;
+            for (const auto& k : sfco_keys_) {
+                if (!k || k == c.rsa_key) continue;
+                if (try_key(k, plain_out)) {
+                    c.rsa_key = k;
+                    return true;
+                }
             }
-            return rtcrypto::rt_hash(plain_out, ctx) == h;
+            if (fallback_key_ && fallback_key_ != c.rsa_key && try_key(fallback_key_, plain_out)) {
+                c.rsa_key = fallback_key_;
+                return true;
+            }
+            return false;
         }
         if ((ctx == rtcrypto::kCtxClientSession || ctx == 2 || ctx == 1) && c.secure) {
             const std::uint8_t base = static_cast<std::uint8_t>(type & 0x7f);
@@ -523,29 +540,51 @@ private:
         switch (base) {
         case kRtClientHello: {
             ExtReader hello(p);
-            const auto format = hello.u16();
-            const auto version = hello.u16();
+            const auto ver_count = hello.u16();
+            std::uint16_t negotiated_ver = 0;
+            bool has_113 = false, has_211 = false;
+            if (ver_count >= 1 && ver_count <= 8) {
+                for (unsigned i = 0; i < ver_count && hello.ok(); ++i) {
+                    const auto v = hello.u16();
+                    if (v == 113) has_113 = true;
+                    else if (v == 111 || v == 110 || v == 109) has_211 = true;
+                }
+            }
+            if (has_113) negotiated_ver = 113;
+            else if (has_211) negotiated_ver = 111;
+
             const auto count = hello.u16();
             bool level_one = false;
-            for (unsigned i = 0; i < count && hello.ok(); ++i)
-                if (hello.u16() == 1) level_one = true;
-            const auto cert_size = hello.u16();
             std::vector<std::uint8_t> cert_bytes;
-            cert_bytes.reserve(cert_size);
-            for (unsigned i = 0; i < cert_size && hello.ok(); ++i) cert_bytes.push_back(hello.u8());
-            const auto previous = hello.u32();
-            if (previous) {
-                for (int i = 0; i < 16; ++i) hello.u8();
+            if (negotiated_ver == 111 && count == 1 && hello.ok() && p.size() == 2u + ver_count * 2u + 4u) {
+                if (hello.u16() == 0) level_one = true;
+            } else if (count >= 1 && count <= 8) {
+                for (unsigned i = 0; i < count && hello.ok(); ++i) {
+                    if (hello.u16() == 1) level_one = true;
+                }
+                const auto cert_size = hello.u16();
+                if (cert_size <= 4096) {
+                    cert_bytes.reserve(cert_size);
+                    for (unsigned i = 0; i < cert_size && hello.ok(); ++i) cert_bytes.push_back(hello.u8());
+                } else {
+                    level_one = false;
+                }
+                if (negotiated_ver == 113 || !hello.at_end()) {
+                    const auto previous = hello.u32();
+                    if (previous) {
+                        for (int i = 0; i < 16; ++i) hello.u8();
+                    }
+                }
             }
             auto chosen = select_hello_key(cert_bytes);
-            if (wire_type != base || c.hello || c.secure || c.connected || !chosen || format != 1 || version != 113 ||
+            if (wire_type != base || c.hello || c.secure || c.connected || !chosen || negotiated_ver == 0 ||
                 !level_one || !hello.ok() || !hello.at_end()) {
                 tcp_.close(c.conn);
                 return;
             }
             c.hello = true;
             c.rsa_key = std::move(chosen);
-            tcp_.send(c.conn, rt_message(kRtServerHello, ExtWriter().u16(113).u16(1).bytes()));
+            tcp_.send(c.conn, rt_message(kRtServerHello, ExtWriter().u16(negotiated_ver).u16(1).bytes()));
             return;
         }
         case kRtClientCryptKeyPublic: {

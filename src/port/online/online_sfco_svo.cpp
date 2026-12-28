@@ -787,7 +787,15 @@ bool SfcoHttpReader::parse_header(std::string_view header_text) {
                 req_.cookie = std::string(val);
             } else if (name == "host") {
                 std::string_view h = val;
-                if (const std::size_t cpos = h.find(':'); cpos != std::string_view::npos) h = h.substr(0, cpos);
+                if (const std::size_t cpos = h.find(':'); cpos != std::string_view::npos) {
+                    const std::string_view pstr = h.substr(cpos + 1);
+                    std::uint32_t hp = 0;
+                    auto [pptr, pec] = std::from_chars(pstr.data(), pstr.data() + pstr.size(), hp);
+                    if (pec == std::errc{} && pptr == pstr.data() + pstr.size() && hp >= 1 && hp <= 65535) {
+                        req_.host_port = static_cast<std::uint16_t>(hp);
+                    }
+                    h = h.substr(0, cpos);
+                }
                 if (!h.empty() && h.size() <= 128 && h != "0.0.0.0" &&
                     std::all_of(h.begin(), h.end(), [](char ch) {
                         const auto uc = static_cast<unsigned char>(ch);
@@ -1476,6 +1484,20 @@ bool SfcoSvoServer::start(std::string* error) {
     if (!http_tcp_.listen(bind_ip_, http_port_, error)) return false;
     http_port_ = http_tcp_.port();
 
+    if (sfdm_http_port_ > 0 && sfdm_http_port_ != http_port_) {
+        std::string sfdm_err;
+        if (sfdm_http_tcp_.listen(bind_ip_, sfdm_http_port_, &sfdm_err)) {
+            sfdm_http_port_ = sfdm_http_tcp_.port();
+            sfdm_http_open_ = true;
+        } else {
+            log("Dark Mirror SVO HTTP listener on port " + std::to_string(sfdm_http_port_) + " failed (" + sfdm_err +
+                "); /SFO2PSP_SVML/ remains available on :" + std::to_string(http_port_));
+            sfdm_http_port_ = 0;
+        }
+    } else if (sfdm_http_port_ == http_port_ && http_port_ > 0) {
+        sfdm_http_open_ = true;
+    }
+
     if (https_port_ > 0 && tls_identity_ && !tls_identity_->cert.empty() && tls_identity_->key.has_private()) {
         std::string tls_err;
         if (https_tcp_.listen(bind_ip_, https_port_, &tls_err)) {
@@ -1490,29 +1512,38 @@ bool SfcoSvoServer::start(std::string* error) {
         }
     }
 
-    http_events_.connected = [this](std::uint32_t id, std::uint32_t ip) {
-        if (http_conns_.size() >= 64) return http_tcp_.close(id);
-        http_conns_.emplace(id, HttpConn{ip, {}, Clock::now()});
+    auto make_plain_events = [this](TcpServer& srv, std::map<std::uint32_t, HttpConn>& conns,
+                                    const std::uint16_t* bound_port, const char* label) {
+        TcpServer::Events ev;
+        ev.connected = [&srv, &conns](std::uint32_t id, std::uint32_t ip) {
+            if (conns.size() >= 64) return srv.close(id);
+            conns.emplace(id, HttpConn{ip, {}, Clock::now()});
+        };
+        ev.raw = [this, &srv, &conns, bound_port, label](std::uint32_t id, std::span<const std::uint8_t> bytes) {
+            const auto it = conns.find(id);
+            if (it == conns.end()) return;
+            const auto st = it->second.reader.feed(bytes);
+            if (st == SfcoHttpReader::State::Incomplete) return;
+            SfcoHttpReply reply;
+            if (st == SfcoHttpReader::State::Error) {
+                const int err = it->second.reader.error_status();
+                log(std::string(label) + ": HTTP request error status=" + std::to_string(err) + " peer=" +
+                    ipv4_text(it->second.peer_ip) + " path=" + it->second.reader.request().path);
+                reply = SfcoHttpReply::text(err, "text/xml", "<XML/>");
+            } else {
+                reply = handle_request(it->second.reader.request(), it->second.peer_ip, false,
+                                       bound_port ? *bound_port : 0);
+            }
+            srv.send(id, reply.serialize());
+            conns.erase(it);
+            srv.close(id);
+        };
+        ev.disconnected = [&conns](std::uint32_t id) { conns.erase(id); };
+        return ev;
     };
-    http_events_.raw = [this](std::uint32_t id, std::span<const std::uint8_t> bytes) {
-        const auto it = http_conns_.find(id);
-        if (it == http_conns_.end()) return;
-        const auto st = it->second.reader.feed(bytes);
-        if (st == SfcoHttpReader::State::Incomplete) return;
-        SfcoHttpReply reply;
-        if (st == SfcoHttpReader::State::Error) {
-            const int err = it->second.reader.error_status();
-            log("Combat Ops SVO: HTTP request error status=" + std::to_string(err) + " peer=" +
-                ipv4_text(it->second.peer_ip) + " path=" + it->second.reader.request().path);
-            reply = SfcoHttpReply::text(err, "text/xml", "<XML/>");
-        } else {
-            reply = handle_request(it->second.reader.request(), it->second.peer_ip, false);
-        }
-        http_tcp_.send(id, reply.serialize());
-        http_conns_.erase(it);
-        http_tcp_.close(id);
-    };
-    http_events_.disconnected = [this](std::uint32_t id) { http_conns_.erase(id); };
+
+    http_events_ = make_plain_events(http_tcp_, http_conns_, &http_port_, "Combat Ops SVO");
+    sfdm_http_events_ = make_plain_events(sfdm_http_tcp_, sfdm_http_conns_, &sfdm_http_port_, "Dark Mirror SVO");
 
     https_events_.connected = [this](std::uint32_t id, std::uint32_t ip) {
         if (!https_open_ || !tls_identity_ || https_conns_.size() >= 64) return https_tcp_.close(id);
@@ -1560,21 +1591,28 @@ bool SfcoSvoServer::start(std::string* error) {
 
 void SfcoSvoServer::poll(int timeout_ms) {
     http_tcp_.poll(timeout_ms, http_events_);
+    if (sfdm_http_open_ && sfdm_http_port_ != http_port_) sfdm_http_tcp_.poll(0, sfdm_http_events_);
     if (https_open_) https_tcp_.poll(0, https_events_);
     const auto now = Clock::now();
-    for (auto it = http_conns_.begin(); it != http_conns_.end();) {
-        if (now - it->second.started > std::chrono::seconds(15)) {
-            const std::uint32_t id = it->first;
-            const std::uint32_t peer = it->second.peer_ip;
-            const std::string path = it->second.reader.request().path;
-            log("Combat Ops SVO: HTTP timeout status=408 peer=" + ipv4_text(peer) +
-                " path=" + (path.empty() ? std::string("<incomplete>") : path));
-            http_tcp_.send(id, SfcoHttpReply::text(408, "text/xml", "<XML/>").serialize());
-            it = http_conns_.erase(it);
-            http_tcp_.close(id);
-        } else {
-            ++it;
+    auto sweep_http = [&](TcpServer& srv, std::map<std::uint32_t, HttpConn>& conns, const char* label) {
+        for (auto it = conns.begin(); it != conns.end();) {
+            if (now - it->second.started > std::chrono::seconds(15)) {
+                const std::uint32_t id = it->first;
+                const std::uint32_t peer = it->second.peer_ip;
+                const std::string path = it->second.reader.request().path;
+                log(std::string(label) + ": HTTP timeout status=408 peer=" + ipv4_text(peer) +
+                    " path=" + (path.empty() ? std::string("<incomplete>") : path));
+                srv.send(id, SfcoHttpReply::text(408, "text/xml", "<XML/>").serialize());
+                it = conns.erase(it);
+                srv.close(id);
+            } else {
+                ++it;
+            }
         }
+    };
+    sweep_http(http_tcp_, http_conns_, "Combat Ops SVO");
+    if (sfdm_http_open_ && sfdm_http_port_ != http_port_) {
+        sweep_http(sfdm_http_tcp_, sfdm_http_conns_, "Dark Mirror SVO");
     }
     for (auto it = https_conns_.begin(); it != https_conns_.end();) {
         if (now - it->second.started > std::chrono::seconds(15)) {
@@ -1589,7 +1627,8 @@ void SfcoSvoServer::poll(int timeout_ms) {
             ++it;
         }
     }
-    if (http_conns_.empty() && https_conns_.empty() && now - last_mission_flush_ >= std::chrono::seconds(5)) {
+    if (http_conns_.empty() && sfdm_http_conns_.empty() && https_conns_.empty() &&
+        now - last_mission_flush_ >= std::chrono::seconds(5)) {
         missions().flush();
         sfls_missions().flush();
         last_mission_flush_ = now;
@@ -1599,6 +1638,13 @@ void SfcoSvoServer::poll(int timeout_ms) {
 std::string SfcoSvoServer::effective_host(const SfcoHttpRequest& req) const {
     if (!req.host.empty()) return req.host;
     return public_ip_.empty() ? std::string("127.0.0.1") : public_ip_;
+}
+
+std::uint16_t SfcoSvoServer::effective_sfdm_port(const SfcoHttpRequest& req, std::uint16_t local_port) const {
+    if (local_port != 0) return local_port;
+    if (req.host_port != 0) return req.host_port;
+    if (sfdm_http_open_ && sfdm_http_port_ != 0) return sfdm_http_port_;
+    return http_port_ ? http_port_ : 10070;
 }
 
 std::uint32_t SfcoSvoServer::cookie_account_id(std::string_view cookie_hdr, std::string* game_out) const {
@@ -1628,7 +1674,9 @@ std::uint32_t SfcoSvoServer::cookie_account_id(std::string_view cookie_hdr, std:
 std::string SfcoSvoServer::resolve_game_id(const SfcoHttpRequest& req, std::uint32_t peer_ip,
                                            std::uint32_t cookie_account, std::string_view explicit_game_id,
                                            std::string_view cookie_game_id) const {
+    if (req.path.rfind("/SFO2PSP_SVML", 0) == 0 || req.path.rfind("/SFO2PSP_XML", 0) == 0) return "sfdm";
     if (!explicit_game_id.empty()) return std::string(explicit_game_id);
+    if (games::is_sfdm(req.svo_title_id)) return "sfdm";
     if (games::is_sfls(req.svo_title_id)) return "sfls";
     if (games::is_sfco(req.svo_title_id)) return "sfco";
     if (!cookie_game_id.empty()) return std::string(cookie_game_id);
@@ -1665,9 +1713,112 @@ std::string SfcoSvoServer::resolve_game_id(const SfcoHttpRequest& req, std::uint
     if (!req.host.empty()) {
         std::string h = req.host;
         for (char& ch : h) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (h.find("syphonfilterdm") != std::string::npos || h.find("darkmirror") != std::string::npos) return "sfdm";
         if (h.find("loganshadow") != std::string::npos) return "sfls";
     }
     return "sfco";
+}
+
+std::string SfcoSvoServer::build_sfdm_start_svml(std::string_view host, std::uint16_t port) const {
+    const std::string base = "http://" + std::string(host) + ":" + std::to_string(port) + "/SFO2PSP_SVML/";
+    std::ostringstream out;
+    out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        << "<SVML>"
+        << "<BROWSER_INIT name=\"init\"/>"
+        << "<LOBBY_PLUGIN name=\"notify\" type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"false\"/>"
+        << "<DATA dataType=\"URI\" name=\"homeURI\" value=\"" << base << "home\"/>"
+        << "<DATA dataType=\"URI\" name=\"loginEncryptedURI\" value=\"" << base << "login\"/>"
+        << "<DATA dataType=\"URI\" name=\"createGameURI\" value=\"" << base << "createGame\"/>"
+        << "<DATA dataType=\"URI\" name=\"finishGameURI\" value=\"" << base << "finishGame\"/>"
+        << "</SVML>";
+    return out.str();
+}
+
+std::string SfcoSvoServer::build_sfdm_home_svml(std::string_view host, std::uint16_t port, bool arenas_tab) const {
+    const std::string base = "http://" + std::string(host) + ":" + std::to_string(port) + "/SFO2PSP_SVML/";
+    const OmegaServer::SfcoLiveSummary live =
+        server_ ? server_->sfco_live_summary("sfdm") : OmegaServer::SfcoLiveSummary{};
+
+    std::ostringstream out;
+    out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        << "<SVML>"
+        << "<RECTANGLE name=\"panel\" x=\"14\" y=\"46\" width=\"452\" height=\"184\" fillColor=\"#cc0c1622\" "
+           "lineColor=\"#ff3b6e8c\" lineThickness=\"1\"/>"
+        << "<LINE name=\"hdr_sep\" x=\"24\" y=\"70\" endX=\"456\" endY=\"70\" lineColor=\"#ff3b6e8c\" thickness=\"1\"/>"
+        << "<TEXT name=\"hdr_title\" x=\"26\" y=\"52\" fontSize=\"13\" align=\"left\" textColor=\"#ff7fd4ff\">"
+        << (arenas_tab ? "DARK MIRROR // MULTIPLAYER ARENAS" : "DARK MIRROR // COMMUNITY PORTAL") << "</TEXT>"
+        << "<TEXT name=\"hdr_stats\" x=\"454\" y=\"52\" fontSize=\"11\" align=\"right\" textColor=\"#ffb8e986\">"
+        << "Online: " << live.players_online << "  In Game: " << live.players_in_game
+        << "  Matches: " << live.active_games << "</TEXT>";
+
+    if (!arenas_tab) {
+        out << "<TEXT name=\"sec_live\" x=\"26\" y=\"76\" fontSize=\"12\" align=\"left\" textColor=\"#ffffffff\">"
+            << "Welcome to Syphon Filter: Dark Mirror Online on OpenMedius.</TEXT>"
+            << "<TEXT name=\"sec_sub\" x=\"26\" y=\"96\" fontSize=\"12\" align=\"left\" textColor=\"#ff7fd4ff\">"
+            << "ACTIVE INFRASTRUCTURE SERVICES</TEXT>"
+            << "<TEXT name=\"dm_r0\" x=\"30\" y=\"115\" fontSize=\"11\" align=\"left\" textColor=\"#ffe6f1f8\">"
+            << "- Dedicated Dark Mirror accounts, profiles, and Career Ratings</TEXT>"
+            << "<TEXT name=\"dm_r1\" x=\"30\" y=\"132\" fontSize=\"11\" align=\"left\" textColor=\"#ffe6f1f8\">"
+            << "- 8-player DME TCP/UDP match relay across PSP, Vita, and PPSSPP</TEXT>"
+            << "<TEXT name=\"dm_r2\" x=\"30\" y=\"149\" fontSize=\"11\" align=\"left\" textColor=\"#ffe6f1f8\">"
+            << "- Agency Cells, Buddy &amp; Ignore Lists, Lobby Chat, and Cloud Saves</TEXT>"
+            << "<TEXT name=\"dm_r3\" x=\"30\" y=\"166\" fontSize=\"11\" align=\"left\" textColor=\"#ffe6f1f8\">"
+            << "- Live Post-Match ScorePost &amp; Top Agent / Top Cell Leaderboards</TEXT>"
+            << "<LINE name=\"tip_sep\" x=\"24\" y=\"184\" endX=\"456\" endY=\"184\" lineColor=\"#ff27485d\" thickness=\"1\"/>"
+            << "<TEXT name=\"ms_tip\" x=\"26\" y=\"190\" fontSize=\"11\" align=\"left\" textColor=\"#ffffd27f\">"
+            << "Select Top Agents or Top Cells below to inspect Dark Mirror rankings.</TEXT>"
+            << "<BUTTON name=\"btn_arenas\" x=\"24\" y=\"209\" width=\"114\" height=\"16\" fontSize=\"11\" "
+               "align=\"center\" selectable=\"true\" default=\"true\" textColor=\"#ffffffff\" "
+               "highlightTextColor=\"#ff0c1622\" fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+            << base << "home/maps\">Arenas &amp; Modes</BUTTON>"
+            << "<BUTTON name=\"btn_leaders\" x=\"144\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
+               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+            << base << "home/leaderboard\">Top Agents</BUTTON>"
+            << "<BUTTON name=\"btn_cells\" x=\"254\" y=\"209\" width=\"100\" height=\"16\" fontSize=\"11\" "
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
+               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+            << base << "home/cells\">Top Cells</BUTTON>"
+            << "<BUTTON name=\"btn_refresh\" x=\"360\" y=\"209\" width=\"96\" height=\"16\" fontSize=\"11\" "
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
+               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+            << base << "home\">Refresh</BUTTON>";
+    } else {
+        static constexpr std::pair<const char*, const char*> kArenas[5] = {
+            {"1. Shanty Town", "DM / TDM / Rogue Agent / Objective"},
+            {"2. Chemical Plant", "DM / TDM / Rogue Agent / Objective"},
+            {"3. Canyon", "DM / TDM / Rogue Agent / Objective"},
+            {"4. Oil Refinery", "DM / TDM / Rogue Agent / Objective"},
+            {"5. Pitfall", "DM / TDM / Rogue Agent / Objective"},
+        };
+        for (std::size_t i = 0; i < 5; ++i) {
+            const int y = 80 + static_cast<int>(i) * 20;
+            out << "<TEXT name=\"ar_nm_" << i << "\" x=\"26\" y=\"" << y
+                << "\" fontSize=\"12\" align=\"left\" textColor=\"#ffe6f1f8\">" << kArenas[i].first << "</TEXT>"
+                << "<TEXT name=\"ar_md_" << i << "\" x=\"452\" y=\"" << y
+                << "\" fontSize=\"11\" align=\"right\" textColor=\"#ff9ec5db\">" << kArenas[i].second << "</TEXT>";
+        }
+        out << "<TEXT name=\"ms_tip2\" x=\"26\" y=\"190\" fontSize=\"11\" align=\"left\" textColor=\"#ffffd27f\">"
+            << "4 Game Modes: Deathmatch, Team Deathmatch, Rogue Agent, and Objective.</TEXT>"
+            << "<BUTTON name=\"btn_overview\" x=\"24\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
+               "align=\"center\" selectable=\"true\" default=\"true\" textColor=\"#ffffffff\" "
+               "highlightTextColor=\"#ff0c1622\" fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+            << base << "home\">Overview</BUTTON>"
+            << "<BUTTON name=\"btn_leaders2\" x=\"134\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
+               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+            << base << "home/leaderboard\">Top Agents</BUTTON>"
+            << "<BUTTON name=\"btn_cells2\" x=\"244\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
+               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+            << base << "home/cells\">Top Cells</BUTTON>"
+            << "<BUTTON name=\"btn_refresh2\" x=\"354\" y=\"209\" width=\"102\" height=\"16\" fontSize=\"11\" "
+               "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"#ff0c1622\" "
+               "fillColor=\"#ff1c3b52\" highlightFillColor=\"#ff7fd4ff\" href=\""
+            << base << "home/maps\">Refresh</BUTTON>";
+    }
+    out << "</SVML>";
+    return out.str();
 }
 
 std::string SfcoSvoServer::build_start_svml(std::string_view host, std::string_view game_id) const {
@@ -1853,10 +2004,13 @@ std::string SfcoSvoServer::build_home_svml(std::string_view host, std::string_vi
     return out.str();
 }
 
-std::string SfcoSvoServer::build_leaderboard_svml(std::string_view host, std::string_view game_id) const {
+std::string SfcoSvoServer::build_leaderboard_svml(std::string_view host, std::string_view game_id,
+                                                  std::uint16_t port) const {
+    const bool is_sfdm = (game_id == "sfdm");
     const bool is_sfls = (game_id == "sfls");
-    const char* prefix = is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/";
-    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + prefix;
+    const std::uint16_t use_port = port ? port : http_port_;
+    const char* prefix = is_sfdm ? "/SFO2PSP_SVML/" : (is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/");
+    const std::string base = "http://" + std::string(host) + ":" + std::to_string(use_port) + prefix;
     const OmegaServer::SfcoLiveSummary live =
         server_ ? server_->sfco_live_summary(game_id) : OmegaServer::SfcoLiveSummary{};
     const auto rows = server_ ? server_->psp_player_leaderboard(game_id, 6)
@@ -1881,7 +2035,10 @@ std::string SfcoSvoServer::build_leaderboard_svml(std::string_view host, std::st
         << "<LINE name=\"hdr_sep\" x=\"24\" y=\"70\" endX=\"456\" endY=\"70\" lineColor=\"" << panel_line
         << "\" thickness=\"1\"/>"
         << "<TEXT name=\"hdr_title\" x=\"26\" y=\"52\" fontSize=\"13\" align=\"left\" textColor=\"" << accent_text
-        << "\">" << (is_sfls ? "LOGAN'S SHADOW // TOP AGENTS" : "COMBAT OPS // TOP AGENTS") << "</TEXT>"
+        << "\">"
+        << (is_sfdm ? "DARK MIRROR // TOP AGENTS"
+                    : (is_sfls ? "LOGAN'S SHADOW // TOP AGENTS" : "COMBAT OPS // TOP AGENTS"))
+        << "</TEXT>"
         << "<TEXT name=\"hdr_stats\" x=\"454\" y=\"52\" fontSize=\"11\" align=\"right\" textColor=\"#ffb8e986\">"
         << "Online: " << live.players_online << "  Matches: " << live.active_games << "</TEXT>"
         << "<TEXT name=\"col_rk\" x=\"26\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"" << accent_text
@@ -1935,7 +2092,8 @@ std::string SfcoSvoServer::build_leaderboard_svml(std::string_view host, std::st
         << "<BUTTON name=\"btn_missions\" x=\"244\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
            "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
         << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
-        << base << "home/missions\">" << (is_sfls ? "Official Maps" : "Missions") << "</BUTTON>"
+        << base << (is_sfdm ? "home/maps" : "home/missions") << "\">"
+        << (is_sfdm ? "Arenas" : (is_sfls ? "Official Maps" : "Missions")) << "</BUTTON>"
         << "<BUTTON name=\"btn_refresh\" x=\"354\" y=\"209\" width=\"102\" height=\"16\" fontSize=\"11\" "
            "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
         << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
@@ -1944,10 +2102,13 @@ std::string SfcoSvoServer::build_leaderboard_svml(std::string_view host, std::st
     return out.str();
 }
 
-std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_view game_id) const {
+std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_view game_id,
+                                            std::uint16_t port) const {
+    const bool is_sfdm = (game_id == "sfdm");
     const bool is_sfls = (game_id == "sfls");
-    const char* prefix = is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/";
-    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + prefix;
+    const std::uint16_t use_port = port ? port : http_port_;
+    const char* prefix = is_sfdm ? "/SFO2PSP_SVML/" : (is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/");
+    const std::string base = "http://" + std::string(host) + ":" + std::to_string(use_port) + prefix;
     const OmegaServer::SfcoLiveSummary live =
         server_ ? server_->sfco_live_summary(game_id) : OmegaServer::SfcoLiveSummary{};
     const auto rows = server_ ? server_->psp_cell_leaderboard(game_id, 6)
@@ -1972,7 +2133,10 @@ std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_v
         << "<LINE name=\"hdr_sep\" x=\"24\" y=\"70\" endX=\"456\" endY=\"70\" lineColor=\"" << panel_line
         << "\" thickness=\"1\"/>"
         << "<TEXT name=\"hdr_title\" x=\"26\" y=\"52\" fontSize=\"13\" align=\"left\" textColor=\"" << accent_text
-        << "\">" << (is_sfls ? "LOGAN'S SHADOW // TOP CELLS" : "COMBAT OPS // TOP CELLS") << "</TEXT>"
+        << "\">"
+        << (is_sfdm ? "DARK MIRROR // TOP CELLS"
+                    : (is_sfls ? "LOGAN'S SHADOW // TOP CELLS" : "COMBAT OPS // TOP CELLS"))
+        << "</TEXT>"
         << "<TEXT name=\"hdr_stats\" x=\"454\" y=\"52\" fontSize=\"11\" align=\"right\" textColor=\"#ffb8e986\">"
         << "Online: " << live.players_online << "  Matches: " << live.active_games << "</TEXT>"
         << "<TEXT name=\"col_nm\" x=\"26\" y=\"74\" fontSize=\"11\" align=\"left\" textColor=\"" << accent_text
@@ -2016,7 +2180,8 @@ std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_v
         << "<BUTTON name=\"btn_missions\" x=\"244\" y=\"209\" width=\"104\" height=\"16\" fontSize=\"11\" "
            "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
         << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
-        << base << "home/missions\">" << (is_sfls ? "Official Maps" : "Missions") << "</BUTTON>"
+        << base << (is_sfdm ? "home/maps" : "home/missions") << "\">"
+        << (is_sfdm ? "Arenas" : (is_sfls ? "Official Maps" : "Missions")) << "</BUTTON>"
         << "<BUTTON name=\"btn_refresh\" x=\"354\" y=\"209\" width=\"102\" height=\"16\" fontSize=\"11\" "
            "align=\"center\" selectable=\"true\" textColor=\"#ffffffff\" highlightTextColor=\"" << btn_hl_text
         << "\" fillColor=\"" << btn_fill << "\" highlightFillColor=\"" << btn_hl_fill << "\" href=\""
@@ -2025,7 +2190,8 @@ std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_v
     return out.str();
 }
 
-SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uint32_t peer_ip, bool over_tls) {
+SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uint32_t peer_ip, bool over_tls,
+                                            std::uint16_t local_port) {
     (void)over_tls;
     std::string route = req.path;
     std::string explicit_gid;
@@ -2037,12 +2203,167 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         route = (route.size() > 10) ? ("/SPYWARSGPS_SVML/" + route.substr(11)) : std::string("/SPYWARSGPS_SVML/");
     } else if (route.rfind("/SPYWARSGPS_XML/", 0) == 0) {
         route = "/SPYWARSGPS_SVML/" + route.substr(16);
+    } else if (route.rfind("/SFO2PSP_XML/", 0) == 0) {
+        route = "/SFO2PSP_SVML/" + route.substr(13);
     }
     const std::string host = effective_host(req);
     std::string cookie_gid;
     const std::uint32_t cookie_acct = cookie_account_id(req.cookie, &cookie_gid);
     const std::string gid = resolve_game_id(req, peer_ip, cookie_acct, explicit_gid, cookie_gid);
-    const char* game_label = (gid == "sfls") ? "Logan's Shadow SVO" : "Combat Ops SVO";
+    const char* game_label = (gid == "sfdm")   ? "Dark Mirror SVO"
+                           : (gid == "sfls")   ? "Logan's Shadow SVO"
+                                               : "Combat Ops SVO";
+
+    if (route.rfind("/SFO2PSP_SVML", 0) == 0) {
+        const std::uint16_t dm_port = effective_sfdm_port(req, local_port);
+        if (route == "/SFO2PSP_SVML/" || route == "/SFO2PSP_SVML") {
+            if (req.method != "GET" || !req.body.empty()) return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
+            log("Dark Mirror SVO: start page served (host=" + host + ":" + std::to_string(dm_port) + ")");
+            return SfcoHttpReply::text(200, "text/svml", build_sfdm_start_svml(host, dm_port));
+        }
+        if (route == "/SFO2PSP_SVML/home" || route == "/SFO2PSP_SVML/home/maps" ||
+            route == "/SFO2PSP_SVML/home/missions") {
+            if (req.method != "GET" || !req.body.empty()) return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
+            const bool arenas_tab = (route != "/SFO2PSP_SVML/home");
+            log("Dark Mirror SVO: community portal served (" + route + ")");
+            return SfcoHttpReply::text(200, "text/svml", build_sfdm_home_svml(host, dm_port, arenas_tab));
+        }
+        if (route == "/SFO2PSP_SVML/home/leaderboard") {
+            if (req.method != "GET" || !req.body.empty()) return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
+            log("Dark Mirror SVO: leaderboard served");
+            return SfcoHttpReply::text(200, "text/svml", build_leaderboard_svml(host, "sfdm", dm_port));
+        }
+        if (route == "/SFO2PSP_SVML/home/cells") {
+            if (req.method != "GET" || !req.body.empty()) return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
+            log("Dark Mirror SVO: cells leaderboard served");
+            return SfcoHttpReply::text(200, "text/svml", build_cells_svml(host, "sfdm", dm_port));
+        }
+        if (route == "/SFO2PSP_SVML/login" || route == "/SFO2PSP_SVML/loginEncrypted") {
+            if (req.method != "POST" && req.method != "GET") {
+                return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
+            }
+            const auto q = split_simple_params(req.query, true);
+            const std::string_view body_view(reinterpret_cast<const char*>(req.body.data()), req.body.size());
+            const bool printable =
+                !req.body.empty() &&
+                std::all_of(req.body.begin(), req.body.end(), [](std::uint8_t ch) { return ch >= 0x20 && ch < 0x7f; });
+            const auto form = printable ? split_simple_params(body_view, true) : std::map<std::string, std::string>{};
+            auto pick_param = [&](std::initializer_list<const char*> keys) -> std::string {
+                for (const char* k : keys) {
+                    if (const auto it = form.find(k); it != form.end() && !it->second.empty()) return it->second;
+                    if (const auto it = q.find(k); it != q.end() && !it->second.empty()) return it->second;
+                }
+                return {};
+            };
+            const std::string user_name = pick_param({"userName", "username", "AccountName"});
+            const std::string pass_word = pick_param({"passWord", "password", "Password"});
+            std::uint32_t account_id = 0;
+            std::string account_name;
+            std::int32_t st = status::RequestDenied;
+            if (server_) {
+                auto auth_fn = [&] {
+                    st = server_->authenticate_psp_credentials("sfdm", user_name, pass_word, peer_ip, &account_id,
+                                                               &account_name);
+                };
+                if (data_guard_) data_guard_(auth_fn);
+                else auth_fn();
+            }
+            if (st != status::Success || account_id == 0) {
+                log("Dark Mirror SVO: login denied for '" + user_name + "'");
+                return SfcoHttpReply::text(
+                    200, "text/svml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    "<SVML><Login name=\"login\" status=\"ACCT_LOGIN_FAILED\" accountID=\"0\" userName=\"\" "
+                    "action=\"NONE\" message=\"Invalid credentials\"/></SVML>");
+            }
+            const std::string token = to_hex(random_bytes(16));
+            if (web_sessions_.size() >= 1024) {
+                web_sessions_.clear();
+                web_session_game_.clear();
+            }
+            web_sessions_[token] = account_id;
+            web_session_game_[token] = "sfdm";
+            log("Dark Mirror SVO: login authenticated '" + account_name + "' (id " + std::to_string(account_id) + ")");
+            return SfcoHttpReply::text(
+                200, "text/svml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<SVML><Login name=\"login\" status=\"ACCT_LOGIN_SUCCESS\" accountID=\"" +
+                    std::to_string(account_id) + "\" userName=\"" + xml_escape(account_name) + "\" IPAddress=\"" +
+                    ipv4_text(peer_ip) + "\" action=\"NONE\" message=\"OK\"/></SVML>",
+                "sfco_sid=" + token + "; path=/");
+        }
+        if (route == "/SFO2PSP_SVML/createGame") {
+            if (req.method != "GET" && req.method != "POST") return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
+            const auto q = split_simple_params(req.query, true);
+            const std::string_view body_view(reinterpret_cast<const char*>(req.body.data()), req.body.size());
+            const bool printable =
+                !req.body.empty() &&
+                std::all_of(req.body.begin(), req.body.end(), [](std::uint8_t ch) { return ch >= 0x20 && ch < 0x7f; });
+            const auto form = printable ? split_simple_params(body_view, true) : std::map<std::string, std::string>{};
+            auto pick_str = [&](const char* k, std::string_view def = {}) -> std::string {
+                if (const auto it = form.find(k); it != form.end() && !it->second.empty()) return it->second;
+                if (const auto it = q.find(k); it != q.end() && !it->second.empty()) return it->second;
+                return std::string(def);
+            };
+            std::int32_t game_id_num = 1;
+            const std::string raw_gid = pick_str("scertGameID", "1");
+            (void)std::from_chars(raw_gid.data(), raw_gid.data() + raw_gid.size(), game_id_num);
+            if (game_id_num <= 0) game_id_num = 1;
+
+            std::vector<std::uint32_t> player_ids;
+            auto parse_player_list = [&](std::string_view list_str) {
+                std::size_t pos = 0;
+                while (pos < list_str.size()) {
+                    while (pos < list_str.size() && !std::isdigit(static_cast<unsigned char>(list_str[pos]))) ++pos;
+                    if (pos >= list_str.size()) break;
+                    std::size_t end = pos;
+                    while (end < list_str.size() && std::isdigit(static_cast<unsigned char>(list_str[end]))) ++end;
+                    std::uint32_t pid = 0;
+                    auto [ptr, ec] = std::from_chars(list_str.data() + pos, list_str.data() + end, pid);
+                    if (ec == std::errc{} && ptr == list_str.data() + end && pid > 0 &&
+                        std::find(player_ids.begin(), player_ids.end(), pid) == player_ids.end()) {
+                        player_ids.push_back(pid);
+                    }
+                    pos = end;
+                }
+            };
+            parse_player_list(pick_str("hostPlayerList"));
+            parse_player_list(pick_str("remotePlayerList"));
+            if (player_ids.empty() && cookie_acct != 0) player_ids.push_back(cookie_acct);
+            if (player_ids.empty()) player_ids.push_back(1);
+
+            std::ostringstream out;
+            out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                << "<SVML><Create_Game name=\"createGame\" status=\"GAME_CREATE_SUCCESS\" gameID=\""
+                << game_id_num << "\" action=\"NONE\" message=\"OK\">";
+            for (const std::uint32_t pid : player_ids) {
+                out << "<GamePlayer status=\"GAME_CREATE_SUCCESS\" id=\"" << pid << "\"/>";
+            }
+            out << "</Create_Game></SVML>";
+            log("Dark Mirror SVO: createGame scertGameID=" + std::to_string(game_id_num) + " players=" +
+                std::to_string(player_ids.size()));
+            return SfcoHttpReply::text(200, "text/svml", out.str());
+        }
+        if (route == "/SFO2PSP_SVML/finishGame") {
+            if (req.method != "POST") return SfcoHttpReply::text(405, "text/xml", "<XML/>");
+            const std::string_view body_view(reinterpret_cast<const char*>(req.body.data()), req.body.size());
+            auto form = split_simple_params(body_view, true);
+            for (const auto& [k, v] : split_simple_params(req.query, true)) {
+                if (!form.contains(k)) form.emplace(k, v);
+            }
+            if (server_) {
+                auto rec_fn = [&] { server_->record_psp_finish_game("sfdm", cookie_acct, form); };
+                if (data_guard_) data_guard_(rec_fn);
+                else rec_fn();
+            }
+            log("Dark Mirror SVO: finishGame recorded (acct=" + std::to_string(cookie_acct) + ")");
+            return SfcoHttpReply::text(
+                200, "text/xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<XML><status><id>20600</id></status></XML>");
+        }
+        log("Dark Mirror SVO: unknown route status=404 peer=" + ipv4_text(peer_ip) + " path=" + req.path);
+        return SfcoHttpReply::text(404, "text/svml", "<SVML/>");
+    }
 
     if (route == "/SPYWARSGPS_SVML/" || route == "/SPYWARSGPS_SVML") {
         if (req.method != "GET" || !req.body.empty()) return SfcoHttpReply::text(405, "text/svml", "<SVML/>");

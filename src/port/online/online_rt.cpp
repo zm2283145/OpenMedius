@@ -291,22 +291,55 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         if (!rtcrypto::hash_present(h)) {
             // no hash bits: the client sent it plain (KM_Decrypt's case 0)
         } else if (ctx == rtcrypto::kCtxRsa) {
-            const auto& rsa_key = (sfco_hello_ && sfco_active_key_) ? sfco_active_key_ : server_key_;
-            if (!rsa_key) {
+            auto try_rsa_key = [&](const std::shared_ptr<const rtcrypto::RsaKey>& key,
+                                   std::span<std::uint8_t> buf) -> bool {
+                if (!key || buf.size() != rtcrypto::kBlock) return false;
+                rtcrypto::rsa_decrypt(*key, buf);
+                if (rtcrypto::rt_hash(buf, ctx) != h) {  // KM_RSAAdjust
+                    rtcrypto::Block b;
+                    std::copy(buf.begin(), buf.end(), b.begin());
+                    b = rtcrypto::add_mod_2_512(b, key->n);
+                    std::copy(b.begin(), b.end(), buf.begin());
+                }
+                return rtcrypto::rt_hash(buf, ctx) == h;
+            };
+            const auto preferred = (sfco_hello_ && sfco_active_key_) ? sfco_active_key_ : server_key_;
+            if (!preferred && (!sfco_hello_ || sfco_keys_.empty())) {
                 out.log.push_back(std::string(head) + ": encrypted to the disc's Medius public key, and omega_server "
                                                       "has no original_rt_key (ONLINE_DEPLOY.md; or apply the "
                                                       "DISABLE_SECURITY patch, ONLINE.md 8.3); closing");
                 out.close = true;
                 return;
             }
-            rtcrypto::rsa_decrypt(*rsa_key, data);
-            if (rtcrypto::rt_hash(data, ctx) != h && data.size() == rtcrypto::kBlock) {  // KM_RSAAdjust
-                rtcrypto::Block b;
-                std::copy(data.begin(), data.end(), b.begin());
-                b = rtcrypto::add_mod_2_512(b, rsa_key->n);
-                std::copy(b.begin(), b.end(), data.begin());
+            bool matched = false;
+            if (preferred) {
+                std::vector<std::uint8_t> cand(data.begin(), data.end());
+                if (try_rsa_key(preferred, cand)) {
+                    std::copy(cand.begin(), cand.end(), data.begin());
+                    matched = true;
+                }
             }
-            if (rtcrypto::rt_hash(data, ctx) != h) {
+            if (!matched && sfco_hello_) {
+                for (const auto& k : sfco_keys_) {
+                    if (!k || k == preferred) continue;
+                    std::vector<std::uint8_t> cand(data.begin(), data.end());
+                    if (try_rsa_key(k, cand)) {
+                        std::copy(cand.begin(), cand.end(), data.begin());
+                        sfco_active_key_ = k;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched && server_key_ && server_key_ != preferred) {
+                    std::vector<std::uint8_t> cand(data.begin(), data.end());
+                    if (try_rsa_key(server_key_, cand)) {
+                        std::copy(cand.begin(), cand.end(), data.begin());
+                        sfco_active_key_ = server_key_;
+                        matched = true;
+                    }
+                }
+            }
+            if (!matched) {
                 out.log.push_back(std::string(head) + ": RSA (context 7) hash differs: the key is not the disc's; "
                                                       "closing");
                 out.close = true;
@@ -360,19 +393,47 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
     }
     if (base == rtmsg::ClientHello) {
         ExtReader hello(p);
-        const auto format = hello.u16();
-        const auto version = hello.u16();
+        const auto ver_count = hello.u16();
+        std::uint16_t negotiated_ver = 0;
+        bool has_113 = false, has_211 = false;
+        if (ver_count >= 1 && ver_count <= 8) {
+            for (unsigned i = 0; i < ver_count && hello.ok(); ++i) {
+                const auto v = hello.u16();
+                if (v == 113) has_113 = true;
+                else if (v == 111 || v == 110 || v == 109) has_211 = true;
+            }
+        }
+        if (has_113) negotiated_ver = 113;
+        else if (has_211) negotiated_ver = 111;
+
         const auto count = hello.u16();
         bool level_one = false;
-        for (unsigned i = 0; i < count && hello.ok(); ++i)
-            if (hello.u16() == 1) level_one = true;
-        const auto certificate_size = hello.u16();
+        bool unencrypted_rt211_hello = false;
         std::vector<std::uint8_t> cert_bytes;
-        cert_bytes.reserve(certificate_size);
-        for (unsigned i = 0; i < certificate_size && hello.ok(); ++i) cert_bytes.push_back(hello.u8());
-        const auto previous = hello.u32();
-        if (previous) {
-            for (int i = 0; i < 16; ++i) hello.u8();
+        // SCE-RT 2.11 (Dark Mirror MAS, HasServerKey==0) sends [ver_count=3][111,110,109][flag_count=1][0x0000]
+        // (12 bytes total) with no cert_size or previous session fields.
+        if (negotiated_ver == 111 && count == 1 && hello.ok() && p.size() == 2u + ver_count * 2u + 4u) {
+            if (hello.u16() == 0) {
+                level_one = true;
+                unencrypted_rt211_hello = true;
+            }
+        } else if (count >= 1 && count <= 8) {
+            for (unsigned i = 0; i < count && hello.ok(); ++i) {
+                if (hello.u16() == 1) level_one = true;
+            }
+            const auto certificate_size = hello.u16();
+            if (certificate_size <= 4096) {
+                cert_bytes.reserve(certificate_size);
+                for (unsigned i = 0; i < certificate_size && hello.ok(); ++i) cert_bytes.push_back(hello.u8());
+            } else {
+                level_one = false;
+            }
+            if (negotiated_ver == 113 || !hello.at_end()) {
+                const auto previous = hello.u32();
+                if (previous) {
+                    for (int i = 0; i < 16; ++i) hello.u8();
+                }
+            }
         }
         std::shared_ptr<const rtcrypto::RsaKey> chosen_key;
         if (!cert_bytes.empty()) {
@@ -391,20 +452,22 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             if (!sfco_keys_.empty()) chosen_key = sfco_keys_.front();
             else chosen_key = server_key_;
         }
-        if (type != base || sfco_hello_ || secure_ || connected_ || uya_only_ || !chosen_key || !encrypt_replies_ ||
-            format != 1 || version != 113 || !level_one || !hello.ok() || !hello.at_end()) {
+        const bool key_ok = chosen_key != nullptr || unencrypted_rt211_hello;
+        if (type != base || sfco_hello_ || secure_ || connected_ || uya_only_ || !key_ok || !encrypt_replies_ ||
+            negotiated_ver == 0 || !level_one || !hello.ok() || !hello.at_end()) {
             char diag[160];
             std::snprintf(diag, sizeof diag,
-                          "rt: invalid or unsupported hello (type=0x%02x fmt=%u ver=%u lvl1=%d key=%d len=%zu), closing",
-                          static_cast<unsigned>(type), static_cast<unsigned>(format), static_cast<unsigned>(version),
-                          level_one ? 1 : 0, chosen_key ? 1 : 0, p.size());
+                          "rt: invalid or unsupported hello (type=0x%02x cnt=%u ver=%u lvl1=%d key=%d len=%zu), closing",
+                          static_cast<unsigned>(type), static_cast<unsigned>(ver_count),
+                          static_cast<unsigned>(negotiated_ver), level_one ? 1 : 0, chosen_key ? 1 : 0, p.size());
             out.log.push_back(diag);
             out.close = true;
             return;
         }
         sfco_hello_ = true;
+        sfco_version_ = negotiated_ver;
         sfco_active_key_ = std::move(chosen_key);
-        reply(out.to_client, rtmsg::ServerHello, ExtWriter().u16(113).u16(1).bytes());
+        reply(out.to_client, rtmsg::ServerHello, ExtWriter().u16(negotiated_ver).u16(1).bytes());
         return;
     }
     if (sfco_hello_ && base != rtmsg::ClientDisconnect && base != 0x20) {
@@ -475,7 +538,8 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             }
             out.app_id = app_id_ = get_i32(p, 4);
             if (p.size() >= 89) out.connect_session_key = get_str(p, 72, 17);
-            client_info_ = "RT 1.13, software id " + std::to_string(app_id_);
+            client_info_ = std::string(sfco_version_ == 111 ? "RT 1.11, software id " : "RT 1.13, software id ") +
+                           std::to_string(app_id_);
             std::vector<std::uint8_t> accept = ExtWriter().u16(index_).u32(0).u16(1).bytes();
             accept.resize(24);
             char address[16];

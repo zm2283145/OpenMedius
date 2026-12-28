@@ -149,7 +149,7 @@ constexpr std::string_view body_html = R"PORTAL(<header class="mast"><div id="ma
 <main id="mainShell" class="shell"><div class="intro"><div><p id="portalEyebrow" class="eyebrow">Multiplayer hub</p><h2 id="portalHeroTitle" class="portal-focus" tabindex="-1">Choose your game</h2><p id="portalHeroDesc">Find your game, see live activity, and open its player portal.</p></div></div>
 <section id="gamesHubPanel" class="panel section-gap" aria-label="Games"><div class="result-head"><h2>Games</h2><span id="gamesHubCount" class="badge"></span></div><div id="gamesHubGrid" class="game-grid"></div></section>
 <section id="liveServerPanel" class="panel section-gap" aria-label="Network status"><div class="result-head"><h2>Network activity</h2><span id="livePulse" class="badge">Checking</span></div><div id="liveServerMetrics" class="metric-grid"><div class="metric"><strong id="statOnlinePlayers">—</strong><span>Players online</span></div><div class="metric"><strong id="statActiveMatches">—</strong><span>Active rooms</span></div><div class="metric"><strong id="statInGamePlayers">—</strong><span>In game</span></div><div class="metric"><strong id="statCompletedMatches">—</strong><span>Completed matches</span></div></div></section>
-<section id="hubLeaderboardPanel" class="panel section-gap" aria-label="PSP Syphon Filter Leaderboards"><div class="result-head"><h2>PSP Syphon Filter Leaderboards</h2><div class="tabs" role="tablist" aria-label="PSP Leaderboard Game"><button id="hubLbSfco" type="button" role="tab" aria-selected="true">Combat Ops</button><button id="hubLbSfls" type="button" role="tab" aria-selected="false">Logan's Shadow</button></div></div><div class="cols"><div id="hubLbPlayers" class="results" aria-live="polite"></div><div id="hubLbCells" class="results" aria-live="polite"></div></div></section>
+<section id="hubLeaderboardPanel" class="panel section-gap" aria-label="PSP Syphon Filter Leaderboards"><div class="result-head"><h2>PSP Syphon Filter Leaderboards</h2><div class="tabs" role="tablist" aria-label="PSP Leaderboard Game"><button id="hubLbSfdm" type="button" role="tab" aria-selected="false">Dark Mirror</button><button id="hubLbSfco" type="button" role="tab" aria-selected="true">Combat Ops</button><button id="hubLbSfls" type="button" role="tab" aria-selected="false">Logan's Shadow</button></div></div><div class="cols"><div id="hubLbPlayers" class="results" aria-live="polite"></div><div id="hubLbCells" class="results" aria-live="polite"></div></div></section>
 <div id="gameSubPortal" class="hidden">
 <section class="panel section-gap"><div class="result-head"><h2>Game information</h2><span id="subGameStatusBadge" class="badge">Unknown</span></div><p id="subGameRegions" class="small muted"></p><p id="subGameAccountNote" class="small muted">Each game has its own separate account and profile information.</p><div class="actions"><span id="subGamePoolInfo" class="small muted"></span></div></section>
 <p id="globalMessage" class="message" role="status" aria-live="polite"></p>
@@ -199,7 +199,7 @@ constexpr std::string_view body_html = R"PORTAL(<header class="mast"><div id="ma
 
 constexpr std::string_view script = R"PORTAL('use strict';
 const $=id=>document.getElementById(id);
-const state={csrf:'',policy:null,uyaMenu:null,uyaPolicy:'',uyaPlayers:[],outbreakPlayers:[],outbreakRooms:[],obLayout:localStorage.getItem('om_ob_layout')||'horizontal',publicPlayers:[],hubLbGame:'sfco',pspLb:{sfco:null,sfls:null},openPlayerId:0,mfaEnabled:false,pendingSecret:'',currentGame:'sfos',inHub:true,modules:[],players:{offset:0,q:'',total:0},cells:{offset:0,q:'',total:0},limit:25};
+const state={csrf:'',policy:null,uyaMenu:null,uyaPolicy:'',uyaPlayers:[],outbreakPlayers:[],outbreakRooms:[],obLayout:localStorage.getItem('om_ob_layout')||'horizontal',publicPlayers:[],hubLbGame:'sfco',pspLb:{sfco:null,sfls:null,sfdm:null},openPlayerId:0,mfaEnabled:false,pendingSecret:'',currentGame:'sfos',inHub:true,modules:[],players:{offset:0,q:'',total:0},cells:{offset:0,q:'',total:0},limit:25};
 const SFOS_RANKS=['R1 - Field Agent','R2 - Investigative Agent','R3 - Intelligence Agent','O1 - Field Officer','O2 - Investigative Officer','O3 - Intelligence Officer','O4 - Field Research Specialist','S1 - Investigative Research Specialist','S2 - Intelligence Research Specialist','S3 - Field Analyst Specialist','S4 - Investigative Analyst Specialist','S5 - Intelligence Analyst Specialist','C1 - Field Supervisor','C2 - Investigative Supervisor','C3 - Intelligence Supervisor','C4 - Field Operations Commander','C5 - Investigative Operations Commander','C6 - Intelligence Operations Commander','T1 - Assistant Chief of Operations','T2 - Deputy Chief of Operations','T3 - Chief of Operations','T4 - Commander in Chief'];
 function fmtSfosRank(rank,label){if(label)return label;if(rank===null||rank===undefined||rank==='')return '-';const idx=Number(rank);return Number.isFinite(idx)&&idx>=0&&idx<SFOS_RANKS.length?SFOS_RANKS[idx]:String(rank);}
 function sortPlayersOnlineFirst(list){return [...(list||[])].sort((a,b)=>{const aOn=a.status==='online'||a.status==='in_game'?1:0,bOn=b.status==='online'||b.status==='in_game'?1:0;if(aOn!==bOn)return bOn-aOn;return String(a.name||'').localeCompare(String(b.name||''),undefined,{sensitivity:'base'});});}
@@ -242,7 +242,7 @@ function renderGamesHub(mods){
 function syncPortalAuthState(){
  const uya=state.currentGame==='rcuya';
  const ob=state.currentGame==='reobf1'||state.currentGame==='reobf2';
- const psp=state.currentGame==='sfco'||state.currentGame==='sfls';
+ const psp=state.currentGame==='sfco'||state.currentGame==='sfls'||state.currentGame==='sfdm';
  const signedIntoThisGame=Boolean(state.account&&(state.account.game_id||'sfos')===state.currentGame);
  $('loginTotpWrap').classList.remove('hidden');
  $('resetTab').classList.remove('hidden');
@@ -264,7 +264,7 @@ function syncPortalAuthState(){
       :'Stats are reported by clients after completed missions. Each game on OpenMedius maintains its own separate account.');
  $('liveGamesTitle').textContent=uya?'Active Matches':(ob?'Active Rooms':'Active Missions');
  $('recentMissionsTitle').textContent=uya?'Cities & Lobby Rooms':(ob?'Server Stack & Regions':(psp?'Top Agents Leaderboard':'Recent Mission Reports'));
- $('recentMissionsSub').textContent=uya?'Live lobby channels':(ob?'UmbrellaNet':(psp?(state.currentGame==='sfls'?"Logan's Shadow":"Combat Ops"):'Latest completed'));
+ $('recentMissionsSub').textContent=uya?'Live lobby channels':(ob?'UmbrellaNet':(psp?(state.currentGame==='sfdm'?'Dark Mirror':(state.currentGame==='sfls'?"Logan's Shadow":"Combat Ops")):'Latest completed'));
  $('playersTitle').textContent=ob?'Online Survivors':'Players';
  $('playersSearchLabel').textContent=(uya||ob)?'Username':'Agent name';
  $('cellsTitle').textContent=uya?'Announcements & EULA':(ob?'Connection Guide':(psp?'Top Cells':'Find Cells'));
@@ -458,7 +458,8 @@ function renderPspLeaderboardRows(playersOut,cellsOut,lb){
  }
 }
 async function loadHubLeaderboard(){
- const g=state.hubLbGame==='sfls'?'sfls':'sfco';
+ const g=state.hubLbGame==='sfdm'?'sfdm':(state.hubLbGame==='sfls'?'sfls':'sfco');
+ $('hubLbSfdm').setAttribute('aria-selected',String(g==='sfdm'));
  $('hubLbSfco').setAttribute('aria-selected',String(g==='sfco'));
  $('hubLbSfls').setAttribute('aria-selected',String(g==='sfls'));
  try{
@@ -511,7 +512,7 @@ async function loadList(kind,silent=false){
  const signedIntoThisGame=Boolean(state.account&&(state.account.game_id||'sfos')===state.currentGame);
  if(!signedIntoThisGame){
   if(kind==='players')renderPublicPlayersFallback();
-  else if(state.currentGame==='sfco'||state.currentGame==='sfls'){
+  else if(state.currentGame==='sfco'||state.currentGame==='sfls'||state.currentGame==='sfdm'){
    const lb=state.pspLb[state.currentGame];
    if(lb){const dummy=node('div','');renderPspLeaderboardRows(dummy,$('cellsResults'),lb);}
    else{const out=$('cellsResults');clear(out);out.append(node('div','empty','Loading Cells…'));}
@@ -883,7 +884,7 @@ constexpr std::string_view activity_script = R"PORTAL(async function loadActivit
    const s2=node('div','result');
    s2.append(node('h3','','Account Login'),node('p','small muted','Enter any username & password in-game to auto-register on first login, or register via regweb.'));
    resOut.append(s1,s2);
-  }else if(module==='sfco'||module==='sfls'){
+  }else if(module==='sfco'||module==='sfls'||module==='sfdm'){
    try{
     const lb=await api('/api/leaderboard?game='+encodeURIComponent(module));
     if(module!==state.currentGame)return;
@@ -929,6 +930,7 @@ async function session(){try{const data=await api('/api/session');state.csrf=dat
 setInterval(async()=>{try{const r=await fetch('/api/session',{credentials:'same-origin',cache:'no-store',headers:{'Accept':'application/json','X-Omega-Player':'1'}});if(!r.ok){renderServerCounts();return;}const d=await r.json();renderServerCounts(d.server,d.modules);if(d.authenticated){state.account=d.account;syncPortalAuthState();}else if(state.account){showSignedOut();}if(state.inHub)await loadHubLeaderboard();else await loadDashboard(true);}catch{renderServerCounts();}},3000);
 function formData(form){return new FormData(form);}
 $('backToHubBtn').addEventListener('click',showAllGamesHub);
+$('hubLbSfdm').addEventListener('click',()=>{state.hubLbGame='sfdm';loadHubLeaderboard();});
 $('hubLbSfco').addEventListener('click',()=>{state.hubLbGame='sfco';loadHubLeaderboard();});
 $('hubLbSfls').addEventListener('click',()=>{state.hubLbGame='sfls';loadHubLeaderboard();});
 $('obBtnHoriz').addEventListener('click',()=>{state.obLayout='horizontal';localStorage.setItem('om_ob_layout','horizontal');renderOutbreakMonitor();});

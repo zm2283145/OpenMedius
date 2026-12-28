@@ -585,7 +585,7 @@ void WebPlayers::handle(const HttpRequest& req, std::uint32_t peer_ip, std::func
         const auto q = parse_form(req.query, &valid);
         if (!valid) return respond(error(400, "bad query"));
         const std::string g = q.contains("game") ? lower(q.at("game")) : "sfco";
-        if (g != "sfco" && g != "sfls") return respond(error(400, "unsupported leaderboard game"));
+        if (g != "sfco" && g != "sfls" && g != "sfdm") return respond(error(400, "unsupported leaderboard game"));
         return respond(json(200, leaderboard_json(g)));
     }
     if (!s || !s->authenticated()) return respond(error(401, "sign in first"));
@@ -1167,7 +1167,7 @@ std::string WebPlayers::activity_json() const {
 }
 
 std::string WebPlayers::leaderboard_json(std::string_view game) const {
-    const std::string gid = (game == "sfls") ? "sfls" : "sfco";
+    const std::string gid = (game == "sfdm") ? "sfdm" : ((game == "sfls") ? "sfls" : "sfco");
     JsonWriter w;
     w.begin_object().key("game_id").str(gid).key("players").begin_array();
     std::size_t rank_idx = 0;

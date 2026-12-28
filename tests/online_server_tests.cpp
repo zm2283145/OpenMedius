@@ -9690,6 +9690,692 @@ void test_psp_dme_match_launch_and_buddy_status() {
     }
 }
 
+void test_dark_mirror_online() {
+    using namespace sec_test;
+    const auto key_sfco = rtcrypto::parse_rsa_key(kServerKeyText);
+    const auto key_sfdm = rtcrypto::parse_rsa_key(kClientKeyText);
+
+    const auto acct_path = std::filesystem::temp_directory_path() / "omega_sfdm_accts_test.txt";
+    const auto psp_base = std::filesystem::temp_directory_path() / "omega_sfdm_psp_test.bin";
+    std::filesystem::remove(acct_path);
+    std::filesystem::remove(psp_base);
+    std::filesystem::remove(std::filesystem::path(psp_base.string() + ".files"));
+    std::filesystem::remove(std::filesystem::path(psp_base.string() + ".stats"));
+
+    ServerConfig cfg;
+    const auto extra = parse_server_config(
+        "sfco_port=10071\nsfdm_rt_key=omega_sfdm_key.txt\nsfdm_http_port=10070\n", cfg);
+    require(cfg.sfco_port == 10071 && extra.at("sfdm_rt_key") == "omega_sfdm_key.txt" &&
+                extra.at("sfdm_http_port") == "10070",
+            "parse_server_config accepts sfdm_rt_key and sfdm_http_port");
+    cfg.public_ip = "127.0.0.1";
+    cfg.original_port = 10075;
+    cfg.sfco_port = 10071;
+
+    AccountStore store(acct_path.string(), 1000);
+    std::uint64_t now = 1700005000;
+    std::map<std::uint32_t, std::vector<Frame>> inbox;
+    OmegaServer srv(
+        store, cfg,
+        [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
+            FrameReader fr;
+            fr.feed(bytes);
+            while (auto f = fr.next()) inbox[c].push_back(std::move(*f));
+        },
+        [](std::uint32_t) {}, nullptr, [&] { return now; });
+    srv.set_psp_stats_file(psp_base);
+
+    const auto* sfdm_mod = srv.find_game_module("sfdm");
+    require(sfdm_mod && sfdm_mod->name == "Syphon Filter: Dark Mirror" && sfdm_mod->platform_family == "PSP" &&
+                sfdm_mod->status == "online" && sfdm_mod->separate_users &&
+                games::is_sfdm(20214) && games::is_psp_syphon(20214) && games::is_psp_syphon_game("sfdm"),
+            "sfdm module online with PSP AppID 20214 and separate_users=true");
+
+    // 1. Strict per-game AccountStore isolation across sfos, rcuya, sfco, sfls, and sfdm + persistence:
+    std::uint32_t id_sfos = 0, id_uya = 0, id_sfco = 0, id_sfls = 0;
+    require(store.create("GabeLogan", "pw-sfos", now, &id_sfos, "sfos") == CreateResult::Created &&
+                store.create("GabeLogan", "pw-uya", now, &id_uya, "rcuya") == CreateResult::Created &&
+                store.create("GabeLogan", "pw-sfco", now, &id_sfco, "sfco") == CreateResult::Created &&
+                store.create("GabeLogan", "pw-sfls", now, &id_sfls, "sfls") == CreateResult::Created,
+            "create same username GabeLogan in sfos, rcuya, sfco, and sfls");
+
+    // Shared RSA pool: key_sfco is front(), key_sfdm is second (proving multi-key 0x92 selection when cert_size==0!).
+    std::vector<std::shared_ptr<const rtcrypto::RsaKey>> shared_pool = {
+        std::make_shared<rtcrypto::RsaKey>(key_sfco),
+        std::make_shared<rtcrypto::RsaKey>(key_sfdm),
+    };
+
+    // Exact Dark Mirror SCE-RT 2.11 ClientHello payloads from sfdm.elf (0x0046cff4):
+    const std::vector<std::uint8_t> rt211_plain_hello = {
+        0x03, 0x00, 0x6f, 0x00, 0x6e, 0x00, 0x6d, 0x00, 0x01, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> rt211_enc_hello = {
+        0x03, 0x00, 0x6f, 0x00, 0x6e, 0x00, 0x6d, 0x00,
+        0x03, 0x00, 0x00, 0x06, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00};
+
+    auto wrap_med = [](std::uint16_t med_type, const std::vector<std::uint8_t>& body) {
+        std::vector<std::uint8_t> app;
+        if (med_type >= mid::kClass4ExtBase) {
+            app.push_back(4);
+            app.push_back(static_cast<std::uint8_t>(med_type - mid::kClass4ExtBase));
+        } else if (med_type >= mid::kClass4Base) {
+            app.push_back(4);
+            app.push_back(static_cast<std::uint8_t>(med_type - mid::kClass4Base));
+        } else {
+            app.push_back(1);
+            app.push_back(static_cast<std::uint8_t>(med_type));
+        }
+        app.insert(app.end(), body.begin(), body.end());
+        return app;
+    };
+
+    // 2. Unencrypted MAS on port 10075 (MUIS_SKIP=1) -> Medius 2.11 SessionBegin, 80B DnasSignature,
+    //    SetLocalizationParams (163->164), GetPolicy, AccountRegistration, and AccountLogin:
+    RtSession mas_rt(1, 0x0a020201u);
+    mas_rt.set_sfco_keys(shared_pool);
+    auto mh = mas_rt.feed(rt_message(0x24, rt211_plain_hello));
+    require(!mh.close && mh.to_client.size() == 7 && mh.to_client[0] == 0x25 &&
+                mh.to_client[3] == 111 && mh.to_client[4] == 0 && mh.to_client[5] == 1 && mh.to_client[6] == 0,
+            "RT 2.11 12-byte unencrypted ClientHello negotiated as version 111 (1.11)");
+    std::vector<std::uint8_t> mas_c72(72, 0);
+    put_i32(mas_c72, 0, 1);
+    put_i32(mas_c72, 4, 20214);
+    auto mc = mas_rt.feed(rt_message(0x00, mas_c72));
+    require(!mc.close && mc.connected && mc.app_id == 20214, "SFDM unencrypted MAS connect accepted");
+    srv.on_connect(701, 0x0a020201u, ClientKind::Original);
+    srv.set_conn_sfco_rsa_public_key(701, key_sfdm.n);
+    require(srv.accept_original_client(701, 20214, mas_rt.client_info()), "SFDM MAS client accepted");
+    require(!mas_rt.feed(rt_message(0x21, std::array<std::uint8_t, 2>{0, 0})).close, "SFDM MAS ready");
+
+    auto sb28 = original_request(msize::MediusSessionBegin, "dmsb", "");
+    put_i32(sb28, 0x18, 1);
+    srv.on_frame(701, mas_rt.feed(rt_message(0x0b, wrap_med(mid::MediusSessionBegin, sb28))).medius.at(0));
+    require(inbox[701].back().type == mid::MediusSessionBeginResponse &&
+                get_i32(inbox[701].back().body, 0x18) == 0,
+            "SFDM MediusSessionBegin (1:3 -> 1:4) succeeds");
+    const std::string dm_skey = get_str(inbox[701].back().body, 0x1c, 17);
+    inbox[701].clear();
+
+    auto dnas80 = original_request(0x50, "dmdnas", dm_skey);
+    put_i32(dnas80, 0x28, 0);
+    dnas80[0x2c] = 16;
+    for (int i = 0; i < 16; ++i) dnas80[0x2d + i] = static_cast<std::uint8_t>(0x30 + i);
+    srv.on_frame(701, mas_rt.feed(rt_message(0x0b, wrap_med(mid::DnasSignature, dnas80))).medius.at(0));
+
+    auto loc48 = original_request(msize::SetLocalizationParams, "dmloc", dm_skey);
+    put_i32(loc48, 0x28, 2);
+    put_i32(loc48, 0x2c, 1);
+    srv.on_frame(701, mas_rt.feed(rt_message(0x0b, wrap_med(mid::SetLocalizationParams, loc48))).medius.at(0));
+    require(inbox[701].back().type == mid::SetLocalizationParamsResponse &&
+                get_i32(inbox[701].back().body, 0x18) == 0,
+            "SFDM SetLocalizationParams (1:163 -> 1:164) succeeds");
+
+    srv.on_frame(701, mas_rt.feed(rt_message(0x0b, wrap_med(mid::GetPolicy, request::policy(dm_skey, false)))).medius.at(0));
+    srv.on_frame(701, mas_rt.feed(rt_message(0x0b, wrap_med(mid::GetPolicy, request::policy(dm_skey, true)))).medius.at(0));
+    inbox[701].clear();
+
+    // Trying to log in with sfls/sfco/sfos password before registering in sfdm must return AccountNotFound:
+    srv.on_frame(701, mas_rt.feed(rt_message(0x0b, wrap_med(mid::AccountLogin, request::login(dm_skey, "GabeLogan", "pw-sfls")))).medius.at(0));
+    require(get_i32(inbox[701].back().body, 0x18) == status::AccountNotFound,
+            "sfdm login rejects sfls GabeLogan account before sfdm registration");
+    inbox[701].clear();
+
+    // Register GabeLogan in sfdm with its own independent password:
+    srv.on_frame(701, mas_rt.feed(rt_message(0x0b, wrap_med(mid::AccountRegistration, request::registration(dm_skey, "GabeLogan", "pw-sfdm")))).medius.at(0));
+    require(inbox[701].back().type == mid::AccountRegistrationResponse &&
+                get_i32(inbox[701].back().body, 0x18) == 0,
+            "sfdm AccountRegistration allows same username GabeLogan with separate password");
+    const auto id_sfdm = static_cast<std::uint32_t>(get_i32(inbox[701].back().body, 0x1c));
+    require(id_sfdm != id_sfos && id_sfdm != id_uya && id_sfdm != id_sfco && id_sfdm != id_sfls &&
+                store.find(id_sfdm) && store.find(id_sfdm)->game_id == "sfdm",
+            "sfdm GabeLogan receives distinct AccountID scoped to sfdm");
+
+    store.save();
+    AccountStore reloaded(acct_path.string(), 1000);
+    reloaded.load();
+    const Account* rel_dm = nullptr;
+    require(reloaded.check("GabeLogan", "pw-sfdm", now, &rel_dm, "sfdm") == CheckResult::Ok &&
+                rel_dm && rel_dm->id == id_sfdm &&
+                reloaded.check("GabeLogan", "pw-sfls", now, nullptr, "sfdm") == CheckResult::WrongPassword,
+            "AccountStore persists isolated sfdm account across save/load");
+
+    // Verify sfdm ban returns AccountBanned (-953) without affecting sfls:
+    store.ban(id_sfdm, now + 60, "test ban");
+    srv.on_frame(701, mas_rt.feed(rt_message(0x0b, wrap_med(mid::AccountLogin, request::login(dm_skey, "GabeLogan", "pw-sfdm")))).medius.at(0));
+    require(get_i32(inbox[701].back().body, 0x18) == status::AccountBanned,
+            "Banned sfdm account returns status::AccountBanned (-953)");
+    require(srv.authenticate_sfls_credentials("GabeLogan", "pw-sfls", 0x0a020201u) == status::Success,
+            "sfdm ban does not affect sfls account with same username");
+    store.unban(id_sfdm);
+    inbox[701].clear();
+
+    srv.on_frame(701, mas_rt.feed(rt_message(0x0b, wrap_med(mid::AccountLogin, request::login(dm_skey, "GabeLogan", "pw-sfdm")))).medius.at(0));
+    const auto& dmlr = inbox[701].back().body;
+    rtcrypto::Block dm_login_mod{};
+    std::copy_n(dmlr.begin() + 0x60, 64, dm_login_mod.begin());
+    require(inbox[701].back().type == mid::AccountLoginResponse && get_i32(dmlr, 0x18) == 0 &&
+                static_cast<std::uint32_t>(get_i32(dmlr, 0x1c)) == id_sfdm &&
+                get_i32(dmlr, 0x40) == 10071 && dm_login_mod == key_sfdm.n,
+            "sfdm AccountLoginResponse returns MLS port 10071 and dedicated key_sfdm modulus");
+    srv.on_disconnect(701);
+
+    // 3. Encrypted RT 2.11 MLS reconnect (cert_size==0, key_sfdm is 2nd in pool!), Lobby, Chat, Binary, Cells,
+    //    LadderStatsWide, 4-byte-aligned Cloud Files, CreateGame/GameList/JoinGame, and 2-player DME relay:
+    SfcoDmeServer dme("127.0.0.1", 0x7f000001u, 0, 0, shared_pool, nullptr);
+    std::string dme_err;
+    require(dme.start(&dme_err), "SFDM DME loopback start: " + dme_err);
+
+    // Reconfigure srv with live DME port via a fresh server instance sharing store:
+    cfg.sfco_dme_port = dme.tcp_port();
+    OmegaServer srv2(
+        store, cfg,
+        [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
+            FrameReader fr;
+            fr.feed(bytes);
+            while (auto f = fr.next()) inbox[c].push_back(std::move(*f));
+        },
+        [](std::uint32_t) {}, nullptr, [&] { return now; });
+    srv2.set_psp_stats_file(psp_base);
+    dme.set_on_player_disconnected([&](std::uint32_t wid, const std::string& sk, bool left) {
+        srv2.on_psp_dme_disconnect(wid, sk, left);
+    });
+
+    auto connect_sfdm_agent = [&](std::uint32_t mas_cid, std::uint32_t mls_cid, const char* uname, const char* pw,
+                                  bool register_first, RtSession& mls_out, rtcrypto::Block& rc_out) -> std::pair<std::uint32_t, std::string> {
+        srv2.on_connect(mas_cid, 0x0a020210u + mas_cid, ClientKind::Original);
+        srv2.set_conn_sfco_rsa_public_key(mas_cid, key_sfdm.n);
+        require(srv2.accept_original_client(mas_cid, 20214, "RT 1.11, software id 20214"), "accept SFDM MAS");
+        auto sb = original_request(msize::MediusSessionBegin, "sb", "");
+        put_i32(sb, 0x18, 1);
+        srv2.on_frame(mas_cid, Frame{mid::MediusSessionBegin, sb});
+        const std::string sk = get_str(inbox[mas_cid].back().body, 0x1c, 17);
+        srv2.on_frame(mas_cid, Frame{mid::GetPolicy, request::policy(sk, false)});
+        if (register_first) {
+            srv2.on_frame(mas_cid, Frame{mid::AccountRegistration, request::registration(sk, uname, pw)});
+            require(get_i32(inbox[mas_cid].back().body, 0x18) == 0, "register SFDM peer");
+        }
+        srv2.on_frame(mas_cid, Frame{mid::AccountLogin, request::login(sk, uname, pw)});
+        require(get_i32(inbox[mas_cid].back().body, 0x18) == 0, "login SFDM peer");
+        const auto uid = static_cast<std::uint32_t>(get_i32(inbox[mas_cid].back().body, 0x1c));
+        srv2.on_disconnect(mas_cid);
+
+        mls_out.set_security(nullptr, true, [&] { return rc_out; });
+        mls_out.set_sfco_keys(shared_pool);
+        auto eh = mls_out.feed(rt_message(0x24, rt211_enc_hello));
+        require(!eh.close && eh.to_client.size() == 7 && eh.to_client[3] == 111, "SFDM MLS RT 2.11 ServerHello");
+        auto kx = mls_out.feed(encrypted_message(0x12, {key_sfco.n.begin(), key_sfco.n.end()}, 7, rc_out, &key_sfdm.n));
+        require(!kx.close && mls_out.secure() && mls_out.active_rsa_key()->n == key_sfdm.n,
+                "SFDM MLS selects key_sfdm from multi-key pool on 0x92 without X.509 cert");
+        std::vector<std::uint8_t> c106(106, 0);
+        put_i32(c106, 0, 1);
+        put_i32(c106, 4, 20214);
+        std::copy(key_sfco.n.begin(), key_sfco.n.end(), c106.begin() + 8);
+        put_str(c106, 72, 17, sk);
+        auto co = mls_out.feed(encrypted_message(0x00, c106, 3, rc_out));
+        require(!co.close && co.connected, "SFDM MLS encrypted connect");
+        srv2.on_connect(mls_cid, 0x0a020210u + mls_cid, ClientKind::Original);
+        srv2.set_conn_sfco_rsa_public_key(mls_cid, key_sfdm.n);
+        require(srv2.accept_original_client(mls_cid, 20214, mls_out.client_info(), co.connect_session_key),
+                "SFDM MLS session resumed");
+        require(!mls_out.feed(encrypted_message(0x21, {0, 0}, 3, rc_out)).close, "SFDM MLS ready");
+        return {uid, sk};
+    };
+
+    rtcrypto::Block rc1{}, rc2{};
+    rc1.fill(0x41);
+    rc2.fill(0x52);
+    RtSession mls1(2, 0x0a020212u), mls2(3, 0x0a020214u);
+    const auto [uid1, sk1] = connect_sfdm_agent(710, 711, "GabeLogan", "pw-sfdm", false, mls1, rc1);
+    const auto [uid2, sk2] = connect_sfdm_agent(712, 713, "LianXing", "pw-lian", true, mls2, rc2);
+    require(uid1 == id_sfdm && uid2 != uid1, "Both Dark Mirror agents connected on encrypted MLS");
+
+    auto send_mls1 = [&](std::uint16_t type, const std::vector<std::uint8_t>& body) {
+        auto out = mls1.feed(encrypted_message(0x0b, wrap_med(type, body), 3, rc1));
+        require(!out.close && out.medius.size() == 1, "MLS1 frame decoded");
+        srv2.on_frame(711, out.medius[0]);
+    };
+    auto send_mls2 = [&](std::uint16_t type, const std::vector<std::uint8_t>& body) {
+        auto out = mls2.feed(encrypted_message(0x0b, wrap_med(type, body), 3, rc2));
+        require(!out.close && out.medius.size() == 1, "MLS2 frame decoded");
+        srv2.on_frame(713, out.medius[0]);
+    };
+
+    // ChannelListExtraInfo -> "Dark Mirror", SetLobbyWorldFilter, JoinChannel:
+    auto ch_req = original_request(0x1a, "dmcl", "");
+    put_i32(ch_req, 0x16, 0x000a0001);
+    inbox[711].clear();
+    srv2.on_frame(711, mls1.feed(rt_message(0x0b, wrap_med(mid::ChannelListExtraInfo, ch_req))).medius.at(0));
+    const std::int32_t dm_ch = get_i32(inbox[711].back().body, 0x1c);
+    require(get_str(inbox[711].back().body, 0x40, 64) == "Dark Mirror",
+            "SFDM discovers dedicated 'Dark Mirror' channel");
+
+    auto lwf = original_request(0x30, "lwf", sk1);
+    send_mls1(mid::SetLobbyWorldFilter, lwf);
+    require(inbox[711].back().type == mid::SetLobbyWorldFilterResponse &&
+                get_i32(inbox[711].back().body, 0x18) == 0,
+            "SFDM SetLobbyWorldFilter (4:0x12 -> 4:0x13) succeeds");
+
+    auto jc1 = original_request(0x4c, "jc1", sk1);
+    put_i32(jc1, 0x28, dm_ch);
+    send_mls1(mid::JoinChannel, jc1);
+    require(get_i32(inbox[711].back().body, 0x18) == 0, "GabeLogan joined Dark Mirror channel");
+    auto jc2 = original_request(0x4c, "jc2", sk2);
+    put_i32(jc2, 0x28, dm_ch);
+    send_mls2(mid::JoinChannel, jc2);
+    require(get_i32(inbox[713].back().body, 0x18) == 0, "LianXing joined Dark Mirror channel");
+
+    // AccountUpdateStats (0x12345678 256B profile) + LadderStatsWide (preserving w[0] without UYA city overwrite!):
+    auto prof = original_request(msize::AccountUpdateStats, "dmp", sk1);
+    put_i32(prof, 0x26 + 0x00, 0x12345678);
+    put_str(std::span<std::uint8_t>(prof).subspan(0x26 + 0x0c, 16), 0, 16, "Cobra");
+    put_str(std::span<std::uint8_t>(prof).subspan(0x26 + 0x1c, 5), 0, 5, "IPCA");
+    put_i32(prof, 0x26 + 0x24, 14);
+    put_i32(prof, 0x26 + 0x40, 25);
+    put_i32(prof, 0x26 + 0x44, 9);
+    put_i32(prof, 0x26 + 0x54, 7);
+    send_mls1(mid::AccountUpdateStats, prof);
+    require(get_i32(inbox[711].back().body, 0x18) == 0, "SFDM 0x12345678 profile upload succeeds");
+
+    auto ulw = original_request(0x1ac, "ulw", "");
+    put_i32(ulw, 0x18, 0);
+    put_i32(ulw, 0x1c + 0 * 4, 7);
+    put_i32(ulw, 0x1c + 12 * 4, 999);
+    send_mls1(mid::UpdateLadderStatsWide, ulw);
+    require(inbox[711].back().type == mid::UpdateLadderStatsWideResponse &&
+                get_i32(inbox[711].back().body, 0x18) == 0,
+            "SFDM UpdateLadderStatsWide (4:11 -> 4:12) succeeds");
+    auto glw = original_request(0x20, "glw", "");
+    put_i32(glw, 0x18, static_cast<std::int32_t>(uid1));
+    put_i32(glw, 0x1c, 0);
+    send_mls2(mid::GetLadderStatsWide, glw);
+    require(inbox[713].back().type == mid::GetLadderStatsWideResponse &&
+                get_i32(inbox[713].back().body, 0x20 + 0 * 4) == 7 &&
+                get_i32(inbox[713].back().body, 0x20 + 12 * 4) == 999,
+            "SFDM GetLadderStatsWide preserves raw ladder words w[0]=7 and w[12]=999");
+
+    // Medius 2.11 4-byte-aligned Cloud File ops (0x1D8, 0xCC, 0xC4, 0xB0):
+    {
+        std::vector<std::uint8_t> fc(0x1d8, 0);
+        put_str(fc, 0x00, 128, "DMConfig.cfg");
+        put_i32(fc, 0x94, 16);
+        put_str(fc, 0x1c0, 21, "dmfc");
+        send_mls1(mid::FileCreate, fc);
+        require(inbox[711].back().type == mid::FileCreateResponse && get_i32(inbox[711].back().body, 0xac) == 0,
+                "Medius 2.11 4-byte-aligned FileCreate (0x1D8) succeeds");
+
+        std::vector<std::uint8_t> fu(0xcc, 0);
+        put_str(fu, 0x00, 128, "DMConfig.cfg");
+        put_i32(fu, 0x94, 16);
+        put_str(fu, 0xb4, 21, "dmfu");
+        send_mls1(mid::FileUpload, fu);
+        require(inbox[711].back().type == mid::FileUploadServerReq && get_i32(inbox[711].back().body, 0x08) == 1,
+                "Medius 2.11 FileUpload (0xCC -> 0x28) requests chunk 0");
+
+        std::vector<std::uint8_t> chunk(0x1fc, 0);
+        put_str(chunk, 0x00, 16, "DARK_MIRROR_CFG");
+        put_i32(chunk, 0x1d4, 16);
+        put_i32(chunk, 0x1dc, 3);
+        put_str(chunk, 0x1e4, 21, "dmfu");
+        send_mls1(mid::FileUploadResponse, chunk);
+        require(get_i32(inbox[711].back().body, 0x08) == 3, "Medius 2.11 upload completes");
+
+        std::vector<std::uint8_t> fcl(0xc4, 0);
+        put_str(fcl, 0x00, 128, "DMConfig.cfg");
+        put_str(fcl, 0xac, 21, "dmcl");
+        send_mls1(mid::FileClose, fcl);
+        require(inbox[711].back().type == mid::FileCloseResponse && get_i32(inbox[711].back().body, 0x94) == 16,
+                "Medius 2.11 FileClose (0xC4) echoes 16 bytes");
+
+        std::vector<std::uint8_t> fdl(0xc4, 0);
+        put_str(fdl, 0x00, 128, "DMConfig.cfg");
+        put_str(fdl, 0xac, 21, "dmdl");
+        send_mls1(mid::FileDownload, fdl);
+        require(inbox[711].back().type == mid::FileDownloadResponse &&
+                    get_str(inbox[711].back().body, 0x00, 16) == "DARK_MIRROR_CFG",
+                "Medius 2.11 FileDownload (0xC4) streams stored payload");
+
+        std::vector<std::uint8_t> fls(0xb0, 0);
+        put_str(fls, 0x98, 21, "dmls");
+        send_mls1(0xb2, fls);
+        require(inbox[711].back().type == 0xb3 && get_str(inbox[711].back().body, 0x00, 16) == "DMConfig.cfg",
+                "Medius 2.11 FileList (0xB0) lists DMConfig.cfg");
+    }
+
+    // GenericChatMessage (4:0x23 -> 4:0x24, 108B) & BinaryMessage (4:0x16 -> 4:0x17, 432B):
+    {
+        inbox[713].clear();
+        auto chat = original_request(0x70, "dmc", sk1);
+        put_i32(chat, 0x28, 0);
+        put_str(chat, 0x30, 64, "Lian, move to Shanty Town!");
+        send_mls1(mid::GenericChatMessage, chat);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::GenericChatFwdMessage &&
+                    inbox[713][0].body.size() == 0x6c &&
+                    static_cast<std::uint32_t>(get_i32(inbox[713][0].body, 0x04)) == uid1 &&
+                    get_str(inbox[713][0].body, 0x0c, 32) == "GabeLogan" &&
+                    get_str(inbox[713][0].body, 0x2c, 64) == "Lian, move to Shanty Town!",
+                "SFDM GenericChatMessage (4:0x23) forwards 108B GenericChatFwdMessage (4:0x24)");
+
+        inbox[713].clear();
+        auto bin = original_request(0x1c0, "dmb", sk1);
+        put_i32(bin, 0x28, 1);
+        put_i32(bin, 0x2c, static_cast<std::int32_t>(uid2));
+        put_i32(bin, 0x30, 6);
+        bin[0x34] = 0xde; bin[0x35] = 0xad; bin[0x36] = 0xbe; bin[0x37] = 0xef; bin[0x38] = 0x20; bin[0x39] = 0x06;
+        send_mls1(mid::BinaryMessage, bin);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::BinaryFwdMessage &&
+                    inbox[713][0].body.size() == 0x1b0 &&
+                    get_i32(inbox[713][0].body, 0x18) == 1 &&
+                    static_cast<std::uint32_t>(get_i32(inbox[713][0].body, 0x1c)) == uid1 &&
+                    get_i32(inbox[713][0].body, 0x20) == 6 &&
+                    inbox[713][0].body[0x24] == 0xde && inbox[713][0].body[0x29] == 0x06,
+                "SFDM BinaryMessage (4:0x16) forwards 432B BinaryFwdMessage (4:0x17)");
+    }
+
+    // Agency Cell messages: GetMyClanMessages (1:108 -> 1:109 0xECB) & GetAllClanMessages (1:126 -> 1:127 0xF0B):
+    std::uint32_t dm_cell_id = 0;
+    {
+        auto cc = original_request(0x4c, "dmcc", sk1);
+        put_str(cc, 0x2c, 32, "IPCA Strike");
+        send_mls1(mid::CreateClan, cc);
+        dm_cell_id = static_cast<std::uint32_t>(get_i32(inbox[711].back().body, 0x1c));
+        require(get_i32(inbox[711].back().body, 0x18) == 0 && dm_cell_id > 0, "SFDM CreateClan succeeds");
+
+        auto scm = original_request(0xee, "scm", sk1);
+        put_str(scm, 0x26, 200, "Dark Mirror Cell MOTD");
+        send_mls1(mid::SendClanMessage, scm);
+        require(get_i32(inbox[711].back().body, 0x18) == 0, "SFDM SendClanMessage succeeds");
+
+        auto gmm = original_request(0x34, "gmm", sk1);
+        put_i32(gmm, 0x28, static_cast<std::int32_t>(dm_cell_id));
+        put_i32(gmm, 0x2c, 1);
+        put_i32(gmm, 0x30, 10);
+        inbox[711].clear();
+        send_mls1(mid::GetMyClanMessages, gmm);
+        require(inbox[711].size() == 1 && inbox[711][0].type == mid::GetMyClanMessagesResponse &&
+                    inbox[711][0].body.size() == msize::GetMyClanMessagesResponse &&
+                    get_i32(inbox[711][0].body, 0x18) == 0 &&
+                    get_str(inbox[711][0].body, 0x20, 200) == "Dark Mirror Cell MOTD" &&
+                    inbox[711][0].body[0xe8] == 1,
+                "SFDM GetMyClanMessages returns Medius 2.11 1:109 (0xECB) instead of 3.02 4:0x77");
+
+        auto gam = original_request(0x30, "gam", sk1);
+        put_i32(gam, 0x28, 1);
+        put_i32(gam, 0x2c, 10);
+        inbox[711].clear();
+        send_mls1(mid::GetAllClanMessages, gam);
+        require(inbox[711].size() == 1 && inbox[711][0].type == mid::GetAllClanMessagesResponse &&
+                    inbox[711][0].body.size() == msize::GetAllClanMessagesResponse &&
+                    get_i32(inbox[711][0].body, 0x18) == 0 &&
+                    get_str(inbox[711][0].body, 0x20, 200) == "Dark Mirror Cell MOTD" &&
+                    inbox[711][0].body[0xec] == 1,
+                "SFDM GetAllClanMessages (1:126 -> 1:127 0xF0B) returns cell MOTD");
+    }
+
+    // CreateGame (4:0x2F), GameList_ExtraInfo (4:0x37) + classic GameList (1:41), JoinGame (1:243), and RT 2.11 DME relay:
+    std::uint32_t dm_world = 0;
+    {
+        auto cg = original_request(0xe8, "dmcg", sk1);
+        put_i32(cg, 0x28, 20214);
+        put_i32(cg, 0x2c, 2);
+        put_i32(cg, 0x30, 8);
+        put_str(cg, 0x38, 64, "Shanty Town TDM");
+        put_i32(cg, 0xe0, 4);
+        send_mls1(mid::sfco::CreateGame, cg);
+        dm_world = static_cast<std::uint32_t>(get_i32(inbox[711].back().body, 0x1c));
+        require(get_i32(inbox[711].back().body, 0x18) == 0 && dm_world > 0, "SFDM CreateGame succeeds");
+
+        auto glex = original_request(0x1a, "glex", "");
+        put_i32(glex, 0x16, 0x00100001);
+        inbox[713].clear();
+        srv2.on_frame(713, mls2.feed(rt_message(0x0b, wrap_med(mid::sfco::Games, glex))).medius.at(0));
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::sfco::GamesResponse &&
+                    static_cast<std::uint32_t>(get_i32(inbox[713][0].body, 0x1c)) == dm_world &&
+                    get_str(inbox[713][0].body, 0x60, 64) == "Shanty Town TDM",
+                "LianXing sees Shanty Town TDM via GameList_ExtraInfo0");
+
+        inbox[713].clear();
+        send_mls2(mid::GameList, original_request(msize::GameList, "gl41", sk2));
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::GameListResponse &&
+                    static_cast<std::uint32_t>(get_i32(inbox[713][0].body, 0x1c)) == dm_world &&
+                    get_str(inbox[713][0].body, 0x20, 64) == "Shanty Town TDM" &&
+                    get_i32(inbox[713][0].body, 0x64) == 4,
+                "LianXing also sees Shanty Town TDM via classic Medius GameList (1:41 -> 1:42)");
+
+        auto jg1 = original_request(msize::JoinGame, "jg1", sk1);
+        put_i32(jg1, 0x28, static_cast<std::int32_t>(dm_world));
+        put_i32(jg1, 0x50, 4);
+        send_mls1(mid::JoinGameRequest, jg1);
+        const auto& jr1 = inbox[711].back().body;
+        rtcrypto::Block dme_mod{};
+        std::copy_n(jr1.begin() + 0x58, 64, dme_mod.begin());
+        require(inbox[711].back().type == mid::JoinGameResponse && get_i32(jr1, 0x18) == 0 &&
+                    get_i32(jr1, 0x20) == 3 && get_i32(jr1, 0x38) == static_cast<std::int32_t>(dme.tcp_port()) &&
+                    dme_mod == key_sfdm.n,
+                "SFDM JoinGameResponse advertises DME port and dedicated key_sfdm RSA modulus");
+
+        auto jg2 = original_request(msize::JoinGame, "jg2", sk2);
+        put_i32(jg2, 0x28, static_cast<std::int32_t>(dm_world));
+        put_i32(jg2, 0x50, 4);
+        send_mls2(mid::JoinGameRequest, jg2);
+        require(get_i32(inbox[713].back().body, 0x18) == 0, "LianXing joins Shanty Town TDM");
+
+        // Connect both players to SfcoDmeServer using encrypted SCE-RT 2.11 (hello=111 + key_sfdm RSA 0x92 + Aux UDP):
+        TcpRawClient dme_c1, dme_c2;
+        require(dme_c1.start_loopback(dme.tcp_port()) && dme_c2.start_loopback(dme.tcp_port()),
+                "SFDM DME TCP clients started");
+        require(dme_c1.queue(rt_message(0x24, rt211_enc_hello), 65536) &&
+                    dme_c2.queue(rt_message(0x24, rt211_enc_hello), 65536),
+                "SFDM DME RT 2.11 ClientHello queued");
+        std::vector<std::uint8_t> rx1, rx2;
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((rx1.size() < 7 || rx2.size() < 7) && std::chrono::steady_clock::now() < dl) {
+            dme.poll(1);
+            dme_c1.poll(rx1);
+            dme_c2.poll(rx2);
+        }
+        require(rx1.size() >= 7 && rx1[0] == 0x25 && rx1[3] == 111 &&
+                    rx2.size() >= 7 && rx2[0] == 0x25 && rx2[3] == 111,
+                "SfcoDmeServer answers RT 2.11 ClientHello with version 111");
+        rx1.clear();
+        rx2.clear();
+
+        require(dme_c1.queue(encrypted_message(0x12, {key_sfco.n.begin(), key_sfco.n.end()}, 7, rc1, &key_sfdm.n), 65536) &&
+                    dme_c2.queue(encrypted_message(0x12, {key_sfco.n.begin(), key_sfco.n.end()}, 7, rc2, &key_sfdm.n), 65536),
+                "SFDM DME 0x92 ClientCryptKeyPublic queued using key_sfdm");
+        while ((rx1.size() < 71 || rx2.size() < 71) && std::chrono::steady_clock::now() < dl) {
+            dme.poll(1);
+            dme_c1.poll(rx1);
+            dme_c2.poll(rx2);
+        }
+        require(rx1.size() >= 71 && rx1[0] == (0x13 | 0x80) && rx2.size() >= 71 && rx2[0] == (0x13 | 0x80),
+                "SfcoDmeServer completes multi-key RSA key exchange for Dark Mirror");
+        auto extract_srv_rc = [&](const std::vector<std::uint8_t>& wire) {
+            std::vector<std::uint8_t> dec(wire.begin() + 7, wire.begin() + 71);
+            rtcrypto::rsa_decrypt(key_sfco, dec);
+            const std::uint32_t h = wire[3] | (static_cast<std::uint32_t>(wire[4]) << 8) |
+                                    (static_cast<std::uint32_t>(wire[5]) << 16) |
+                                    (static_cast<std::uint32_t>(wire[6]) << 24);
+            if (rtcrypto::rt_hash(dec, 7) != h) {
+                rtcrypto::Block b{};
+                std::copy(dec.begin(), dec.end(), b.begin());
+                b = rtcrypto::add_mod_2_512(b, key_sfco.n);
+                std::copy(b.begin(), b.end(), dec.begin());
+            }
+            rtcrypto::Block out_rc{};
+            std::copy_n(dec.begin(), 64, out_rc.begin());
+            return out_rc;
+        };
+        const rtcrypto::Block dme_rc1 = extract_srv_rc(rx1);
+        const rtcrypto::Block dme_rc2 = extract_srv_rc(rx2);
+        rx1.clear();
+        rx2.clear();
+
+        auto make_dme_c15 = [&](const std::string& sk) {
+            std::vector<std::uint8_t> c106(106, 0);
+            put_i32(c106, 0, static_cast<std::int32_t>(dm_world));
+            put_i32(c106, 4, 20214);
+            std::copy(key_sfco.n.begin(), key_sfco.n.end(), c106.begin() + 8);
+            put_str(c106, 72, 17, sk);
+            return c106;
+        };
+        require(dme_c1.queue(encrypted_message(0x15, make_dme_c15(sk1), 3, dme_rc1), 65536) &&
+                    dme_c1.queue(rt_message(0x97, {}), 65536) &&
+                    dme_c2.queue(encrypted_message(0x15, make_dme_c15(sk2), 3, dme_rc2), 65536) &&
+                    dme_c2.queue(rt_message(0x97, {}), 65536),
+                "SFDM DME encrypted ClientConnectTcpAuxUdp + Ready queued");
+        while ((rx1.size() < 65 || rx2.size() < 65) && std::chrono::steady_clock::now() < dl) {
+            dme.poll(1);
+            dme_c1.poll(rx1);
+            dme_c2.poll(rx2);
+        }
+        rx1.clear();
+        rx2.clear();
+
+        // Relay an encrypted broadcast game packet from GabeLogan (dme_c1) to LianXing (dme_c2):
+        const std::vector<std::uint8_t> game_pkt = {0x53, 0x46, 0x44, 0x4d, 0x01, 0x02};
+        require(dme_c1.queue(encrypted_message(0x02, game_pkt, 3, dme_rc1), 65536), "queue SFDM DME broadcast");
+        while (rx2.size() < 15 && std::chrono::steady_clock::now() < dl) {
+            dme.poll(1);
+            dme_c1.poll(rx1);
+            dme_c2.poll(rx2);
+        }
+        require(rx2.size() >= 15 && rx2.back() != 0xFF && (rx2[0] & 0x7f) == 0x03,
+                "SfcoDmeServer relays Dark Mirror match broadcast to peer over RT 2.11");
+    }
+
+    // 4. Dark Mirror SVO (/SFO2PSP_SVML/*) + dedicated secondary HTTP port listener + 7-bit ASCII Community/Leaderboards:
+    {
+        std::string perr;
+        std::uint16_t want_dm_http = 0;
+        {
+            TcpServer probe_p2;
+            require(probe_p2.listen(0x7f000001u, 0, &perr), "probe ephemeral sfdm_http_port");
+            want_dm_http = probe_p2.port();
+        }
+
+        SfcoSvoServer svo("127.0.0.1", 0x7f000001u, 0, 0, std::nullopt);
+        svo.attach(&srv2);
+        svo.set_sfdm_http_port(want_dm_http);
+        require(svo.start(&perr) && svo.sfdm_http_port() == want_dm_http && svo.http_port() != svo.sfdm_http_port(),
+                "SfcoSvoServer opens dedicated secondary sfdm_http_port alongside primary http_port");
+
+        // Test live TCP connection directly to sfdm_http_port:
+        TcpRawClient hc;
+        require(hc.start_loopback(svo.sfdm_http_port()), "TCP client connects to sfdm_http_port");
+        const std::string req_wire =
+            "GET /SFO2PSP_SVML/ HTTP/1.0\r\nHost: syphonfilterdm-prod.svo.pdonline.scea.com:" +
+            std::to_string(svo.sfdm_http_port()) + "\r\nX-SVOTitleID: 20214\r\n\r\n";
+        require(hc.queue(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req_wire.data()),
+                                                       req_wire.size()),
+                         65536),
+                "queue GET /SFO2PSP_SVML/");
+        std::vector<std::uint8_t> hrx;
+        const auto hdl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::string_view(reinterpret_cast<const char*>(hrx.data()), hrx.size()).find("</SVML>") ==
+                   std::string_view::npos &&
+               std::chrono::steady_clock::now() < hdl) {
+            svo.poll(1);
+            hc.poll(hrx);
+        }
+        const std::string hstr(hrx.begin(), hrx.end());
+        const std::string expected_base = "http://syphonfilterdm-prod.svo.pdonline.scea.com:" +
+                                          std::to_string(svo.sfdm_http_port()) + "/SFO2PSP_SVML/";
+        require(hstr.find("Content-Type: text/svml\r\n") != std::string::npos &&
+                    hstr.find("<BROWSER_INIT name=\"init\"/>") != std::string::npos &&
+                    hstr.find("<LOBBY_PLUGIN name=\"notify\" type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"false\"/>") !=
+                        std::string::npos &&
+                    hstr.find(expected_base + "home") != std::string::npos &&
+                    hstr.find(expected_base + "login") != std::string::npos &&
+                    hstr.find(expected_base + "createGame") != std::string::npos &&
+                    hstr.find(expected_base + "finishGame") != std::string::npos,
+                "Dark Mirror /SFO2PSP_SVML/ start page advertises exact Svo3 URIs on sfdm_http_port");
+
+        // Login, cross-game rejection, createGame, finishGame, and pure 7-bit ASCII community/leaderboard SVML:
+        auto dm_post = [&](std::string path, std::string query, std::string body_str, std::string cookie = {}) {
+            SfcoHttpRequest r;
+            r.method = "POST";
+            r.path = std::move(path);
+            r.query = std::move(query);
+            r.cookie = std::move(cookie);
+            r.host = "syphonfilterdm-prod.svo.pdonline.scea.com";
+            r.svo_title_id = 20214;
+            r.body.assign(body_str.begin(), body_str.end());
+            return svo.handle_request(r, 0x0a020212u, false, svo.sfdm_http_port());
+        };
+        auto dm_get = [&](std::string path, std::string query = {}, std::string cookie = {}) {
+            SfcoHttpRequest r;
+            r.method = "GET";
+            r.path = std::move(path);
+            r.query = std::move(query);
+            r.cookie = std::move(cookie);
+            r.host = "syphonfilterdm-prod.svo.pdonline.scea.com";
+            r.svo_title_id = 20214;
+            return svo.handle_request(r, 0x0a020212u, false, svo.sfdm_http_port());
+        };
+
+        const auto wrong_ls = dm_post("/SFO2PSP_SVML/login", "", "userName=GabeLogan&passWord=pw-sfls");
+        require(std::string(wrong_ls.body.begin(), wrong_ls.body.end()).find("status=\"ACCT_LOGIN_FAILED\"") !=
+                    std::string::npos,
+                "Dark Mirror SVO login rejects Logan's Shadow password for same username");
+
+        const auto ok_login = dm_post("/SFO2PSP_SVML/login", "", "userName=GabeLogan&passWord=pw-sfdm");
+        const std::string ok_login_svml(ok_login.body.begin(), ok_login.body.end());
+        require(ok_login.status == 200 && ok_login.content_type == "text/svml" && !ok_login.set_cookie.empty() &&
+                    ok_login_svml.find("<Login name=\"login\" status=\"ACCT_LOGIN_SUCCESS\" accountID=\"" +
+                                       std::to_string(uid1) + "\" userName=\"GabeLogan\"") != std::string::npos,
+                "Dark Mirror SVO login returns Svo3 <Login status=ACCT_LOGIN_SUCCESS> and session cookie");
+        const std::string dm_cookie = ok_login.set_cookie.substr(0, ok_login.set_cookie.find(';'));
+
+        const auto cg_svo = dm_get("/SFO2PSP_SVML/createGame",
+                                   "scertGameID=" + std::to_string(dm_world) + "&hostPlayerList=" +
+                                       std::to_string(uid1) + "&remotePlayerList=" + std::to_string(uid2),
+                                   dm_cookie);
+        const std::string cg_svml(cg_svo.body.begin(), cg_svo.body.end());
+        require(cg_svo.status == 200 &&
+                    cg_svml.find("<Create_Game name=\"createGame\" status=\"GAME_CREATE_SUCCESS\" gameID=\"" +
+                                 std::to_string(dm_world) + "\"") != std::string::npos &&
+                    cg_svml.find("<GamePlayer status=\"GAME_CREATE_SUCCESS\" id=\"" + std::to_string(uid1) + "\"/>") !=
+                        std::string::npos &&
+                    cg_svml.find("<GamePlayer status=\"GAME_CREATE_SUCCESS\" id=\"" + std::to_string(uid2) + "\"/>") !=
+                        std::string::npos,
+                "Dark Mirror SVO createGame returns Svo3 <Create_Game> + <GamePlayer> entries");
+
+        const auto fg_svo = dm_post(
+            "/SFO2PSP_SVML/finishGame", "",
+            "SVOGameID=20214&scertGameID=777&AccountID=" + std::to_string(uid1) +
+                "&level=18&wins=1&losses=0&totalKills=31&killsRifle=19&headshots=11&deaths=10&heals=4"
+                "&clanA=" + std::to_string(dm_cell_id) + "&clanAWins=1&clanALosses=0",
+            dm_cookie);
+        require(fg_svo.status == 200 &&
+                    std::string(fg_svo.body.begin(), fg_svo.body.end()).find("<id>20600</id>") != std::string::npos,
+                "Dark Mirror SVO finishGame records match stats and returns <id>20600</id>");
+
+        for (const char* route : {"/SFO2PSP_SVML/home", "/SFO2PSP_SVML/home/maps",
+                                  "/SFO2PSP_SVML/home/leaderboard", "/SFO2PSP_SVML/home/cells"}) {
+            const auto rep = dm_get(route, "", dm_cookie);
+            const std::string svml(rep.body.begin(), rep.body.end());
+            const bool pure_ascii = std::all_of(svml.begin(), svml.end(), [](unsigned char ch) {
+                return ch == '\n' || ch == '\r' || ch == '\t' || (ch >= 0x20 && ch <= 0x7e);
+            });
+            require(rep.status == 200 && rep.content_type == "text/svml" && pure_ascii &&
+                        svml.find("DARK MIRROR //") != std::string::npos,
+                    std::string("Dark Mirror SVML page is pure 7-bit ASCII: ") + route);
+            if (std::string_view(route) == "/SFO2PSP_SVML/home/leaderboard") {
+                require(svml.find("[IPCA] GabeLogan") != std::string::npos && svml.find("31/10") != std::string::npos,
+                        "Dark Mirror Top Agents SVML renders [IPCA] GabeLogan with 31/10 K/D");
+            }
+            if (std::string_view(route) == "/SFO2PSP_SVML/home/cells") {
+                require(svml.find("IPCA Strike") != std::string::npos && svml.find("1-0") != std::string::npos,
+                        "Dark Mirror Top Cells SVML renders IPCA Strike 1-0 record");
+            }
+        }
+    }
+
+    std::filesystem::remove(acct_path);
+    std::filesystem::remove(psp_base);
+    std::filesystem::remove(std::filesystem::path(psp_base.string() + ".files"));
+    std::filesystem::remove(std::filesystem::path(psp_base.string() + ".stats"));
+}
+
 void test_online_server() {
     test_hashes();
     test_discord_and_mission_decode();
@@ -9728,6 +10414,7 @@ void test_online_server() {
     test_combat_ops_games();
     test_combat_ops_vita_signin_svo_and_dme();
     test_logans_shadow_online();
+    test_dark_mirror_online();
     test_psp_cells_buddies_and_ignore();
     test_psp_stats_leaderboards_and_isolation();
     test_psp_svo_latency_and_dme_staging_cleanup();

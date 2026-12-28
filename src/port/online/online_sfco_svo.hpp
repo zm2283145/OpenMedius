@@ -96,6 +96,7 @@ struct SfcoHttpRequest {
     std::string cookie{};
     std::vector<std::uint8_t> body{};
     std::string host{};
+    std::uint16_t host_port = 0;
     std::int32_t svo_title_id = 0;
 };
 
@@ -142,15 +143,20 @@ public:
 
     void attach(OmegaServer* server) { server_ = server; }
     void set_data_guard(DataGuardFn guard) { data_guard_ = std::move(guard); }
+    void set_sfdm_http_port(std::uint16_t port) { sfdm_http_port_ = port; }
     bool start(std::string* error);
     void poll(int timeout_ms = 0);
 
     std::uint16_t http_port() const { return http_port_; }
+    std::uint16_t sfdm_http_port() const { return sfdm_http_open_ ? sfdm_http_port_ : 0; }
     std::uint16_t https_port() const { return https_open_ ? https_port_ : 0; }
     bool https_enabled() const { return https_open_; }
-    bool has_active_connections() const { return !http_conns_.empty() || !https_conns_.empty(); }
+    bool has_active_connections() const {
+        return !http_conns_.empty() || !sfdm_http_conns_.empty() || !https_conns_.empty();
+    }
 
-    SfcoHttpReply handle_request(const SfcoHttpRequest& req, std::uint32_t peer_ip, bool over_tls);
+    SfcoHttpReply handle_request(const SfcoHttpRequest& req, std::uint32_t peer_ip, bool over_tls,
+                                 std::uint16_t local_port = 0);
     SfcoMissionStore& missions() { return server_ ? server_->sfco_missions() : local_missions_; }
     const SfcoMissionStore& missions() const { return server_ ? server_->sfco_missions_view() : local_missions_; }
     SfcoMissionStore& sfls_missions() { return server_ ? server_->sfls_missions() : local_sfls_missions_; }
@@ -182,19 +188,24 @@ private:
         if (log_) log_(line);
     }
     std::string effective_host(const SfcoHttpRequest& req) const;
+    std::uint16_t effective_sfdm_port(const SfcoHttpRequest& req, std::uint16_t local_port) const;
     std::uint32_t cookie_account_id(std::string_view cookie_hdr, std::string* game_out = nullptr) const;
     std::string resolve_game_id(const SfcoHttpRequest& req, std::uint32_t peer_ip = 0,
                                 std::uint32_t cookie_account = 0, std::string_view explicit_game_id = {},
                                 std::string_view cookie_game_id = {}) const;
     std::string build_start_svml(std::string_view host, std::string_view game_id = "sfco") const;
+    std::string build_sfdm_start_svml(std::string_view host, std::uint16_t port) const;
+    std::string build_sfdm_home_svml(std::string_view host, std::uint16_t port, bool arenas_tab) const;
     std::string build_home_svml(std::string_view host, std::string_view game_id, bool missions_tab) const;
-    std::string build_leaderboard_svml(std::string_view host, std::string_view game_id) const;
-    std::string build_cells_svml(std::string_view host, std::string_view game_id) const;
+    std::string build_leaderboard_svml(std::string_view host, std::string_view game_id, std::uint16_t port = 0) const;
+    std::string build_cells_svml(std::string_view host, std::string_view game_id, std::uint16_t port = 0) const;
 
     std::string public_ip_;
     std::uint32_t bind_ip_ = 0;
     std::uint16_t http_port_ = 0;
+    std::uint16_t sfdm_http_port_ = 0;
     std::uint16_t https_port_ = 0;
+    bool sfdm_http_open_ = false;
     bool https_open_ = false;
     std::optional<rtcrypto::SfcoCertKey> tls_identity_;
     OmegaServer* server_ = nullptr;
@@ -203,10 +214,13 @@ private:
     LogFn log_;
     DataGuardFn data_guard_;
     TcpServer http_tcp_;
+    TcpServer sfdm_http_tcp_;
     TcpServer https_tcp_;
     TcpServer::Events http_events_;
+    TcpServer::Events sfdm_http_events_;
     TcpServer::Events https_events_;
     std::map<std::uint32_t, HttpConn> http_conns_;
+    std::map<std::uint32_t, HttpConn> sfdm_http_conns_;
     std::map<std::uint32_t, HttpsConn> https_conns_;
     std::map<std::string, std::uint32_t> web_sessions_;
     std::map<std::string, std::string> web_session_game_;

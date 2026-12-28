@@ -328,22 +328,33 @@ void test_online_web_players() {
                 "player portal activity exposes live Outbreak rooms, Stage-1 telemetry, backpack items, and departed members");
     }
 
-    // PSP Syphon Filter (sfco & sfls) Web Player Portal per-game same-username accounts + /api/leaderboard JSON:
+    // PSP Syphon Filter (sfco, sfls & sfdm) Web Player Portal per-game same-username accounts + /api/leaderboard JSON:
     {
         Fixture pf;
         pf.session();
+        const auto home_html = pf.ask("GET", "/");
+        require(home_html.status == 200 && has(home_html.body, "id=\"hubLbSfdm\"") &&
+                    has(home_html.body, "Dark Mirror"),
+                "player portal HTML includes Dark Mirror leaderboard tab");
         require(pf.accounts.create("Player0", "sfos-pw-0", pf.now, nullptr, "sfos") == CreateResult::Created,
                 "seed Player0 in sfos");
         auto reg_ls = pf.ask("POST", "/api/register",
                              "name=Player0&password=ls-portal-pw&policy_version=1&accept=yes&game_id=sfls");
         require(reg_ls.status == 200 && has(reg_ls.body, "\"ok\":true"),
                 "portal allows registering same username in sfls when sfos already has Player0");
+        auto reg_dm = pf.ask("POST", "/api/register",
+                             "name=Player0&password=dm-portal-pw&policy_version=1&accept=yes&game_id=sfdm");
+        require(reg_dm.status == 200 && has(reg_dm.body, "\"ok\":true"),
+                "portal allows registering same username in sfdm alongside sfos and sfls");
 
         std::uint32_t sfco_pid = 0;
         require(pf.accounts.create("Player0", "co-portal-pw", pf.now, &sfco_pid, "sfco") == CreateResult::Created,
                 "create same username in sfco");
         const Account* ls_acc = pf.accounts.find("Player0", "sfls");
-        require(ls_acc != nullptr && ls_acc->id != sfco_pid, "distinct sfls and sfco account IDs");
+        const Account* dm_acc = pf.accounts.find("Player0", "sfdm");
+        require(ls_acc != nullptr && dm_acc != nullptr && ls_acc->id != sfco_pid && dm_acc->id != ls_acc->id &&
+                    dm_acc->id != sfco_pid,
+                "distinct sfdm, sfls, and sfco account IDs");
 
         pf.server.record_psp_finish_game(
             "sfls", ls_acc->id,
@@ -353,14 +364,25 @@ void test_online_web_players() {
             "sfco", sfco_pid,
             {{"AccountID", std::to_string(sfco_pid)}, {"scertGameID", "502"}, {"level", "6"},
              {"wins", "2"}, {"losses", "0"}, {"totalKills", "19"}, {"deaths", "5"}, {"headshots", "4"}});
+        pf.server.record_psp_finish_game(
+            "sfdm", dm_acc->id,
+            {{"AccountID", std::to_string(dm_acc->id)}, {"scertGameID", "503"}, {"level", "12"},
+             {"wins", "7"}, {"losses", "2"}, {"totalKills", "48"}, {"deaths", "14"}, {"headshots", "15"},
+             {"heals", "3"}});
 
         const auto lb_ls = pf.ask("GET", "/api/leaderboard?game=sfls");
         const auto lb_co = pf.ask("GET", "/api/leaderboard?game=sfco");
+        const auto lb_dm = pf.ask("GET", "/api/leaderboard?game=sfdm");
         require(lb_ls.status == 200 && has(lb_ls.body, "\"game_id\":\"sfls\"") &&
                     has(lb_ls.body, "\"kills\":33") && !has(lb_ls.body, "\"kills\":19") &&
+                    !has(lb_ls.body, "\"kills\":48") &&
                     lb_co.status == 200 && has(lb_co.body, "\"game_id\":\"sfco\"") &&
-                    has(lb_co.body, "\"kills\":19") && !has(lb_co.body, "\"kills\":33"),
-                "public /api/leaderboard isolates sfls and sfco rankings");
+                    has(lb_co.body, "\"kills\":19") && !has(lb_co.body, "\"kills\":33") &&
+                    !has(lb_co.body, "\"kills\":48") &&
+                    lb_dm.status == 200 && has(lb_dm.body, "\"game_id\":\"sfdm\"") &&
+                    has(lb_dm.body, "\"kills\":48") && has(lb_dm.body, "\"heals\":3") &&
+                    !has(lb_dm.body, "\"kills\":33") && !has(lb_dm.body, "\"kills\":19"),
+                "public /api/leaderboard isolates sfdm, sfls, and sfco rankings");
 
         const auto ls_login = pf.ask("POST", "/api/login", "name=Player0&password=ls-portal-pw&game_id=sfls");
         require(ls_login.status == 200, "portal login authenticates sfls Player0 with sfls password");
@@ -370,6 +392,15 @@ void test_online_web_players() {
         require(me_ls.status == 200 && has(me_ls.body, "\"game_id\":\"sfls\"") &&
                     has(me_ls.body, "\"psp_stats\":{\"level\":9") && has(me_ls.body, "\"kills\":33"),
                 "/api/me exposes psp_stats for signed-in Logan's Shadow player");
+
+        const auto dm_login = pf.ask("POST", "/api/login", "name=Player0&password=dm-portal-pw&game_id=sfdm");
+        require(dm_login.status == 200, "portal login authenticates sfdm Player0 with sfdm password");
+        pf.cookie = header(dm_login, "Set-Cookie").substr(std::string(WebPlayers::kCookie).size() + 1, 64);
+        pf.session();
+        const auto me_dm = pf.ask("GET", "/api/me");
+        require(me_dm.status == 200 && has(me_dm.body, "\"game_id\":\"sfdm\"") &&
+                    has(me_dm.body, "\"psp_stats\":{\"level\":12") && has(me_dm.body, "\"kills\":48"),
+                "/api/me exposes psp_stats for signed-in Dark Mirror player");
     }
 
     f.web.attach(nullptr);

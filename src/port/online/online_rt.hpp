@@ -145,6 +145,7 @@ private:
     bool secure_ = false;  // the RC key was sent
     bool rsa_key_exchange_ = false;
     bool sfco_hello_ = false, sfco_ready_ = false;
+    std::uint16_t sfco_version_ = 113;
     rtcrypto::Block rc_key_{};
     std::vector<std::uint8_t> buffer_;
     std::uint16_t index_ = 0;

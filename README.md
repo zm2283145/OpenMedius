@@ -70,6 +70,22 @@ Our goal is to support every PlayStation 2 and PSP Medius title natively inside 
 - *ATV Offroad Fury 2 / 3 / 4*
 - *Syphon Filter: Dark Mirror* & *Logan's Shadow*
 
+**Dark Mirror (PSP / PS Vita / PPSSPP).** The `sfdm` module serves retail *Syphon Filter: Dark Mirror* (`20214`, `UCUS-98641`) with strict per-game account isolation (`separate_users=true`), SCE-RT 2.11 / Medius 2.11 lobby + DME 2.11.70 TCP (`0x15`) + Aux UDP (`0x16`/`0x19`) match relay, Agency Cells, Buddy/Ignore lists, Career Ladder stats, Cloud Saves, and its own SVML Community & Leaderboard portal (`/SFO2PSP_SVML/` on TCP `10070`):
+- **DNS hostnames:** `syphonfilterdm-prod.pdonline.scea.com` (`10075` MAS -> `10071` MLS), `syphonfilterdm-prod.svo.pdonline.scea.com` (`10070` SVO HTTP), and `blob114.scea.com`.
+- **Operator-generated 512-bit RSA key (`--sfdm-rt-key` / `sfdm_rt_key=`):** Because Dark Mirror's MAS runs unencrypted (`HasServerKey == 0`) and dynamically hands out the server's 64-byte RSA modulus in `ConnectInfo`, no proprietary disc key is required. Generate `/var/lib/omega_server/omega_sfdm_key.txt` on the server with any 512-bit RSA key pair (`e = 17`):
+  ```bash
+  python3 -c 'import secrets,math; e=17
+  def pr(b):
+   while True:
+    p=secrets.randbits(b)|(1<<(b-1))|1
+    if math.gcd(p-1,e)==1 and all(pow(a,p-1,p)==1 for a in (2,3,5,7,11,13,17,19,23)): return p
+  p,q=pr(256),pr(256); n=p*q; d=pow(e,-1,(p-1)*(q-1))
+  print(f"app_id=20214\nn=0x{n:0128x}\nd=0x{d:0128x}")' > /var/lib/omega_server/omega_sfdm_key.txt
+  chmod 600 /var/lib/omega_server/omega_sfdm_key.txt
+  ```
+
+**Logan's Shadow (PSP / PS Vita / PPSSPP).** The `sfls` module serves US (`21514`, `UCUS-98606`) and QA (`21513`) with isolated per-game accounts, Medius 3.02 / SCE-RT 3.02 (`--sfls-rt-key` / `--sfls-rt-elf`), DME TCP + Aux UDP match relay, SVO Community & Official Maps (`/SPYWARSGPS_SVML/`), and post-match ScorePost leaderboards.
+
 **Combat Ops (PSP / PS Vita).** The `sfco` module serves US (`21064`, `NPUG-80114`) and EU (`21074`, `NPEG-00004`) on a shared Medius channel, roster, chat, and match list (coexisting alongside PS2 *Omega Strain* on `original_port=10075` via `--sfco-port 10071` / `sfco_port=10071`):
 - **Runtime SCE-RT & SSL 3.0 keys (`--sfco-rt-elf` / `--sfco-rt-key`):** Extracts the 512-bit RSA `(n, d)` key pairs and X.509 DER certificates at runtime from local decrypted `EBOOT.elf` binaries or compact operator key files (`n=0x...`, `d=0x...`, optional `cert=0x...`, `app_id=...`) without storing game keys in the repository, selecting the matching region key from `ClientHello` (`0x24`).
 - **NP Ticket v2.1 `TicketLogin` (`0x58`) & `OpenPSID` (`0x0A`):** Auto-provisions OpenMedius accounts (reserving IDs `10`–`12`) for both PSN and PPSSPP v2.1 tickets and binds each account to its console `OpenPSID` digest.

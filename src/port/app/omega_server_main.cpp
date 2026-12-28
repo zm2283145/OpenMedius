@@ -692,8 +692,8 @@ int usage() {
                  "               [--data-dir DIR] [--parent-pid N] [--service] [--original-port N|any]\n"
                  "               [--original-rt-key FILE] [--original-rt-elf FILE]\n"
                  "               [--sfco-port N|any|off] [--sfco-rt-elf FILE] [--sfco-rt-key FILE]\n"
-                 "               [--sfls-rt-elf FILE] [--sfls-rt-key FILE]\n"
-                 "               [--sfco-http-port N|any|off] [--sfco-https-port N|any|off]\n"
+                   "               [--sfls-rt-elf FILE] [--sfls-rt-key FILE] [--sfdm-rt-key FILE]\n"
+                   "               [--sfco-http-port N|any|off] [--sfdm-http-port N|any|off] [--sfco-https-port N|any|off]\n"
                  "               [--sfco-dme-port N|any|off] [--sfco-missions FILE] [--sfls-missions FILE]\n"
                  "               [--dns PORT] [--dns-upstream IP]\n"
                  "               [--nat-port N|any|off] [--web-admin] [--web-port N] [--web-bind IP]\n"
@@ -742,9 +742,11 @@ struct Settings {
     std::string rt_key_path, rt_elf_path;
     std::vector<std::string> sfco_rt_elf_paths, sfco_rt_key_paths;
     std::vector<std::string> sfls_rt_elf_paths, sfls_rt_key_paths;
+    std::vector<std::string> sfdm_rt_key_paths;
     std::string sfco_missions_path = "omega_sfco_missions.bin";
     std::string sfls_missions_path = "omega_sfls_missions.bin";
     int sfco_http_port = -1;   // -1: off, 0: OS-picked, >0: explicit port
+    int sfdm_http_port = -2;   // -2: auto (10070 when sfdm is enabled and sfco_http_port > 0), -1: off, 0: OS-picked
     int sfco_https_port = -2;  // -2: auto (10072 when sfco_http_port > 0 and cert loaded), -1: off, 0: OS-picked
     int sfco_dme_port = -2;    // -2: auto (10074 when original_port > 0 and SFCO keys loaded), -1: off, 0: OS-picked
     bool rt_encrypt_replies = true;
@@ -777,8 +779,10 @@ struct CommandLine {
     std::optional<std::string> rt_key, rt_elf, dns_upstream, role;
     std::vector<std::string> sfco_rt_elfs, sfco_rt_keys;
     std::vector<std::string> sfls_rt_elfs, sfls_rt_keys;
+    std::vector<std::string> sfdm_rt_keys;
     std::optional<std::string> sfco_missions, sfls_missions;
     int sfco_http_port_override = -2;   // -2: none, -1: off, 0: any, >0: port
+    int sfdm_http_port_override = -2;   // -2: none, -1: off, 0: any, >0: port
     int sfco_https_port_override = -2;  // -2: none, -1: off, 0: any, >0: port
     int sfco_dme_port_override = -2;    // -2: none, -1: off, 0: any, >0: port
     std::optional<std::string> bind, public_ip, accounts, policy, log, stats, log_format, mod_policy, social;
@@ -866,9 +870,19 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
         if (auto it = extra.find("sfls_rt_elf"); it != extra.end()) split_path_list(it->second, s.sfls_rt_elf_paths);
         if (auto it = extra.find("sfco_rt_key"); it != extra.end()) split_path_list(it->second, s.sfco_rt_key_paths);
         if (auto it = extra.find("sfls_rt_key"); it != extra.end()) split_path_list(it->second, s.sfls_rt_key_paths);
+        if (auto it = extra.find("sfdm_rt_key"); it != extra.end()) split_path_list(it->second, s.sfdm_rt_key_paths);
         take("sfco_missions_file", s.sfco_missions_path);
         take("sfls_missions_file", s.sfls_missions_path);
         if (cfg.sfco_start_port > 0) s.sfco_http_port = cfg.sfco_start_port;
+        if (auto it = extra.find("sfdm_http_port"); it != extra.end()) {
+            if (it->second == "off" || it->second == "-1") s.sfdm_http_port = -1;
+            else if (it->second == "any" || it->second == "0") s.sfdm_http_port = 0;
+            else {
+                const int p = std::atoi(it->second.c_str());
+                if (p < 1 || p > 65535) throw std::runtime_error("bad sfdm_http_port " + it->second);
+                s.sfdm_http_port = p;
+            }
+        }
         if (auto it = extra.find("sfco_https_port"); it != extra.end()) {
             s.sfco_https_port = cfg.sfco_https_port == 0 ? -1 : static_cast<int>(cfg.sfco_https_port);
         }
@@ -996,16 +1010,19 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
     parse_cli_paths(cl.sfls_rt_elfs, s.sfls_rt_elf_paths);
     parse_cli_paths(cl.sfco_rt_keys, s.sfco_rt_key_paths);
     parse_cli_paths(cl.sfls_rt_keys, s.sfls_rt_key_paths);
+    parse_cli_paths(cl.sfdm_rt_keys, s.sfdm_rt_key_paths);
     s.sfco_rt_elf_paths.insert(s.sfco_rt_elf_paths.end(), s.sfls_rt_elf_paths.begin(), s.sfls_rt_elf_paths.end());
     s.sfco_rt_key_paths.insert(s.sfco_rt_key_paths.end(), s.sfls_rt_key_paths.begin(), s.sfls_rt_key_paths.end());
     if (cl.sfco_missions) s.sfco_missions_path = *cl.sfco_missions;
     if (cl.sfls_missions) s.sfls_missions_path = *cl.sfls_missions;
     if (cl.sfco_http_port_override != -2) s.sfco_http_port = cl.sfco_http_port_override;
+    if (cl.sfdm_http_port_override != -2) s.sfdm_http_port = cl.sfdm_http_port_override;
     if (cl.sfco_https_port_override != -2) s.sfco_https_port = cl.sfco_https_port_override;
     if (cl.sfco_dme_port_override != -2) s.sfco_dme_port = cl.sfco_dme_port_override;
     if (s.role == "web") {
         s.sfco_port = -1;
         s.sfco_http_port = -1;
+        s.sfdm_http_port = -1;
         s.sfco_https_port = -1;
         s.sfco_dme_port = -1;
     }
@@ -1113,6 +1130,7 @@ std::shared_ptr<const rtcrypto::RsaKey> load_rt_key(const Settings& s, std::stri
 
 struct LoadedSfcoKeys {
     std::vector<std::shared_ptr<const rtcrypto::RsaKey>> rsa_keys;
+    std::shared_ptr<const rtcrypto::RsaKey> sfdm_key;
     std::optional<rtcrypto::SfcoCertKey> primary_tls;
 };
 
@@ -1130,15 +1148,17 @@ LoadedSfcoKeys load_sfco_rt_keys(const Settings& s, std::string* detail) {
             out.primary_tls = entry;
         }
     };
-    auto add_key = [&](rtcrypto::SfcoCertKey entry) {
+    auto add_key = [&](rtcrypto::SfcoCertKey entry) -> std::shared_ptr<const rtcrypto::RsaKey> {
         for (const auto& existing : out.rsa_keys) {
             if (existing->n == entry.key.n) {
                 maybe_promote_tls(entry);
-                return;
+                return existing;
             }
         }
-        out.rsa_keys.push_back(std::make_shared<rtcrypto::RsaKey>(entry.key));
+        auto ptr = std::make_shared<rtcrypto::RsaKey>(entry.key);
+        out.rsa_keys.push_back(ptr);
         maybe_promote_tls(entry);
+        return ptr;
     };
     for (const auto& elf_path : s.sfco_rt_elf_paths) {
         bool ok = false;
@@ -1149,7 +1169,7 @@ LoadedSfcoKeys load_sfco_rt_keys(const Settings& s, std::string* detail) {
         if (extracted.empty()) {
             throw std::runtime_error("sfco_rt_elf " + elf_path + ": no consistent 512-bit RSA key pair found");
         }
-        for (auto& entry : extracted) add_key(std::move(entry));
+        for (auto& entry : extracted) (void)add_key(std::move(entry));
     }
     for (const auto& key_path : s.sfco_rt_key_paths) {
         bool ok = false;
@@ -1161,10 +1181,24 @@ LoadedSfcoKeys load_sfco_rt_keys(const Settings& s, std::string* detail) {
         } catch (const std::exception& e) {
             throw std::runtime_error("sfco_rt_key " + key_path + ": " + e.what());
         }
-        add_key(std::move(entry));
+        (void)add_key(std::move(entry));
+    }
+    for (const auto& key_path : s.sfdm_rt_key_paths) {
+        bool ok = false;
+        const std::string text = read_file(key_path, &ok);
+        if (!ok) throw std::runtime_error("cannot read sfdm_rt_key " + key_path);
+        rtcrypto::SfcoCertKey entry;
+        try {
+            entry = rtcrypto::parse_sfco_cert_key(text);
+        } catch (const std::exception& e) {
+            throw std::runtime_error("sfdm_rt_key " + key_path + ": " + e.what());
+        }
+        auto added = add_key(std::move(entry));
+        if (!out.sfdm_key) out.sfdm_key = std::move(added);
     }
     if (detail && !out.rsa_keys.empty()) {
         *detail = std::to_string(out.rsa_keys.size()) + " verified 512-bit key pair(s)" +
+                  (out.sfdm_key ? ", Dark Mirror key ready" : "") +
                   (out.primary_tls ? ", SSL 3.0 certificate ready" : "");
     }
     return out;
@@ -1238,6 +1272,24 @@ DnsSetup make_dns(const Settings& s) {
         if (!sfco_dns_enabled) d.rules.add("blob160.scea.com", own);
         d.summary += ", Logan's Shadow (scea/scee) -> " + own_text;
     }
+    bool sfdm_dns_enabled = false;
+    for (const auto& gm : s.cfg.game_modules) {
+        if (gm.id == "sfdm" && gm.status != "disabled" && gm.pool_mode == "local") {
+            sfdm_dns_enabled = true;
+            break;
+        }
+    }
+    if (sfdm_dns_enabled) {
+        d.rules.add("syphonfilterdm-prod.pdonline.scea.com", own);
+        d.rules.add("syphonfilterdm-prod.svo.pdonline.scea.com", own);
+        d.rules.add("syphonfilterdm-prod.pdonline.scee.com", own);
+        d.rules.add("syphonfilterdm-prod.svo.pdonline.scee.com", own);
+        d.rules.add("darkmirror.psp.online.scea.com", own);
+        d.rules.add("darkmirror.psp.online.scee.com", own);
+        d.rules.add("darkmirrorpsp.online.scee.com", own);
+        d.rules.add("blob114.scea.com", own);
+        d.summary += ", Dark Mirror (scea/scee) -> " + own_text;
+    }
     std::stringstream names(s.dns_names);
     for (std::string item; std::getline(names, item, ',');) {
         item.erase(0, item.find_first_not_of(" \t"));
@@ -1291,7 +1343,7 @@ int run_sfco_prelogin(int argc, char** argv) try {
         if (flag == "--original-rt-key" && !value.empty()) settings.rt_key_path = value;
         else if ((flag == "--sfco-rt-elf" || flag == "--sfls-rt-elf") && !value.empty())
             settings.sfco_rt_elf_paths.emplace_back(value);
-        else if ((flag == "--sfco-rt-key" || flag == "--sfls-rt-key") && !value.empty())
+        else if ((flag == "--sfco-rt-key" || flag == "--sfls-rt-key" || flag == "--sfdm-rt-key") && !value.empty())
             settings.sfco_rt_key_paths.emplace_back(value);
         else if (flag == "--run-seconds") {
             auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), seconds);
@@ -1692,6 +1744,11 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             if (v.empty()) return usage();
             cl.sfls_rt_keys.push_back(v);
         }
+        else if (a == "--sfdm-rt-key") {
+            const std::string v = next();
+            if (v.empty()) return usage();
+            cl.sfdm_rt_keys.push_back(v);
+        }
         else if (a == "--sfco-missions") {
             const std::string v = next();
             if (v.empty()) return usage();
@@ -1702,7 +1759,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             if (v.empty()) return usage();
             cl.sfls_missions = v;
         }
-        else if (a == "--sfco-http-port" || a == "--sfco-https-port" || a == "--sfco-dme-port") {
+        else if (a == "--sfco-http-port" || a == "--sfdm-http-port" || a == "--sfco-https-port" ||
+                 a == "--sfco-dme-port") {
             const std::string v = next();
             if (v.empty()) return usage();
             int parsed = -2;
@@ -1715,6 +1773,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 parsed = static_cast<int>(p);
             }
             if (a == "--sfco-http-port") cl.sfco_http_port_override = parsed;
+            else if (a == "--sfdm-http-port") cl.sfdm_http_port_override = parsed;
             else if (a == "--sfco-https-port") cl.sfco_https_port_override = parsed;
             else cl.sfco_dme_port_override = parsed;
         }
@@ -1827,7 +1886,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 report("original_rt_key", false, e.what());
             }
         }
-        if (!s.sfco_rt_elf_paths.empty() || !s.sfco_rt_key_paths.empty()) {
+        if (!s.sfco_rt_elf_paths.empty() || !s.sfco_rt_key_paths.empty() || !s.sfdm_rt_key_paths.empty()) {
             try {
                 std::string sfco_detail;
                 (void)load_sfco_rt_keys(s, &sfco_detail);
@@ -2027,7 +2086,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         std::string detail;
         rt_key = load_rt_key(s, &detail);
         if (rt_key) log("original clients: RT security key " + detail);
-        if (!s.sfco_rt_elf_paths.empty() || !s.sfco_rt_key_paths.empty()) {
+        if (!s.sfco_rt_elf_paths.empty() || !s.sfco_rt_key_paths.empty() || !s.sfdm_rt_key_paths.empty()) {
             std::string sfco_detail;
             sfco_rt = load_sfco_rt_keys(s, &sfco_detail);
             if (!sfco_detail.empty()) log("Combat Ops RT security: " + sfco_detail);
@@ -2139,8 +2198,26 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             }
         }
         std::optional<SfcoSvoServer> sfco_svo;
-        if (s.sfco_http_port >= 0 && s.role != "web") {
-            const auto want_http = static_cast<std::uint16_t>(s.sfco_http_port);
+        const bool want_any_svo = (s.sfco_http_port >= 0 || s.sfdm_http_port >= 0);
+        if (want_any_svo && s.role != "web") {
+            const auto want_http =
+                s.sfco_http_port >= 0 ? static_cast<std::uint16_t>(s.sfco_http_port)
+                                      : static_cast<std::uint16_t>(s.sfdm_http_port);
+            std::uint16_t want_sfdm_http = 0;
+            if (s.sfdm_http_port > 0) {
+                want_sfdm_http = static_cast<std::uint16_t>(s.sfdm_http_port);
+            } else if (s.sfdm_http_port == 0 && s.sfco_http_port >= 0) {
+                TcpServer probe_dm;
+                std::string ign;
+                if (probe_dm.listen(*bind_ip, 0, &ign)) want_sfdm_http = probe_dm.port();
+            } else if (s.sfdm_http_port == -2 && want_http > 0) {
+                const bool sfdm_enabled = std::any_of(cfg.game_modules.begin(), cfg.game_modules.end(),
+                                                      [](const auto& gm) {
+                                                          return gm.id == "sfdm" && gm.status != "disabled" &&
+                                                                 gm.pool_mode == "local";
+                                                      });
+                if (sfdm_enabled) want_sfdm_http = 10070;
+            }
             std::uint16_t want_https = 0;
             if (sfco_rt.primary_tls && s.sfco_https_port != -1) {
                 if (s.sfco_https_port > 0) want_https = static_cast<std::uint16_t>(s.sfco_https_port);
@@ -2155,22 +2232,29 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             }
             sfco_svo.emplace(cfg.public_ip, *bind_ip, want_http, want_https, sfco_rt.primary_tls,
                              std::filesystem::path{}, log);
+            if (want_sfdm_http > 0) sfco_svo->set_sfdm_http_port(want_sfdm_http);
             std::string svo_err;
             if (sfco_svo->start(&svo_err)) {
                 cfg.sfco_start_port = sfco_svo->http_port();
+                cfg.sfdm_start_port = sfco_svo->sfdm_http_port();
                 cfg.sfco_https_port = sfco_svo->https_port();
                 log("Combat Ops SVO: HTTP " + first_bind + ":" + std::to_string(cfg.sfco_start_port) +
+                    (cfg.sfdm_start_port && cfg.sfdm_start_port != cfg.sfco_start_port
+                         ? (" + Dark Mirror SVO :" + std::to_string(cfg.sfdm_start_port))
+                         : "") +
                     (cfg.sfco_https_port
                          ? (" + SSL 3.0 HTTPS :" + std::to_string(cfg.sfco_https_port))
                          : " (SVO_STATE fallback mode)"));
             } else {
                 sfco_svo.reset();
                 cfg.sfco_start_port = 0;
+                cfg.sfdm_start_port = 0;
                 cfg.sfco_https_port = 0;
                 log("Combat Ops SVO listener failed: " + svo_err);
             }
         } else {
             cfg.sfco_start_port = 0;
+            cfg.sfdm_start_port = 0;
             cfg.sfco_https_port = 0;
         }
         std::optional<SfcoDmeServer> sfco_dme;
@@ -2508,6 +2592,9 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             server.sfls_missions().set_file(s.sfls_missions_path);
             server.sfls_missions().load();
         }
+        if (!s.stats_path.empty()) {
+            server.set_psp_stats_file(s.stats_path);
+        }
         if (sfco_svo) {
             sfco_svo->attach(&server);
             if (s.postgres_shared) {
@@ -2633,7 +2720,9 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                     return;
                 }
                 if (out.connected && it->second.combat_ops()) {
-                    if (const auto* active_key = it->second.active_rsa_key()) {
+                    if (games::is_sfdm(out.app_id) && sfco_rt.sfdm_key) {
+                        server.set_conn_sfco_rsa_public_key(rt_id | kOriginalConn, sfco_rt.sfdm_key->n);
+                    } else if (const auto* active_key = it->second.active_rsa_key()) {
                         server.set_conn_sfco_rsa_public_key(rt_id | kOriginalConn, active_key->n);
                     }
                 }

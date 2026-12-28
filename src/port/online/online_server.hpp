@@ -69,6 +69,7 @@ struct ServerConfig {
     std::uint16_t original_port = 0;
     std::uint16_t sfco_port = 0;        // Dedicated Combat Ops SCE-RT TCP port (0: fall back to original_port).
     std::uint16_t sfco_start_port = 0;  // Combat Ops SVO HTTP listener port (0: disabled).
+    std::uint16_t sfdm_start_port = 0;  // Dark Mirror SVO HTTP listener port (0: shares sfco_start_port or disabled).
     std::uint16_t sfco_https_port = 0;  // Combat Ops SVO SSL 3.0 HTTPS listener port (0: disabled).
     std::uint16_t sfco_dme_port = 0;    // Combat Ops DME TCP relay port (0: lobby-only).
     std::uint16_t sfco_dme_udp_base = 50100;
@@ -688,7 +689,11 @@ public:
                                           std::optional<std::array<std::uint8_t, 16>> open_psid,
                                           std::uint32_t peer_ip, std::uint32_t* account_id_out = nullptr,
                                           std::string* name_out = nullptr);
-    // Validates a classic Medius username/password pair for Logan's Shadow SVO loginEncryptedURI.
+    // Validates a classic Medius username/password pair for PSP Syphon Filter SVO loginEncryptedURI.
+    std::int32_t authenticate_psp_credentials(std::string_view game_id, std::string_view username,
+                                              std::string_view password, std::uint32_t peer_ip,
+                                              std::uint32_t* account_id_out = nullptr,
+                                              std::string* name_out = nullptr);
     std::int32_t authenticate_sfls_credentials(std::string_view username, std::string_view password,
                                                std::uint32_t peer_ip, std::uint32_t* account_id_out = nullptr,
                                                std::string* name_out = nullptr);
@@ -768,6 +773,7 @@ public:
     const SfcoMissionStore& sfco_missions_view() const { return sfco_missions_; }
     SfcoMissionStore& sfls_missions() { return sfls_missions_; }
     const SfcoMissionStore& sfls_missions_view() const { return sfls_missions_; }
+    void set_psp_stats_file(std::filesystem::path p) { psp_stats_file_ = std::move(p); }
     std::string account_game_scope(std::string_view game_id) const;
     std::string active_psp_game_for_account(std::uint32_t account_id) const;
     std::string active_psp_game_for_ip(std::uint32_t peer_ip) const;
@@ -1305,6 +1311,7 @@ private:
     SocialStore social_;
     SfcoMissionStore sfco_missions_;
     SfcoMissionStore sfls_missions_;
+    std::filesystem::path psp_stats_file_;
     struct SfcoCloudFile {
         std::uint32_t file_id = 0;
         std::uint32_t owner_id = 0;

@@ -2378,7 +2378,7 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
     }
     w.end_array();
     w.key("psp_leaderboards").begin_object();
-    for (std::string_view pgid : {std::string_view("sfco"), std::string_view("sfls")}) {
+    for (std::string_view pgid : {std::string_view("sfdm"), std::string_view("sfco"), std::string_view("sfls")}) {
         if (!games.empty() && !games.contains(std::string(pgid))) continue;
         w.key(pgid).begin_object().key("players").begin_array();
         for (const auto& p : srv.psp_player_leaderboard(pgid, 10)) {
