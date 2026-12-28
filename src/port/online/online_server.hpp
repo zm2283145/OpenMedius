@@ -756,6 +756,12 @@ public:
     const SocialStore& social_view() const { return social_; }
     SfcoMissionStore& sfco_missions() { return sfco_missions_; }
     const SfcoMissionStore& sfco_missions_view() const { return sfco_missions_; }
+    struct SfcoLiveSummary {
+        std::int32_t players_online = 0;
+        std::int32_t players_in_game = 0;
+        std::int32_t active_games = 0;
+    };
+    SfcoLiveSummary sfco_live_summary() const;
     ChatFilter& chat_filter() { return chat_filter_; }
 
     // Checkpoint 132on2g: the graceful stop. The admin `shutdown [seconds|now|cancel] [reason]` / `restart [seconds]
@@ -1139,6 +1145,8 @@ private:
     std::map<std::uint32_t, std::int32_t> account_location_;
     std::map<std::uint32_t, LobbyWorldFilter> account_lobby_filter_;
     std::map<std::uint32_t, std::string> account_hw_os_;
+    std::map<std::uint32_t, std::vector<std::uint8_t>> account_sfco_profile_;
+    std::map<std::uint32_t, std::array<std::uint8_t, 64>> account_sfco_rsa_public_key_;
     std::map<std::uint32_t, std::uint32_t> account_sfos_fixes_mask_;
     std::map<std::uint32_t, std::uint32_t> account_sfos_caves_mask_;
     std::uint32_t next_channel_ = 1;

@@ -90,11 +90,12 @@ private:
 };
 
 struct SfcoHttpRequest {
-    std::string method;
-    std::string path;
-    std::string query;
-    std::string cookie;
-    std::vector<std::uint8_t> body;
+    std::string method{};
+    std::string path{};
+    std::string query{};
+    std::string cookie{};
+    std::vector<std::uint8_t> body{};
+    std::string host{};
 };
 
 class SfcoHttpReader {
@@ -166,7 +167,9 @@ private:
     void log(const std::string& line) const {
         if (log_) log_(line);
     }
-    std::string build_start_svml() const;
+    std::string effective_host(const SfcoHttpRequest& req) const;
+    std::string build_start_svml(std::string_view host) const;
+    std::string build_home_svml(std::string_view host, bool missions_tab) const;
 
     std::string public_ip_;
     std::uint32_t bind_ip_ = 0;

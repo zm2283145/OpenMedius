@@ -167,6 +167,7 @@ constexpr std::uint16_t UniverseResponse = kClass4ExtBase + 0x11;
 constexpr std::uint16_t UniversePage = kClass4ExtBase + 0x1e;
 constexpr std::uint16_t SessionBegin = kClass4ExtBase + 0x27;
 constexpr std::uint16_t CreateGame = kClass4ExtBase + 0x2f;
+constexpr std::uint16_t CreateGameResponse = 0x1e;
 constexpr std::uint16_t WorldReport = kClass4ExtBase + 0x30;
 constexpr std::uint16_t SetGameListFilter = kClass4ExtBase + 0x33;
 constexpr std::uint16_t SetGameListFilterResponse = kClass4ExtBase + 0x34;

@@ -3494,7 +3494,7 @@ void test_combat_ops_games() {
         put_i32(create, 0xe0, 4);
         const auto make = [&](std::uint32_t id, const auto& body) {
             h.send(id, 0x42f, body);
-            return h.take_one(id, 0x22).body;
+            return h.take_one(id, mid::sfco::CreateGameResponse).body;
         };
         auto* module = h.server.find_game_module_mutable("sfco");
         module->status = "maintenance";
@@ -3508,7 +3508,11 @@ void test_combat_ops_games() {
         const auto made = make(1, create);
         const auto world = get_i32(made, 0x1c);
         require(made.size() == 0x20 && get_i32(made, 0x18) == 0 && world > 0 && get_str(made, 0, 21) == "create",
-                "SFCO create returns a world");
+                "SFCO create returns a world via 1:0x1E");
+        // Verify idempotent CreateGame retry and >31 char GameName support:
+        const auto retry_made = make(1, create);
+        require(get_i32(retry_made, 0x18) == 0 && get_i32(retry_made, 0x1c) == world,
+                "idempotent CreateGame retry returns existing world");
         const auto list = [&](std::uint32_t id) {
             h.send(id, 0x437, page);
             return h.take_one(id, 0x438).body;
@@ -3546,8 +3550,9 @@ void test_combat_ops_games() {
         text[0x2f] = 'i';
         h.send(4, 0x475, text);
         const auto clean = h.take_one(4, 0x476).body;
-        require(get_i32(clean, 0x15) == 0 && get_i32(clean, 0x19) == 2 && get_str(clean, 0x1d, 2) == "hi",
-                "variable-length filter response");
+        require(get_i32(clean, 0x15) == 0 && get_i32(clean, 0x19) == 3 && get_str(clean, 0x1d, 3) == "hi" &&
+                    clean.back() == 0,
+                "variable-length NUL-terminated filter response");
         auto chat = original_request(0x32 + 2, "chat", remote);
         put_i32(chat, 0x26, 1);
         put_i32(chat, 0x2a, h.accounts.find("Agent1")->id);
@@ -3558,13 +3563,35 @@ void test_combat_ops_games() {
         put_i32(chat, 0x2e, 2);
         h.send(4, 0x473, chat);
         const auto whisper = h.take_one(1, 0x474).body;
-        require(get_str(whisper, 0xc, 32) == "Agent4" && get_str(whisper, 0x30, 2) == "hi" &&
-                    h.take(2, 0x474).empty(), "cross-region whisper reaches only the target");
+        require(get_i32(whisper, 0x00) == static_cast<int>(h.now) &&
+                    get_i32(whisper, 0x04) == static_cast<int>(h.accounts.find("Agent4")->id) &&
+                    get_i32(whisper, 0x08) == 1 && get_str(whisper, 0xc, 32) == "Agent4" &&
+                    get_i32(whisper, 0x2c) == 3 && get_str(whisper, 0x30, 3) == "hi" && whisper.back() == 0 &&
+                    h.take(2, 0x474).empty(),
+                "cross-region whisper reaches only the target with TimeStamp@+0x00 and MessageType@+0x08");
         put_i32(chat, 0x26, 0);
-        put_i32(chat, 0x2a, 0);
+        put_i32(chat, 0x2a, 999);  // real PSP/Vita sends channel world ID as TargetID on Broadcast
         h.send(4, 0x473, chat);
         require(h.take(1, 0x474).size() == 1 && h.take(2, 0x474).size() == 1 && h.take(3, 0x474).size() == 1 &&
-                    h.take(4, 0x474).empty() && h.take(5, 0x474).empty(), "chat stays within the shared lobby");
+                    h.take(4, 0x474).empty() && h.take(5, 0x474).empty(),
+                "broadcast chat accepts non-zero channel TargetID and stays within the shared lobby");
+        // Also test BinaryMessage (4:0x5B -> 4:0x5C) with non-zero channel TargetID:
+        auto binm = original_request(0x32 + 4, "binm", remote);
+        put_i32(binm, 0x26, 0);
+        put_i32(binm, 0x2a, 999);
+        put_i32(binm, 0x2e, 4);
+        binm[0x32] = 0xDE;
+        binm[0x33] = 0xAD;
+        binm[0x34] = 0xBE;
+        binm[0x35] = 0xEF;
+        h.send(4, mid::sfco::BinaryMessage, binm);
+        const auto bin_rx = h.take_one(1, mid::sfco::BinaryMessageReceived).body;
+        require(bin_rx.size() == 0x21 + 4 && get_str(bin_rx, 0, 21) == "binm" && get_i32(bin_rx, 0x15) == 0 &&
+                    get_i32(bin_rx, 0x19) == static_cast<int>(h.accounts.find("Agent4")->id) &&
+                    get_i32(bin_rx, 0x1d) == 4 && bin_rx[0x21] == 0xDE && bin_rx[0x24] == 0xEF,
+                "BinaryMessage (4:0x5B -> 4:0x5C) broadcasts with non-zero TargetID");
+        h.take(2, mid::sfco::BinaryMessageReceived);
+        h.take(3, mid::sfco::BinaryMessageReceived);
         h.send(4, 0x41f, page);
         const auto channel = h.take_one(4, 0xed).body;
         auto roster = original_request(0x2c, "players", remote);
@@ -6138,14 +6165,33 @@ void test_combat_ops_vita_signin_svo_and_dme() {
     srv.on_connect(103, 0x0a010150u, ClientKind::Original);
     srv.set_conn_sfco_rsa_public_key(103, key_us.n);
     require(srv.accept_original_client(103, 21064, "RT 1.13, software id 21064", skey), "MLS resume succeeds");
+    // Upload 256B sfco_profile BEFORE JoinChannel, then disconnect & reconnect via resumable_ (without resending RSA
+    // key or AccountUpdateStats) to verify both sfco_profile and sfco_rsa_public_key survive JoinChannel reconnect!
+    auto pre_prof = original_request(msize::AccountUpdateStats, "prof", skey);
+    pre_prof[0x26] = 0x77;
+    pre_prof.back() = 0x99;
+    srv.on_frame(103, Frame{mid::AccountUpdateStats, pre_prof});
+    require(inbox[103].back().type == mid::AccountUpdateStatsResponse &&
+                get_i32(inbox[103].back().body, 0x18) == 0,
+            "pre-JoinChannel AccountUpdateStats accepted");
     srv.on_frame(103, Frame{mid::sfco::QueryA, original_request(0x2c, "qa", skey)});
     require(inbox[103].back().type == mid::sfco::QueryAResponse && inbox[103].back().body.size() == 0x20 &&
-                get_i32(inbox[103].back().body, 0x18) == 0,
-            "QueryA (1/9B -> 1/9C) answered");
+                get_i32(inbox[103].back().body, 0x18) == 0 && get_i32(inbox[103].back().body, 0x1c) == 0,
+            "QueryA (1/9B -> 1/9C) returns 0 active games and StatusCode 0 at +0x1C");
     srv.on_frame(103, Frame{mid::sfco::QueryB, original_request(0x2c, "qb", skey)});
     require(inbox[103].back().type == mid::sfco::QueryBResponse && inbox[103].back().body.size() == 0x24 &&
-                get_i32(inbox[103].back().body, 0x18) == 0,
-            "QueryB (1/A1 -> 1/A2) answered");
+                get_i32(inbox[103].back().body, 0x18) == 1 && get_i32(inbox[103].back().body, 0x1c) == 0 &&
+                get_i32(inbox[103].back().body, 0x20) == 0,
+            "QueryB (1/A1 -> 1/A2) returns TotalOnline=1, TotalInGame=0, StatusCode=0 at +0x20");
+    // Verify QueryA/QueryB denial writes error code at +0x1C / +0x20, not +0x18:
+    srv.on_frame(103, Frame{mid::sfco::QueryA, original_request(0x2c, "qabad", "wrongkey")});
+    require(get_i32(inbox[103].back().body, 0x18) == 0 &&
+                get_i32(inbox[103].back().body, 0x1c) == status::RequestDenied,
+            "QueryA denial writes error at +0x1C");
+    srv.on_frame(103, Frame{mid::sfco::QueryB, original_request(0x2c, "qbbad", "wrongkey")});
+    require(get_i32(inbox[103].back().body, 0x18) == 0 && get_i32(inbox[103].back().body, 0x1c) == 0 &&
+                get_i32(inbox[103].back().body, 0x20) == status::RequestDenied,
+            "QueryB denial writes error at +0x20");
     auto ch_page = original_request(0x1a, "ch", "");
     put_i32(ch_page, 0x16, 0x000a0001);
     srv.on_frame(103, Frame{mid::ChannelListExtraInfo, ch_page});
@@ -6155,42 +6201,66 @@ void test_combat_ops_vita_signin_svo_and_dme() {
     srv.on_frame(103, Frame{mid::JoinChannel, jch});
     require(get_i32(inbox[103].back().body, 0x18) == 0 && get_i32(inbox[103].back().body, 0x34) == 10071,
             "joined Combat Ops channel with dedicated sfco_port 10071");
+    // Simulate client closing initial MLS socket (103) and reconnecting on channel MLS socket (104) via resumable_:
+    srv.on_disconnect(101);
+    srv.on_disconnect(103);
+    srv.on_connect(104, 0x0a010150u, ClientKind::Original);
+    // Deliberately omit set_conn_sfco_rsa_public_key(104, ...) to prove account_sfco_rsa_public_key_ restores it!
+    require(srv.accept_original_client(104, 21064, "RT 1.13, software id 21064", skey),
+            "channel MLS reconnect via resumable_ succeeds");
+    auto pinfo_chk = original_request(0x2c, "pi", skey);
+    put_i32(pinfo_chk, 0x28, 13);
+    srv.on_frame(104, Frame{mid::PlayerInfo, pinfo_chk});
+    require(inbox[104].back().type == mid::PlayerInfoResponse &&
+                inbox[104].back().body[0x48] == 0x77 && inbox[104].back().body.back() == 0x99,
+            "sfco_profile preserved across JoinChannel resumable_ reconnect");
 
     auto flt = original_request(0x28, "flt", "");
     put_i32(flt, 0x18, 10);
     put_i32(flt, 0x1c, -1);
     put_i32(flt, 0x20, 2);
     put_i32(flt, 0x24, 77);
-    srv.on_frame(103, Frame{mid::sfco::SetGameListFilter, flt});
-    require(inbox[103].back().type == mid::sfco::SetGameListFilterResponse &&
-                get_i32(inbox[103].back().body, 0x18) == 0 && get_i32(inbox[103].back().body, 0x1c) == 1,
+    srv.on_frame(104, Frame{mid::sfco::SetGameListFilter, flt});
+    require(inbox[104].back().type == mid::sfco::SetGameListFilterResponse &&
+                get_i32(inbox[104].back().body, 0x18) == 0 && get_i32(inbox[104].back().body, 0x1c) == 1,
             "SetGameListFilter (4/33 -> 4/34) accepted");
-    srv.on_frame(103, Frame{mid::ClearGameListFilter, original_request(0x2c, "cflt", skey)});
-    require(inbox[103].back().type == mid::ClearGameListFilterResponse &&
-                get_i32(inbox[103].back().body, 0x18) == 0,
+    srv.on_frame(104, Frame{mid::ClearGameListFilter, original_request(0x2c, "cflt", skey)});
+    require(inbox[104].back().type == mid::ClearGameListFilterResponse &&
+                get_i32(inbox[104].back().body, 0x18) == 0,
             "ClearGameListFilter (1/50 -> 1/51) clears filter");
 
     auto cg = original_request(0xe8, "cg", skey);
     put_i32(cg, 0x28, 21064);
     put_i32(cg, 0x2c, 1);
     put_i32(cg, 0x30, 4);
-    put_str(cg, 0x38, 64, "VitaAgent_US_1_1");
+    put_str(cg, 0x38, 64, "VitaAgent_US_LongGameName_1234567890_63chars");
     put_i32(cg, 0xb8, -1);
     put_i32(cg, 0xe0, 4);
-    srv.on_frame(103, Frame{mid::sfco::CreateGame, cg});
-    const std::int32_t dme_world = get_i32(inbox[103].back().body, 0x1c);
+    srv.on_frame(104, Frame{mid::sfco::CreateGame, cg});
+    require(inbox[104].back().type == mid::sfco::CreateGameResponse && inbox[104].back().body.size() == 0x20 &&
+                get_i32(inbox[104].back().body, 0x18) == 0,
+            "CreateGame replies with 1:0x1E (30) and allows >31 char GameName");
+    const std::int32_t dme_world = get_i32(inbox[104].back().body, 0x1c);
     require(dme_world > 0, "CreateGame created world");
+    // Verify QueryA and QueryB now report 1 active game and 1 online / 1 in-game player!
+    srv.on_frame(104, Frame{mid::sfco::QueryA, original_request(0x2c, "qa2", skey)});
+    require(get_i32(inbox[104].back().body, 0x18) == 1 && get_i32(inbox[104].back().body, 0x1c) == 0,
+            "QueryA reports 1 active game");
+    srv.on_frame(104, Frame{mid::sfco::QueryB, original_request(0x2c, "qb2", skey)});
+    require(get_i32(inbox[104].back().body, 0x18) == 1 && get_i32(inbox[104].back().body, 0x1c) == 1 &&
+                get_i32(inbox[104].back().body, 0x20) == 0,
+            "QueryB reports TotalOnline=1 and TotalInGame=1");
     auto jg = request::join_game(skey, static_cast<std::uint32_t>(dme_world), "");
     put_i32(jg, 0x50, 4);
-    srv.on_frame(103, Frame{mid::JoinGameRequest, jg});
-    const auto& jgr = inbox[103].back().body;
+    srv.on_frame(104, Frame{mid::JoinGameRequest, jg});
+    const auto& jgr = inbox[104].back().body;
     rtcrypto::Block dme_mod{};
     std::copy_n(jgr.begin() + 0x58, 64, dme_mod.begin());
     require(jgr.size() == 0xbc && get_i32(jgr, 0x18) == 0 && get_i32(jgr, 0x1c) == 4 &&
                 get_i32(jgr, 0x20) == 3 && get_i32(jgr, 0x24) == kNetAddressTypeExternal &&
                 get_str(jgr, 0x28, 16) == "10.1.1.146" && get_i32(jgr, 0x38) == 10074 &&
                 get_i32(jgr, 0x54) == dme_world && dme_mod == key_us.n && get_str(jgr, 0x98, 17) == skey,
-            "JoinGameResponse populates ClientServerTCPAuxUDP DME connect block");
+            "JoinGameResponse populates ClientServerTCPAuxUDP DME connect block with preserved RSA key");
 
     // 3. RFC 6101 SSL 3.0 (RC4-128-MD5) handshake + SVO TicketLoginURI + custom mission upload/download lifecycle.
     {
@@ -6475,20 +6545,49 @@ void test_combat_ops_vita_signin_svo_and_dme() {
         std::vector<std::uint8_t> app_frag(app_wire.begin() + 5, app_wire.begin() + 5 + static_cast<std::ptrdiff_t>(app_rlen));
         s_read.run(app_frag);
         const std::string dec_http(app_frag.begin(), app_frag.end() - 16);
-        require(dec_http.rfind("HTTP/1.0 200 OK\r\nContent-Type: text/xml\r\n", 0) == 0 &&
+        require(dec_http.rfind("HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n", 0) == 0 &&
+                    dec_http.find("Cache-Control: no-cache\r\n") != std::string::npos &&
+                    dec_http.find("Connection: close\r\n") != std::string::npos &&
                     dec_http.find("<id>20600</id>") != std::string::npos,
-                "client RC4 stream decrypts SSL 3.0 HTTP/1.0 response");
+                "client RC4 stream decrypts SSL 3.0 HTTP/1.1 response with Cache-Control: no-cache");
 
-        // Verify start page + custom mission upload/download over SfcoSvoServer.
-        SfcoHttpRequest get_start{"GET", "/SPYWARSGPS_SVML/", "", "", {}};
-        const auto start_rep = svo.handle_request(get_start, 0x7f000001u, false);
+        // Verify start page Host header honor, Globe /SPYWARSGPS_SVML/home portal, XML prolog, and -9999 unvoted sentinel.
+        SfcoHttpReader host_reader;
+        const std::string raw_start_http =
+            "GET /SPYWARSGPS_SVML/ HTTP/1.1\r\nHost: combatops.psp.online.scea.com:10070\r\n\r\n";
+        require(host_reader.feed(std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(raw_start_http.data()), raw_start_http.size())) ==
+                    SfcoHttpReader::State::Complete &&
+                    host_reader.request().host == "combatops.psp.online.scea.com",
+                "SfcoHttpReader captures and strips port from Host header");
+        const auto start_rep = svo.handle_request(host_reader.request(), 0x7f000001u, false);
         const std::string start_body(start_rep.body.begin(), start_rep.body.end());
         require(start_rep.content_type == "text/svml" &&
                     start_body.find("<BROWSER_INIT name=\"init\"/>") != std::string::npos &&
                     start_body.find("<LOBBY_PLUGIN name=\"notify\" type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"true\"/>") !=
                         std::string::npos &&
-                    start_body.find("MissionListGetURI") != std::string::npos,
-                "SVML start page includes BROWSER_INIT, SVO_STATE fallback, and all Mission*URIs");
+                    start_body.find("http://combatops.psp.online.scea.com:10070/SPYWARSGPS_SVML/MissionListGet") !=
+                        std::string::npos,
+                "SVML start page honors Host header and includes BROWSER_INIT, SVO_STATE, and Mission*URIs");
+
+        const auto home_rep = svo.handle_request(
+            {"GET", "/SPYWARSGPS_SVML/home", "", "", {}, "combatops.psp.online.scea.com"}, 0x7f000001u, false);
+        const std::string home_body(home_rep.body.begin(), home_rep.body.end());
+        require(home_rep.status == 200 && home_rep.content_type == "text/svml" &&
+                    home_body.find("OPENMEDIUS // COMBAT OPS PORTAL") != std::string::npos &&
+                    home_body.find("Online: 1  In Game: 1  Matches: 1") != std::string::npos &&
+                    home_body.find("Memory Stick") != std::string::npos &&
+                    home_body.find("href=\"http://combatops.psp.online.scea.com:10070/SPYWARSGPS_SVML/home/missions\"") !=
+                        std::string::npos,
+                "Globe /SPYWARSGPS_SVML/home SVML portal renders live counts, Memory Stick tip, and navigation");
+
+        const auto vote_rep = svo.handle_request(
+            {"GET", "/SPYWARSGPS_SVML/MissionVoteGet", "TransactionID=9&AccountID=13&MissionID=1", "", {}},
+            0x7f000001u, false);
+        const std::string vote_xml(vote_rep.body.begin(), vote_rep.body.end());
+        require(vote_xml.rfind("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", 0) == 0 &&
+                    vote_xml.find("<Rating>-9999</Rating>") != std::string::npos,
+                "MissionVoteGet includes XML prolog and returns -9999 when unvoted");
     }
 
     // 4. Loopback SfcoDmeServer TCP + Aux UDP match relay between US (21064) and EU (21074) players.

@@ -2095,6 +2095,11 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         c.in_channel = true;
         account_channel_.erase(c.account_id);
         c.sfco_profile.clear();
+        account_sfco_profile_.erase(c.account_id);
+        if (std::any_of(c.sfco_rsa_public_key.begin(), c.sfco_rsa_public_key.end(),
+                        [](std::uint8_t v) { return v != 0; })) {
+            account_sfco_rsa_public_key_[c.account_id] = c.sfco_rsa_public_key;
+        }
         account_hw_os_.erase(c.account_id);
         c.hello.os.clear();
         c.hw_probed = false;
@@ -2127,14 +2132,31 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
     }
     case mid::sfco::QueryA: {
         if (b.size() != 0x2c) break;
-        if (!valid_key() || !c.account_id) return deny(mid::sfco::QueryAResponse, 0x20);
-        send(c.id, mid::sfco::QueryAResponse, response(b, 0x20));
+        auto r = response(b, 0x20);
+        if (!valid_key() || !c.account_id) {
+            put_i32(r, 0x1c, status::RequestDenied);
+            send(c.id, mid::sfco::QueryAResponse, r);
+            return;
+        }
+        const auto live = sfco_live_summary();
+        put_i32(r, 0x18, live.active_games);
+        put_i32(r, 0x1c, status::Success);
+        send(c.id, mid::sfco::QueryAResponse, r);
         return;
     }
     case mid::sfco::QueryB: {
         if (b.size() != 0x2c) break;
-        if (!valid_key() || !c.account_id) return deny(mid::sfco::QueryBResponse, 0x24);
-        send(c.id, mid::sfco::QueryBResponse, response(b, 0x24));
+        auto r = response(b, 0x24);
+        if (!valid_key() || !c.account_id) {
+            put_i32(r, 0x20, status::RequestDenied);
+            send(c.id, mid::sfco::QueryBResponse, r);
+            return;
+        }
+        const auto live = sfco_live_summary();
+        put_i32(r, 0x18, live.players_online);
+        put_i32(r, 0x1c, live.players_in_game);
+        put_i32(r, 0x20, status::Success);
+        send(c.id, mid::sfco::QueryBResponse, r);
         return;
     }
     case mid::AccountGetID:
@@ -2221,6 +2243,7 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         send_psp_hardware_probe(c);
         // The PSP profile is opaque, not an Omega Strain score record.
         c.sfco_profile.assign(b.begin() + 0x26, b.end());
+        account_sfco_profile_[c.account_id] = c.sfco_profile;
         send(c.id, mid::AccountUpdateStatsResponse, response(b, msize::AccountUpdateStatsResponse));
         return;
     }
@@ -2236,9 +2259,14 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             put_i32(r, 0x3c, player->app_id ? player->app_id : c.app_id);
             put_i32(r, 0x40, player->world_id ? 3 : (channel_of(*player) ? 2 : 1));
             put_i32(r, 0x44, 1);
-            if (!player->sfco_profile.empty()) {
-                const std::size_t n = std::min<std::size_t>(player->sfco_profile.size(), r.size() - 0x48);
-                std::copy_n(player->sfco_profile.begin(), n, r.begin() + 0x48);
+            const std::vector<std::uint8_t>* prof = &player->sfco_profile;
+            if (prof->empty()) {
+                if (const auto pit = account_sfco_profile_.find(target_id); pit != account_sfco_profile_.end())
+                    prof = &pit->second;
+            }
+            if (!prof->empty()) {
+                const std::size_t n = std::min<std::size_t>(prof->size(), r.size() - 0x48);
+                std::copy_n(prof->begin(), n, r.begin() + 0x48);
             }
         } else if (const Account* acc = accounts_.find(target_id)) {
             put_i32(r, kStatusOffset, status::Success);
@@ -2246,45 +2274,87 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             put_i32(r, 0x3c, c.app_id);
             put_i32(r, 0x40, 0);
             put_i32(r, 0x44, 1);
+            if (const auto pit = account_sfco_profile_.find(target_id); pit != account_sfco_profile_.end()) {
+                const std::size_t n = std::min<std::size_t>(pit->second.size(), r.size() - 0x48);
+                std::copy_n(pit->second.begin(), n, r.begin() + 0x48);
+            }
         } else {
             put_i32(r, kStatusOffset, status::AccountNotFound);
         }
         send(c.id, mid::PlayerInfoResponse, r);
         return;
     }
-    case mid::sfco::Chat:
     case mid::sfco::TextFilter: {
-        const bool chat = frame.type == mid::sfco::Chat;
-        const std::size_t offset = chat ? 0x32 : 0x2e;
-        const auto room = channel_of(c);
-        if ((chat ? !room : !c.account_id) || !valid_key() || b.size() <= offset || b.size() > offset + 383 ||
-            get_i32(b, offset - 4) != static_cast<std::int32_t>(b.size() - offset)) break;
-        const bool nul_terminated = b.back() == 0;
-        const auto text = get_str(b, offset, b.size() - offset);
-        if ((chat && text.empty()) || text.size() + (nul_terminated ? 1u : 0u) != b.size() - offset) break;
+        if (!c.account_id || !valid_key() || b.size() <= 0x2e) break;
+        std::size_t hdr = 0;
+        std::int32_t decl_len = 0;
+        auto match_tf = [&](std::size_t off) {
+            if (b.size() <= off) return false;
+            const std::size_t rem = b.size() - off;
+            if (rem > 384) return false;
+            const std::int32_t dl = get_i32(b, off - 4);
+            if (dl < 0 || dl > 383) return false;
+            const auto udl = static_cast<std::size_t>(dl);
+            if (udl != rem && udl + 1 != rem) return false;
+            hdr = off;
+            decl_len = dl;
+            return true;
+        };
+        if (!match_tf(0x2e) && !match_tf(0x30)) break;
+        const auto text = get_str(b, hdr, static_cast<std::size_t>(decl_len));
         const auto filtered = chat_filter_.apply(text);
-        if (!chat) {
-            const std::size_t out_len = filtered.size() + (nul_terminated ? 1u : 0u);
-            auto r = response(b, 0x1d + out_len);
-            put_i32(r, 0x19, static_cast<std::int32_t>(out_len));
-            std::copy(filtered.begin(), filtered.end(), r.begin() + 0x1d);
-            send(c.id, mid::sfco::TextFilterResponse, r);
-            return;
-        }
-        const auto type = get_i32(b, 0x26);
-        const auto target = get_i32(b, 0x2a);
-        if ((type != 0 && type != 1) || (type == 0 && target != 0)) break;
+        const std::size_t out_len = filtered.size() + 1;
+        auto r = response(b, 0x1d + out_len);
+        put_i32(r, 0x15, status::Success);
+        put_i32(r, 0x19, static_cast<std::int32_t>(out_len));
+        std::copy(filtered.begin(), filtered.end(), r.begin() + 0x1d);
+        send(c.id, mid::sfco::TextFilterResponse, r);
+        return;
+    }
+    case mid::sfco::Chat: {
+        if (!c.account_id || !valid_key() || b.size() <= 0x32) break;
+        std::size_t hdr = 0;
+        std::int32_t type = -1;
+        std::int32_t target = 0;
+        std::int32_t decl_len = 0;
+        auto match_chat = [&](std::size_t off) {
+            if (b.size() <= off) return false;
+            const std::size_t rem = b.size() - off;
+            if (rem > 384) return false;
+            const std::int32_t tp = get_i32(b, off - 12);
+            const std::int32_t tg = get_i32(b, off - 8);
+            const std::int32_t dl = get_i32(b, off - 4);
+            if (tp < 0 || tp > 4 || dl <= 0 || dl > 383) return false;
+            const auto udl = static_cast<std::size_t>(dl);
+            if (udl != rem && udl + 1 != rem) return false;
+            hdr = off;
+            type = tp;
+            target = tg;
+            decl_len = dl;
+            return true;
+        };
+        if (!match_chat(0x32) && !match_chat(0x34)) break;
+        const auto room = channel_of(c);
+        if (type == 0 && !room) break;
+        const auto text = get_str(b, hdr, static_cast<std::size_t>(decl_len));
+        if (text.empty()) break;
         if (!chat_allowed(c, clock_ ? clock_() : 0)) return;
+        const auto filtered = chat_filter_.apply(text);
+        const auto* sender_clan = (type == 3) ? social_.clan_for(c.account_id) : nullptr;
+        const auto ts = static_cast<std::int32_t>(clock_ ? clock_() : 0);
         for (const auto& [id, other] : conns_) {
-            if (id == c.id || other.closing || other.game_id != "sfco" || channel_of(other) != room ||
-                (type == 1 && target != static_cast<std::int32_t>(other.account_id))) continue;
+            if (id == c.id || other.closing || other.game_id != "sfco" || !other.account_id) continue;
+            if (type == 0 && channel_of(other) != room) continue;
+            if (type == 1 && target != static_cast<std::int32_t>(other.account_id)) continue;
+            if (type == 3 && (!sender_clan || social_.clan_for(other.account_id) != sender_clan)) continue;
+            if (type == 4 && !social_.is_contact(c.account_id, other.account_id)) continue;
             const auto& message = filter_for(other) ? filtered : text;
-            const std::size_t out_len = message.size() + (nul_terminated ? 1u : 0u);
-            std::vector<std::uint8_t> r(0x30 + out_len);
-            put_i32(r, 0, type);
-            put_i32(r, 4, static_cast<std::int32_t>(c.account_id));
-            put_i32(r, 8, static_cast<std::int32_t>(clock_ ? clock_() : 0));
-            put_str(r, 0xc, 32, c.name);
+            const std::size_t out_len = message.size() + 1;
+            std::vector<std::uint8_t> r(0x30 + out_len, 0);
+            put_i32(r, 0x00, ts);
+            put_i32(r, 0x04, static_cast<std::int32_t>(c.account_id));
+            put_i32(r, 0x08, type);
+            put_str(r, 0x0c, 32, c.name);
             put_i32(r, 0x2c, static_cast<std::int32_t>(out_len));
             std::copy(message.begin(), message.end(), r.begin() + 0x30);
             send(id, mid::sfco::ChatReceived, r);
@@ -2292,28 +2362,47 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         return;
     }
     case mid::sfco::BinaryMessage: {
+        if (!c.account_id || !valid_key() || b.size() <= 0x32) break;
+        std::size_t hdr = 0;
+        std::int32_t type = -1;
+        std::int32_t target = 0;
+        std::size_t payload_len = 0;
+        auto match_bin = [&](std::size_t off) {
+            if (b.size() <= off) return false;
+            const std::size_t rem = b.size() - off;
+            if (rem == 0 || rem > 400) return false;
+            const std::int32_t tp = get_i32(b, off - 12);
+            const std::int32_t tg = get_i32(b, off - 8);
+            const std::int32_t dl = get_i32(b, off - 4);
+            if (tp < 0 || tp > 4 || dl <= 0 || static_cast<std::size_t>(dl) != rem) return false;
+            hdr = off;
+            type = tp;
+            target = tg;
+            payload_len = rem;
+            return true;
+        };
+        if (!match_bin(0x32) && !match_bin(0x34)) break;
         const auto room = channel_of(c);
-        if (!room || !valid_key() || b.size() <= 0x32 || b.size() > 0x32 + 400 ||
-            get_i32(b, 0x2e) != static_cast<std::int32_t>(b.size() - 0x32)) break;
-        const auto type = get_i32(b, 0x26);
-        const auto target = get_i32(b, 0x2a);
-        if ((type != 0 && type != 1) || (type == 0 && target != 0)) break;
-        const std::size_t payload_len = b.size() - 0x32;
+        if (type == 0 && !room) break;
+        const auto* sender_clan = (type == 3) ? social_.clan_for(c.account_id) : nullptr;
         for (const auto& [id, other] : conns_) {
-            if (id == c.id || other.closing || other.game_id != "sfco" || channel_of(other) != room ||
-                (type == 1 && target != static_cast<std::int32_t>(other.account_id))) continue;
+            if (id == c.id || other.closing || other.game_id != "sfco" || !other.account_id) continue;
+            if (type == 0 && channel_of(other) != room) continue;
+            if (type == 1 && target != static_cast<std::int32_t>(other.account_id)) continue;
+            if (type == 3 && (!sender_clan || social_.clan_for(other.account_id) != sender_clan)) continue;
+            if (type == 4 && !social_.is_contact(c.account_id, other.account_id)) continue;
             auto r = response(b, 0x21 + payload_len);
             put_i32(r, 0x15, type);
             put_i32(r, 0x19, static_cast<std::int32_t>(c.account_id));
             put_i32(r, 0x1d, static_cast<std::int32_t>(payload_len));
-            std::copy(b.begin() + 0x32, b.end(), r.begin() + 0x21);
+            std::copy(b.begin() + static_cast<std::ptrdiff_t>(hdr), b.end(), r.begin() + 0x21);
             send(id, mid::sfco::BinaryMessageReceived, r);
         }
         return;
     }
     case mid::sfco::CreateGame:
         if (b.size() != 0xe8) break;
-        if (!valid_key() || !channel_of(c)) return deny(mid::CreateGameResponse, msize::CreateGameResponse);
+        if (!valid_key() || !channel_of(c)) return deny(mid::sfco::CreateGameResponse, msize::CreateGameResponse);
         on_sfco_create_game(c, b);
         return;
     case mid::sfco::WorldReport: {
@@ -2846,6 +2935,27 @@ void OmegaServer::save_sfco_files() const {
     }
 }
 
+OmegaServer::SfcoLiveSummary OmegaServer::sfco_live_summary() const {
+    SfcoLiveSummary s;
+    for (const auto& [wid, g] : games_) {
+        (void)wid;
+        if (g.world_status != kWorldClosed && games::is_sfco(g.app_id)) ++s.active_games;
+    }
+    std::map<std::uint32_t, bool> seen_in_game;
+    for (const auto& [cid, c] : conns_) {
+        (void)cid;
+        if (c.closing || !c.account_id || !games::is_sfco(c.app_id)) continue;
+        bool& in_game = seen_in_game[c.account_id];
+        if (c.world_id != 0) in_game = true;
+    }
+    s.players_online = static_cast<std::int32_t>(seen_in_game.size());
+    for (const auto& [aid, ig] : seen_in_game) {
+        (void)aid;
+        if (ig) ++s.players_in_game;
+    }
+    return s;
+}
+
 void OmegaServer::on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req) {
     auto r = response(req, msize::CreateGameResponse);
     const auto* module = find_game_module("sfco");
@@ -2857,11 +2967,21 @@ void OmegaServer::on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req
     g.game_name = get_str(req, 0x38, 64);
     g.password = get_str(req, 0x78, 32);
     g.game_host_type = get_i32(req, 0xe0);
+    if (c.world_id != 0) {
+        if (const auto existing = games_.find(c.world_id);
+            existing != games_.end() && existing->second.world_status != kWorldClosed &&
+            existing->second.host_conn == c.id && existing->second.game_name == g.game_name) {
+            put_i32(r, kStatusOffset, status::Success);
+            put_i32(r, 0x1c, static_cast<std::int32_t>(c.world_id));
+            send(c.id, mid::sfco::CreateGameResponse, r);
+            return;
+        }
+    }
     if (!module || module->status != "online" || g.app_id != c.app_id || c.world_id ||
         g.game_host_type != 4 || g.min_players != 1 || g.max_players < 1 || g.max_players > config_.max_players ||
-        g.game_name.empty() || g.game_name.size() > 31 || g.password.size() > 31) {
+        g.game_name.empty() || g.game_name.size() > 63 || g.password.size() > 31) {
         put_i32(r, kStatusOffset, status::RequestDenied);
-        send(c.id, mid::CreateGameResponse, r);
+        send(c.id, mid::sfco::CreateGameResponse, r);
         return;
     }
     g.world_id = next_world_++;
@@ -2878,7 +2998,9 @@ void OmegaServer::on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req
     games_.emplace(c.world_id, std::move(g));
     put_i32(r, kStatusOffset, status::Success);
     put_i32(r, 0x1c, static_cast<std::int32_t>(c.world_id));
-    send(c.id, mid::CreateGameResponse, r);
+    send(c.id, mid::sfco::CreateGameResponse, r);
+    log("game " + std::to_string(c.world_id) + " created (Combat Ops) by " + c.name + ": '" +
+        games_[c.world_id].game_name + "'");
     broadcast_roster();
 }
 
@@ -2911,11 +3033,25 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
         if (c.account_id && c.location_id) account_location_[c.account_id] = c.location_id;
         c.lobby_filter = other.lobby_filter;
         c.sfco_profile = other.sfco_profile;
+        if (c.sfco_profile.empty()) {
+            if (const auto pit = account_sfco_profile_.find(c.account_id); pit != account_sfco_profile_.end())
+                c.sfco_profile = pit->second;
+        }
         c.sfco_open_psid = other.sfco_open_psid;
         c.has_sfco_open_psid = other.has_sfco_open_psid;
         c.sfco_game_filter = other.sfco_game_filter;
-        if (std::all_of(c.sfco_rsa_public_key.begin(), c.sfco_rsa_public_key.end(), [](std::uint8_t v) { return v == 0; }))
+        if (std::all_of(c.sfco_rsa_public_key.begin(), c.sfco_rsa_public_key.end(), [](std::uint8_t v) { return v == 0; })) {
             c.sfco_rsa_public_key = other.sfco_rsa_public_key;
+            if (std::all_of(c.sfco_rsa_public_key.begin(), c.sfco_rsa_public_key.end(),
+                            [](std::uint8_t v) { return v == 0; })) {
+                if (const auto kit = account_sfco_rsa_public_key_.find(c.account_id);
+                    kit != account_sfco_rsa_public_key_.end()) {
+                    c.sfco_rsa_public_key = kit->second;
+                }
+            }
+        } else {
+            account_sfco_rsa_public_key_[c.account_id] = c.sfco_rsa_public_key;
+        }
         if (!c.app_id) c.app_id = other.app_id;
         if (c.game_id == "sfos" && other.game_id != "sfos") c.game_id = other.game_id;
         // 134on4 batch 3: a game it is in (or hosts through MGCL) follows the login to the new connection.
@@ -2950,10 +3086,21 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     c.medius_session = true;
     c.in_channel = true;
     if (!c.app_id && res.app_id) c.app_id = res.app_id;
+    if (games::is_sfco(c.app_id)) c.game_id = "sfco";
     if (const auto loc = account_location_.find(c.account_id); loc != account_location_.end())
         c.location_id = loc->second;
     if (const auto lf = account_lobby_filter_.find(c.account_id); lf != account_lobby_filter_.end())
         c.lobby_filter = lf->second;
+    if (c.sfco_profile.empty()) {
+        if (const auto pit = account_sfco_profile_.find(c.account_id); pit != account_sfco_profile_.end())
+            c.sfco_profile = pit->second;
+    }
+    if (std::all_of(c.sfco_rsa_public_key.begin(), c.sfco_rsa_public_key.end(), [](std::uint8_t v) { return v == 0; })) {
+        if (const auto kit = account_sfco_rsa_public_key_.find(c.account_id); kit != account_sfco_rsa_public_key_.end())
+            c.sfco_rsa_public_key = kit->second;
+    } else {
+        account_sfco_rsa_public_key_[c.account_id] = c.sfco_rsa_public_key;
+    }
     // Cross-process handoff or fresh login after emulator/console restart: always start with clean masks so
     // code caves are uploaded before any jump hook is poked.
     c.applied_fixes_mask = 0;
@@ -6882,6 +7029,10 @@ std::vector<OmegaServer::AdminSessionView> OmegaServer::admin_sessions() const {
 void OmegaServer::set_conn_sfco_rsa_public_key(std::uint32_t conn, const std::array<std::uint8_t, 64>& modulus) {
     if (const auto it = conns_.find(conn); it != conns_.end()) {
         it->second.sfco_rsa_public_key = modulus;
+        if (it->second.account_id != 0 &&
+            std::any_of(modulus.begin(), modulus.end(), [](std::uint8_t v) { return v != 0; })) {
+            account_sfco_rsa_public_key_[it->second.account_id] = modulus;
+        }
     }
 }
 
