@@ -692,6 +692,7 @@ int usage() {
                  "               [--data-dir DIR] [--parent-pid N] [--service] [--original-port N|any]\n"
                  "               [--original-rt-key FILE] [--original-rt-elf FILE]\n"
                  "               [--sfco-port N|any|off] [--sfco-rt-elf FILE] [--sfco-rt-key FILE]\n"
+                 "               [--sfls-rt-elf FILE] [--sfls-rt-key FILE]\n"
                  "               [--sfco-http-port N|any|off] [--sfco-https-port N|any|off]\n"
                  "               [--sfco-dme-port N|any|off] [--sfco-missions FILE]\n"
                  "               [--dns PORT] [--dns-upstream IP]\n"
@@ -740,6 +741,7 @@ struct Settings {
     // (original_rt_elf=), and whether the session's own messages are encrypted after the key exchange.
     std::string rt_key_path, rt_elf_path;
     std::vector<std::string> sfco_rt_elf_paths, sfco_rt_key_paths;
+    std::vector<std::string> sfls_rt_elf_paths, sfls_rt_key_paths;
     std::string sfco_missions_path = "omega_sfco_missions.bin";
     int sfco_http_port = -1;   // -1: off, 0: OS-picked, >0: explicit port
     int sfco_https_port = -2;  // -2: auto (10072 when sfco_http_port > 0 and cert loaded), -1: off, 0: OS-picked
@@ -773,6 +775,7 @@ struct CommandLine {
     int nat_port_override = -2;       // 134on7: -2 none, -1 off, -3 any
     std::optional<std::string> rt_key, rt_elf, dns_upstream, role;
     std::vector<std::string> sfco_rt_elfs, sfco_rt_keys;
+    std::vector<std::string> sfls_rt_elfs, sfls_rt_keys;
     std::optional<std::string> sfco_missions;
     int sfco_http_port_override = -2;   // -2: none, -1: off, 0: any, >0: port
     int sfco_https_port_override = -2;  // -2: none, -1: off, 0: any, >0: port
@@ -859,7 +862,9 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
             }
         };
         if (auto it = extra.find("sfco_rt_elf"); it != extra.end()) split_path_list(it->second, s.sfco_rt_elf_paths);
+        if (auto it = extra.find("sfls_rt_elf"); it != extra.end()) split_path_list(it->second, s.sfls_rt_elf_paths);
         if (auto it = extra.find("sfco_rt_key"); it != extra.end()) split_path_list(it->second, s.sfco_rt_key_paths);
+        if (auto it = extra.find("sfls_rt_key"); it != extra.end()) split_path_list(it->second, s.sfls_rt_key_paths);
         take("sfco_missions_file", s.sfco_missions_path);
         if (cfg.sfco_start_port > 0) s.sfco_http_port = cfg.sfco_start_port;
         if (auto it = extra.find("sfco_https_port"); it != extra.end()) {
@@ -968,9 +973,10 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
     if (cl.nat_port_override != -2) s.nat_port = cl.nat_port_override;
     if (cl.rt_key) s.rt_key_path = *cl.rt_key;
     if (cl.rt_elf) s.rt_elf_path = *cl.rt_elf;
-    if (!cl.sfco_rt_elfs.empty()) {
-        s.sfco_rt_elf_paths.clear();
-        for (const auto& item : cl.sfco_rt_elfs) {
+    auto parse_cli_paths = [](const std::vector<std::string>& src, std::vector<std::string>& dst) {
+        if (src.empty()) return;
+        dst.clear();
+        for (const auto& item : src) {
             std::size_t pos = 0;
             while (pos < item.size()) {
                 const std::size_t sep = item.find_first_of(";,", pos);
@@ -978,28 +984,18 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
                     std::string_view(item).substr(pos, sep == std::string::npos ? std::string_view::npos : sep - pos);
                 while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
                 while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
-                if (!part.empty()) s.sfco_rt_elf_paths.emplace_back(part);
+                if (!part.empty()) dst.emplace_back(part);
                 if (sep == std::string::npos) break;
                 pos = sep + 1;
             }
         }
-    }
-    if (!cl.sfco_rt_keys.empty()) {
-        s.sfco_rt_key_paths.clear();
-        for (const auto& item : cl.sfco_rt_keys) {
-            std::size_t pos = 0;
-            while (pos < item.size()) {
-                const std::size_t sep = item.find_first_of(";,", pos);
-                std::string_view part =
-                    std::string_view(item).substr(pos, sep == std::string::npos ? std::string_view::npos : sep - pos);
-                while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
-                while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
-                if (!part.empty()) s.sfco_rt_key_paths.emplace_back(part);
-                if (sep == std::string::npos) break;
-                pos = sep + 1;
-            }
-        }
-    }
+    };
+    parse_cli_paths(cl.sfco_rt_elfs, s.sfco_rt_elf_paths);
+    parse_cli_paths(cl.sfls_rt_elfs, s.sfls_rt_elf_paths);
+    parse_cli_paths(cl.sfco_rt_keys, s.sfco_rt_key_paths);
+    parse_cli_paths(cl.sfls_rt_keys, s.sfls_rt_key_paths);
+    s.sfco_rt_elf_paths.insert(s.sfco_rt_elf_paths.end(), s.sfls_rt_elf_paths.begin(), s.sfls_rt_elf_paths.end());
+    s.sfco_rt_key_paths.insert(s.sfco_rt_key_paths.end(), s.sfls_rt_key_paths.begin(), s.sfls_rt_key_paths.end());
     if (cl.sfco_missions) s.sfco_missions_path = *cl.sfco_missions;
     if (cl.sfco_http_port_override != -2) s.sfco_http_port = cl.sfco_http_port_override;
     if (cl.sfco_https_port_override != -2) s.sfco_https_port = cl.sfco_https_port_override;
@@ -1119,21 +1115,27 @@ struct LoadedSfcoKeys {
 
 LoadedSfcoKeys load_sfco_rt_keys(const Settings& s, std::string* detail) {
     LoadedSfcoKeys out;
+    auto cert_rank = [](std::int32_t app_id) {
+        if (app_id == 21064 || app_id == 21074 || app_id == 21514) return 3;
+        if (app_id == 21513) return 2;
+        if (app_id != 0) return 1;
+        return 0;
+    };
+    auto maybe_promote_tls = [&](const rtcrypto::SfcoCertKey& entry) {
+        if (entry.cert.empty()) return;
+        if (!out.primary_tls || cert_rank(entry.app_id) > cert_rank(out.primary_tls->app_id)) {
+            out.primary_tls = entry;
+        }
+    };
     auto add_key = [&](rtcrypto::SfcoCertKey entry) {
         for (const auto& existing : out.rsa_keys) {
             if (existing->n == entry.key.n) {
-                if (!entry.cert.empty() && (!out.primary_tls || (out.primary_tls->app_id == 0 && entry.app_id != 0))) {
-                    out.primary_tls = std::move(entry);
-                }
+                maybe_promote_tls(entry);
                 return;
             }
         }
         out.rsa_keys.push_back(std::make_shared<rtcrypto::RsaKey>(entry.key));
-        if (!entry.cert.empty()) {
-            if (!out.primary_tls || (out.primary_tls->app_id == 0 && entry.app_id != 0)) {
-                out.primary_tls = std::move(entry);
-            }
-        }
+        maybe_promote_tls(entry);
     };
     for (const auto& elf_path : s.sfco_rt_elf_paths) {
         bool ok = false;
@@ -1218,6 +1220,21 @@ DnsSetup make_dns(const Settings& s) {
         d.rules.add("blob160.scea.com", own);
         d.summary += ", Combat Ops (scea/scee) -> " + own_text;
     }
+    bool sfls_dns_enabled = false;
+    for (const auto& gm : s.cfg.game_modules) {
+        if (gm.id == "sfls" && gm.status != "disabled" && gm.pool_mode == "local") {
+            sfls_dns_enabled = true;
+            break;
+        }
+    }
+    if (sfls_dns_enabled) {
+        d.rules.add("loganshadow.psp.online.scea.com", own);
+        d.rules.add("loganshadowpsp.online.scee.com", own);
+        d.rules.add("loganshadow.psp.online.scee.com", own);
+        d.rules.add("blob161.scea.com", own);
+        if (!sfco_dns_enabled) d.rules.add("blob160.scea.com", own);
+        d.summary += ", Logan's Shadow (scea/scee) -> " + own_text;
+    }
     std::stringstream names(s.dns_names);
     for (std::string item; std::getline(names, item, ',');) {
         item.erase(0, item.find_first_not_of(" \t"));
@@ -1269,8 +1286,10 @@ int run_sfco_prelogin(int argc, char** argv) try {
     for (int i = 4; i < argc; i += 2) {
         const std::string_view flag = argv[i], value = argv[i + 1];
         if (flag == "--original-rt-key" && !value.empty()) settings.rt_key_path = value;
-        else if (flag == "--sfco-rt-elf" && !value.empty()) settings.sfco_rt_elf_paths.emplace_back(value);
-        else if (flag == "--sfco-rt-key" && !value.empty()) settings.sfco_rt_key_paths.emplace_back(value);
+        else if ((flag == "--sfco-rt-elf" || flag == "--sfls-rt-elf") && !value.empty())
+            settings.sfco_rt_elf_paths.emplace_back(value);
+        else if ((flag == "--sfco-rt-key" || flag == "--sfls-rt-key") && !value.empty())
+            settings.sfco_rt_key_paths.emplace_back(value);
         else if (flag == "--run-seconds") {
             auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), seconds);
             if (ec != std::errc{} || end != value.data() + value.size() || seconds < 1 || seconds > 1500) return usage();
@@ -1655,10 +1674,20 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             if (v.empty()) return usage();
             cl.sfco_rt_elfs.push_back(v);
         }
+        else if (a == "--sfls-rt-elf") {
+            const std::string v = next();
+            if (v.empty()) return usage();
+            cl.sfls_rt_elfs.push_back(v);
+        }
         else if (a == "--sfco-rt-key") {
             const std::string v = next();
             if (v.empty()) return usage();
             cl.sfco_rt_keys.push_back(v);
+        }
+        else if (a == "--sfls-rt-key") {
+            const std::string v = next();
+            if (v.empty()) return usage();
+            cl.sfls_rt_keys.push_back(v);
         }
         else if (a == "--sfco-missions") {
             const std::string v = next();

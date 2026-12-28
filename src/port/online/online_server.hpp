@@ -683,6 +683,10 @@ public:
                                           std::optional<std::array<std::uint8_t, 16>> open_psid,
                                           std::uint32_t peer_ip, std::uint32_t* account_id_out = nullptr,
                                           std::string* name_out = nullptr);
+    // Validates a classic Medius username/password pair for Logan's Shadow SVO loginEncryptedURI.
+    std::int32_t authenticate_sfls_credentials(std::string_view username, std::string_view password,
+                                               std::uint32_t peer_ip, std::uint32_t* account_id_out = nullptr,
+                                               std::string* name_out = nullptr);
     std::uint64_t started_at() const { return started_at_; }
     std::uint64_t stop_due() const { return stop_.due; }  // with lifecycle_pending() != None
     // PORT-ONLY (134web1): the web admin's sign-in. An empty `name` checks `password` against admin_token (the
@@ -761,7 +765,7 @@ public:
         std::int32_t players_in_game = 0;
         std::int32_t active_games = 0;
     };
-    SfcoLiveSummary sfco_live_summary() const;
+    SfcoLiveSummary sfco_live_summary(std::string_view game_id = "sfco") const;
     ChatFilter& chat_filter() { return chat_filter_; }
 
     // Checkpoint 132on2g: the graceful stop. The admin `shutdown [seconds|now|cancel] [reason]` / `restart [seconds]

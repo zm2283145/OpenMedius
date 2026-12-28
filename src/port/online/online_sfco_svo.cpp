@@ -1429,6 +1429,7 @@ bool SfcoSvoServer::start(std::string* error) {
             https_port_ = https_tcp_.port();
             https_open_ = true;
         } else {
+            https_port_ = 0;
             log("Combat Ops SVO SSL 3.0 listener failed (" + tls_err + "); falling back to SVO_STATE lobby bypass");
         }
     }
@@ -1524,15 +1525,20 @@ std::string SfcoSvoServer::effective_host(const SfcoHttpRequest& req) const {
 
 std::string SfcoSvoServer::build_start_svml(std::string_view host) const {
     const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/";
+    const bool advertise_https =
+        https_port_ > 0 && (https_open_ || (tls_identity_ && !tls_identity_->cert.empty() && tls_identity_->key.has_private()));
     std::ostringstream out;
     out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         << "<SVML>"
         << "<BROWSER_INIT name=\"init\"/>"
         << "<LOBBY_PLUGIN name=\"notify\" type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"true\"/>"
         << "<DATA dataType=\"URI\" name=\"homeURI\" value=\"" << base << "home\"/>";
-    if (https_open_ && https_port_ > 0) {
-        out << "<DATA dataType=\"URI\" name=\"TicketLoginURI\" value=\"https://" << host << ':' << https_port_
-            << "/SPYWARSGPS_SVML/login\"/>";
+    if (advertise_https) {
+        const std::string https_login =
+            "https://" + std::string(host) + ":" + std::to_string(https_port_) + "/SPYWARSGPS_SVML/login";
+        out << "<DATA dataType=\"URI\" name=\"TicketLoginURI\" value=\"" << https_login << "\"/>"
+            << "<DATA dataType=\"URI\" name=\"loginEncryptedURI\" value=\"" << https_login << "\"/>"
+            << "<DATA dataType=\"URI\" name=\"loginEncryptedURL\" value=\"" << https_login << "\"/>";
     }
     static constexpr std::pair<const char*, const char*> kUris[] = {
         {"MissionListGetURI", "MissionListGet"},
@@ -1671,9 +1677,60 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         return SfcoHttpReply::text(200, "text/svml", build_home_svml(host, missions_tab));
     }
 
-    if (route == "/SPYWARSGPS_SVML/login") {
+    if (route == "/SPYWARSGPS_SVML/login" || route == "/SPYWARSGPS_SVML/loginEncrypted") {
         if (req.method != "POST") return SfcoHttpReply::text(405, "text/xml", "<XML/>");
         const auto q = split_simple_params(req.query, false);
+        const std::string_view body_view(reinterpret_cast<const char*>(req.body.data()), req.body.size());
+        const bool looks_printable_form =
+            !req.body.empty() &&
+            std::all_of(req.body.begin(), req.body.end(), [](std::uint8_t ch) {
+                return ch >= 0x20 && ch < 0x7f;
+            });
+        const auto form = looks_printable_form ? split_simple_params(body_view, true)
+                                               : std::map<std::string, std::string>{};
+        const bool is_encrypted_form_login =
+            (route == "/SPYWARSGPS_SVML/loginEncrypted") ||
+            (!q.contains("sig") && (form.contains("userName") || form.contains("passWord") || q.contains("userName")));
+
+        if (is_encrypted_form_login) {
+            const std::string user_name = form.contains("userName")
+                                              ? form.at("userName")
+                                              : (q.contains("userName") ? q.at("userName") : std::string{});
+            const std::string pass_word = form.contains("passWord")
+                                              ? form.at("passWord")
+                                              : (q.contains("passWord") ? q.at("passWord") : std::string{});
+            const std::string user_ctx = form.contains("userContext")
+                                             ? form.at("userContext")
+                                             : (q.contains("userContext") ? q.at("userContext") : "0");
+            std::uint32_t account_id = 0;
+            std::string account_name;
+            const std::int32_t st =
+                server_ ? server_->authenticate_sfls_credentials(user_name, pass_word, peer_ip, &account_id, &account_name)
+                        : status::RequestDenied;
+            if (st != status::Success || account_id == 0) {
+                const int svo_err = (st == status::InvalidPassword) ? -20147
+                                  : (st == status::AccountBanned)   ? -21002
+                                  : (st == status::AccountNotFound) ? -20145
+                                                                    : -20601;
+                log("Logan's Shadow SVO: loginEncryptedURI denied");
+                return SfcoHttpReply::text(
+                    200, "text/xml",
+                    "<XML><SP_Login><status><id>" + std::to_string(svo_err) +
+                        "</id></status><accountID>0</accountID><userContext>" + xml_escape(user_ctx) +
+                        "</userContext></SP_Login></XML>");
+            }
+            const std::string token = to_hex(random_bytes(16));
+            if (web_sessions_.size() >= 1024) web_sessions_.clear();
+            web_sessions_[token] = account_id;
+            log("Logan's Shadow SVO: loginEncryptedURI authenticated '" + account_name + "' (id " +
+                std::to_string(account_id) + ")");
+            return SfcoHttpReply::text(
+                200, "text/xml",
+                "<XML><SP_Login><status><id>20600</id></status><accountID>" + std::to_string(account_id) +
+                    "</accountID><userContext>" + xml_escape(user_ctx) + "</userContext></SP_Login></XML>",
+                "sfco_sid=" + token + "; path=/");
+        }
+
         const std::string user_ctx = q.contains("userContext") ? q.at("userContext") : "0";
         std::optional<std::array<std::uint8_t, 16>> open_psid;
         if (const auto sig_it = q.find("sig"); sig_it != q.end()) {

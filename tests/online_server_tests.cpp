@@ -7272,6 +7272,789 @@ void test_combat_ops_vita_signin_svo_and_dme() {
     std::filesystem::remove(acct_file);
 }
 
+void test_logans_shadow_online() {
+    using namespace sec_test;
+    const auto key_sfls = rtcrypto::parse_rsa_key(kServerKeyText);
+    const auto key_sfco = rtcrypto::parse_rsa_key(kClientKeyText);
+
+    auto make_synth_der_cert = [](const rtcrypto::Block& n_le, std::string_view label) {
+        std::vector<std::uint8_t> inner;
+        inner.insert(inner.end(), label.begin(), label.end());
+        inner.push_back(0x02);
+        inner.push_back(0x41);
+        inner.push_back(0x00);
+        for (std::size_t i = 0; i < rtcrypto::kBlock; ++i) inner.push_back(n_le[rtcrypto::kBlock - 1 - i]);
+        inner.insert(inner.end(), {0x02, 0x03, 0x00, 0x00, 0x11});
+        while (inner.size() < 260) inner.push_back(0x05);
+        std::vector<std::uint8_t> tbs = {0x30, 0x82, static_cast<std::uint8_t>(inner.size() >> 8),
+                                         static_cast<std::uint8_t>(inner.size() & 0xff)};
+        tbs.insert(tbs.end(), inner.begin(), inner.end());
+        std::vector<std::uint8_t> outer = {0x30, 0x82, static_cast<std::uint8_t>(tbs.size() >> 8),
+                                           static_cast<std::uint8_t>(tbs.size() & 0xff)};
+        outer.insert(outer.end(), tbs.begin(), tbs.end());
+        return outer;
+    };
+    const auto cert_sfls_us = make_synth_der_cert(key_sfls.n, "Logan Shadow SCEA PSP 21514");
+
+    // 1. Verify read_sfco_elf_keys & parse_sfco_cert_key tag 21514 / 21513 and sfls_rt_* config keys parse cleanly.
+    {
+        std::vector<std::uint8_t> seg;
+        seg.insert(seg.end(), 16, 0);
+        seg.insert(seg.end(), cert_sfls_us.begin(), cert_sfls_us.end());
+        seg.insert(seg.end(), 32, 0);
+        seg.insert(seg.end(), key_sfls.n.begin(), key_sfls.n.end());
+        seg.insert(seg.end(), key_sfls.d.begin(), key_sfls.d.end());
+
+        std::vector<std::uint8_t> elf(0x80 + seg.size(), 0);
+        elf[0] = 0x7f; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F'; elf[4] = 1; elf[5] = 1;
+        put_i32(elf, 0x1c, 0x34);
+        elf[0x2a] = 0x20;
+        elf[0x2c] = 1;
+        put_i32(elf, 0x34 + 0, 1);
+        put_i32(elf, 0x34 + 4, 0x80);
+        put_i32(elf, 0x34 + 16, static_cast<std::int32_t>(seg.size()));
+        put_i32(elf, 0x34 + 20, static_cast<std::int32_t>(seg.size()));
+        std::copy(seg.begin(), seg.end(), elf.begin() + 0x80);
+
+        const auto loaded = rtcrypto::read_sfco_elf_keys(elf);
+        require(loaded.size() == 1 && loaded[0].app_id == 21514 && loaded[0].key.n == key_sfls.n,
+                "read_sfco_elf_keys tags Logan's Shadow US retail AppID 21514");
+
+        std::string hex_cert;
+        for (std::uint8_t v : make_synth_der_cert(key_sfls.n, "Logan Shadow SCEA PSP 21513")) {
+            char b[3];
+            std::snprintf(b, sizeof b, "%02x", v);
+            hex_cert += b;
+        }
+        const auto parsed_qa = rtcrypto::parse_sfco_cert_key(
+            "n=0x" + rtcrypto::to_hex_be(key_sfls.n) + "\nd=0x" + rtcrypto::to_hex_be(key_sfls.d) +
+            "\ncert=0x" + hex_cert + "\n");
+        require(parsed_qa.app_id == 21513, "parse_sfco_cert_key auto-tags Logan's Shadow QA AppID 21513");
+    }
+
+    const auto missions_base = std::filesystem::temp_directory_path() / "omega_sfls_cloud_test.bin";
+    std::filesystem::remove(missions_base);
+    std::filesystem::remove(std::filesystem::path(missions_base.string() + ".files"));
+
+    ServerConfig cfg;
+    const auto extra = parse_server_config("sfco_port=10071\nsfls_rt_elf=LS_PVP.PRX\nsfls_rt_key=sfls.key\n", cfg);
+    require(cfg.sfco_port == 10071 && extra.at("sfls_rt_elf") == "LS_PVP.PRX" && extra.at("sfls_rt_key") == "sfls.key",
+            "parse_server_config accepts sfls_rt_elf and sfls_rt_key");
+    cfg.public_ip = "10.1.1.146";
+    cfg.original_port = 10075;
+    cfg.sfco_port = 10071;
+    cfg.sfco_start_port = 10070;
+    cfg.sfco_https_port = 10072;
+    cfg.sfco_dme_port = 10074;
+
+    AccountStore store;
+    std::uint64_t now = 1700000100;
+    std::map<std::uint32_t, std::vector<Frame>> inbox;
+    OmegaServer srv(
+        store, cfg,
+        [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
+            FrameReader fr;
+            fr.feed(bytes);
+            while (auto f = fr.next()) inbox[c].push_back(std::move(*f));
+        },
+        [](std::uint32_t) {}, nullptr, [&] { return now; });
+    srv.sfco_missions().set_file(missions_base);
+
+    const auto* sfls_mod = srv.find_game_module("sfls");
+    require(sfls_mod && sfls_mod->name == "Syphon Filter: Logan's Shadow" && sfls_mod->platform_family == "PSP" &&
+                sfls_mod->status == "online" && sfls_mod->separate_users &&
+                games::is_sfls(21514) && games::is_sfls(21513) &&
+                games::is_psp_syphon(21514) && games::is_psp_syphon(21064),
+            "sfls module registered with AppIDs 21514 & 21513");
+
+    std::vector<std::shared_ptr<const rtcrypto::RsaKey>> shared_pool = {
+        std::make_shared<rtcrypto::RsaKey>(key_sfco),
+        std::make_shared<rtcrypto::RsaKey>(key_sfls),
+    };
+    auto make_cert_hello = [](std::span<const std::uint8_t> der) {
+        ExtWriter w;
+        w.u16(1).u16(113).u16(3).u16(0x600).u16(0x400).u16(1).u16(static_cast<std::uint16_t>(der.size()));
+        for (std::uint8_t b : der) w.u8(b);
+        w.u32(0);
+        return rt_message(0x24, w.bytes());
+    };
+    auto wrap_med = [](std::uint16_t med_type, const std::vector<std::uint8_t>& body) {
+        std::vector<std::uint8_t> app;
+        if (med_type >= mid::kClass4ExtBase) {
+            app.push_back(4);
+            app.push_back(static_cast<std::uint8_t>(med_type - mid::kClass4ExtBase));
+        } else if (med_type >= mid::kClass4Base) {
+            app.push_back(4);
+            app.push_back(static_cast<std::uint8_t>(med_type - mid::kClass4Base));
+        } else {
+            app.push_back(1);
+            app.push_back(static_cast<std::uint8_t>(med_type));
+        }
+        app.insert(app.end(), body.begin(), body.end());
+        return app;
+    };
+
+    // 2. Unencrypted MUIS & MAS (21514) -> AccountRegistration (1:0x09) + AccountLogin (1:0x07).
+    {
+        RtSession muis_rt(1, 0x0a010170u);
+        muis_rt.set_sfco_keys(shared_pool);
+        auto mh = muis_rt.feed(make_cert_hello(cert_sfls_us));
+        require(!mh.close && muis_rt.active_rsa_key() && muis_rt.active_rsa_key()->n == key_sfls.n,
+                "Shared sfco_port selects SFLS 21514 key from ClientHello cert while SFCO key is also loaded");
+        std::vector<std::uint8_t> c72(72, 0);
+        put_i32(c72, 0, 1);
+        put_i32(c72, 4, 21514);
+        auto mc = muis_rt.feed(rt_message(0x00, c72));
+        require(!mc.close && mc.connected && mc.app_id == 21514 && !muis_rt.secure(),
+                "SFLS unencrypted MUIS connect accepted");
+        srv.on_connect(301, 0x0a010170u, ClientKind::Original);
+        srv.set_conn_sfco_rsa_public_key(301, muis_rt.active_rsa_key()->n);
+        require(srv.accept_original_client(301, 21514, muis_rt.client_info()), "SFLS MUIS client routed");
+        require(!muis_rt.feed(rt_message(0x21, std::array<std::uint8_t, 2>{0, 0})).close, "SFLS MUIS ready");
+        auto u_req = original_request(0x24, "lsuni", "");
+        put_i32(u_req, 0x18, 0x37c);
+        srv.on_frame(301, muis_rt.feed(rt_message(0x0b, wrap_med(mid::sfco::Universe, u_req))).medius.at(0));
+        require(inbox[301].size() == 2 && inbox[301][0].type == mid::sfco::UniversePage &&
+                    inbox[301][1].type == mid::sfco::UniverseResponse &&
+                    get_i32(inbox[301][1].body, 0x121) == 10071,
+                "SFLS UniversePage + UniverseResponse advertise sfco_port 10071");
+        srv.on_disconnect(301);
+    }
+
+    RtSession mas_rt(2, 0x0a010170u);
+    mas_rt.set_sfco_keys(shared_pool);
+    require(!mas_rt.feed(make_cert_hello(cert_sfls_us)).close, "SFLS MAS ClientHello");
+    std::vector<std::uint8_t> mas_c72(72, 0);
+    put_i32(mas_c72, 0, 1);
+    put_i32(mas_c72, 4, 21514);
+    auto mas_c = mas_rt.feed(rt_message(0x00, mas_c72));
+    require(!mas_c.close && mas_c.connected, "SFLS MAS connect");
+    srv.on_connect(302, 0x0a010170u, ClientKind::Original);
+    srv.set_conn_sfco_rsa_public_key(302, mas_rt.active_rsa_key()->n);
+    require(srv.accept_original_client(302, 21514, mas_rt.client_info()), "SFLS MAS accepted");
+    require(!mas_rt.feed(rt_message(0x21, std::array<std::uint8_t, 2>{0, 0})).close, "SFLS MAS ready");
+
+    srv.on_frame(302, mas_rt.feed(rt_message(0x0b, wrap_med(mid::sfco::SessionBegin, original_request(0x28, "lssb", "")))).medius.at(0));
+    const std::string sfls_skey = get_str(inbox[302].back().body, 0x1c, 17);
+    inbox[302].clear();
+
+    srv.on_frame(302, mas_rt.feed(rt_message(0x0b, wrap_med(mid::sfco::Localization, original_request(0x38, "lsloc", sfls_skey)))).medius.at(0));
+    require(get_i32(inbox[302].back().body, 0x18) == 0, "SFLS Localization accepted");
+    auto psid_msg = original_request(0x4d, "lspsid", sfls_skey);
+    put_i32(psid_msg, 0x28, 32);
+    psid_msg[0x2d] = 0x77;
+    srv.on_frame(302, mas_rt.feed(rt_message(0x0b, wrap_med(mid::DnasSignature, psid_msg))).medius.at(0));
+    srv.on_frame(302, mas_rt.feed(rt_message(0x0b, wrap_med(mid::GetPolicy, request::policy(sfls_skey, false)))).medius.at(0));
+    srv.on_frame(302, mas_rt.feed(rt_message(0x0b, wrap_med(mid::GetPolicy, request::policy(sfls_skey, true)))).medius.at(0));
+    inbox[302].clear();
+
+    auto fake_tlog = original_request(0x2e, "tlog", sfls_skey);
+    put_i32(fake_tlog, 0x26, 4);
+    srv.on_frame(302, mas_rt.feed(rt_message(0x0b, wrap_med(mid::sfco::TicketLogin, fake_tlog))).medius.at(0));
+    require(get_i32(inbox[302].back().body, 0x15) == status::RequestDenied, "TicketLogin rejected on sfls");
+    inbox[302].clear();
+
+    auto reg_req = request::registration(sfls_skey, "GabeLogan", "shadow-pw-1");
+    srv.on_frame(302, mas_rt.feed(rt_message(0x0b, wrap_med(mid::AccountRegistration, reg_req))).medius.at(0));
+    require(inbox[302].back().type == mid::AccountRegistrationResponse &&
+                inbox[302].back().body.size() == 0x20 &&
+                get_i32(inbox[302].back().body, 0x18) == 0,
+            "SFLS AccountRegistration (1:0x09 -> 1:0x0A) creates account");
+    const auto gabe_id = static_cast<std::uint32_t>(get_i32(inbox[302].back().body, 0x1c));
+    require(store.find(gabe_id) && store.find(gabe_id)->game_id == "sfls", "Registered account scoped to sfls");
+    srv.on_frame(302, mas_rt.feed(rt_message(0x0b, wrap_med(mid::AccountRegistration, reg_req))).medius.at(0));
+    require(get_i32(inbox[302].back().body, 0x18) == status::AccountAlreadyExists,
+            "Duplicate SFLS AccountRegistration returns -999");
+
+    auto login_req = request::login(sfls_skey, "GabeLogan", "shadow-pw-1");
+    srv.on_frame(302, mas_rt.feed(rt_message(0x0b, wrap_med(mid::AccountLogin, login_req))).medius.at(0));
+    const auto& lr = inbox[302].back().body;
+    rtcrypto::Block login_mod{};
+    std::copy_n(lr.begin() + 0x60, 64, login_mod.begin());
+    require(inbox[302].back().type == mid::AccountLoginResponse && lr.size() == 0xc4 &&
+                get_i32(lr, 0x18) == 0 && static_cast<std::uint32_t>(get_i32(lr, 0x1c)) == gabe_id &&
+                get_str(lr, 0x30, 16) == "10.1.1.146" && get_i32(lr, 0x40) == 10071 &&
+                login_mod == key_sfls.n && get_str(lr, 0xa0, 17) == sfls_skey,
+            "SFLS AccountLoginResponse advertises sfco_port 10071 and embeds 21514 64-byte RSA public key at +0x60");
+    srv.on_disconnect(302);
+
+    // 3. SVO start page + loginEncryptedURI over SSLv2/SSL 3.0 + cross-game SFCO isolation.
+    {
+        std::uint32_t sfco_acct_id = 0;
+        require(store.create("CombatOnly", "sfco-pw-1", now, &sfco_acct_id) == CreateResult::Created, "create sfco user");
+        store.set_game_id("CombatOnly", "sfco");
+
+        SfcoSvoServer svo("10.1.1.146", 0x7f000001u, 10070, 10072, rtcrypto::SfcoCertKey{key_sfls, cert_sfls_us, 21514});
+        svo.attach(&srv);
+
+        SfcoHttpRequest get_start{"GET", "/SPYWARSGPS_SVML/", "", "", {}, "loganshadow.psp.online.scea.com"};
+        const auto start_rep = svo.handle_request(get_start, 0x0a010170u, false);
+        const std::string start_xml(start_rep.body.begin(), start_rep.body.end());
+        const auto raw_start_http = start_rep.serialize();
+        const std::string raw_start_str(raw_start_http.begin(), raw_start_http.end());
+        require(raw_start_str.rfind("HTTP/1.1 200 OK\r\n", 0) == 0 &&
+                    raw_start_str.find("Cache-Control: no-cache\r\n") != std::string::npos &&
+                    start_xml.find("<BROWSER_INIT name=\"init\"/>") != std::string::npos &&
+                    start_xml.find("<LOBBY_PLUGIN name=\"notify\" type=\"NOTIFY\" message=\"SVO_STATE\" disconnect_fatal=\"true\"/>") !=
+                        std::string::npos &&
+                    start_xml.find("https://loganshadow.psp.online.scea.com:10072/SPYWARSGPS_SVML/login") !=
+                        std::string::npos &&
+                    start_xml.find("TicketLoginURI") != std::string::npos &&
+                    start_xml.find("loginEncryptedURI") != std::string::npos &&
+                    start_xml.find("finishGameURI") != std::string::npos &&
+                    start_xml.find("CellGetStatsURI") != std::string::npos,
+                "SVML start page honors Host header and serves both SFCO TicketLoginURI and SFLS loginEncryptedURI");
+
+        auto post_login_form = [&](std::string_view body_str) {
+            SfcoHttpRequest r;
+            r.method = "POST";
+            r.path = "/SPYWARSGPS_SVML/login";
+            r.body.assign(body_str.begin(), body_str.end());
+            return svo.handle_request(r, 0x0a010170u, true);
+        };
+
+        const auto ok_rep = post_login_form("userName=GabeLogan&passWord=shadow-pw-1&userContext=9");
+        const std::string ok_xml(ok_rep.body.begin(), ok_rep.body.end());
+        require(ok_rep.status == 200 && !ok_rep.set_cookie.empty() &&
+                    ok_xml == "<XML><SP_Login><status><id>20600</id></status><accountID>" + std::to_string(gabe_id) +
+                                  "</accountID><userContext>9</userContext></SP_Login></XML>",
+                "SVO loginEncryptedURI authenticates SFLS user and returns 20600 + accountID + cookie");
+
+        const auto bad_pw = post_login_form("userName=GabeLogan&passWord=wrong&userContext=9");
+        require(std::string(bad_pw.body.begin(), bad_pw.body.end()).find("<id>-20147</id>") != std::string::npos,
+                "SVO loginEncryptedURI returns -20147 on wrong password");
+
+        const auto wrong_game = post_login_form("userName=CombatOnly&passWord=sfco-pw-1&userContext=9");
+        require(std::string(wrong_game.body.begin(), wrong_game.body.end()).find("<id>-20145</id>") != std::string::npos,
+                "SVO loginEncryptedURI isolates sfco accounts from sfls");
+    }
+
+    // 4. RSA+RC encrypted MLS reconnect on sfco_port, PlayerInfo before JoinChannel, 3.02 wide file ops, and SFCO/SFLS isolation.
+    rtcrypto::Block mls_rc{};
+    mls_rc.fill(0x6a);
+    RtSession mls_rt(3, 0x0a010170u);
+    mls_rt.set_security(nullptr, true, [&] { return mls_rc; });
+    mls_rt.set_sfco_keys(shared_pool);
+    require(!mls_rt.feed(make_cert_hello(cert_sfls_us)).close, "SFLS MLS ClientHello");
+    require(!mls_rt.feed(encrypted_message(0x12, {key_sfco.n.begin(), key_sfco.n.end()}, 7, mls_rc, &login_mod)).close &&
+                mls_rt.secure(),
+            "SFLS MLS RSA+RC key exchange succeeds");
+    std::vector<std::uint8_t> mls_c106(106, 0);
+    put_i32(mls_c106, 0, 1);
+    put_i32(mls_c106, 4, 21514);
+    std::copy(key_sfco.n.begin(), key_sfco.n.end(), mls_c106.begin() + 8);
+    put_str(mls_c106, 72, 17, sfls_skey);
+    auto mls_conn_out = mls_rt.feed(encrypted_message(0x00, mls_c106, 3, mls_rc));
+    require(!mls_conn_out.close && mls_conn_out.connected, "SFLS MLS encrypted connect");
+    srv.on_connect(303, 0x0a010170u, ClientKind::Original);
+    srv.set_conn_sfco_rsa_public_key(303, mls_rt.active_rsa_key()->n);
+    require(srv.accept_original_client(303, 21514, mls_rt.client_info(), mls_conn_out.connect_session_key),
+            "SFLS MLS session resumed");
+    require(!mls_rt.feed(encrypted_message(0x21, {0, 0}, 3, mls_rc)).close, "SFLS MLS ready");
+
+    auto send_mls = [&](std::uint16_t type, const std::vector<std::uint8_t>& body) {
+        auto out = mls_rt.feed(encrypted_message(0x0b, wrap_med(type, body), 3, mls_rc));
+        require(!out.close && out.medius.size() == 1, "SFLS MLS frame decoded");
+        srv.on_frame(303, out.medius[0]);
+    };
+
+    auto pre_prof = original_request(msize::AccountUpdateStats, "lsprof", sfls_skey);
+    pre_prof[0x26] = 0x51;
+    pre_prof.back() = 0x88;
+    send_mls(mid::AccountUpdateStats, pre_prof);
+    require(inbox[303].back().type == mid::AccountUpdateStatsResponse &&
+                get_i32(inbox[303].back().body, 0x18) == 0,
+            "SFLS pre-JoinChannel AccountUpdateStats accepted");
+
+    send_mls(mid::sfco::QueryA, original_request(0x2c, "qa0", sfls_skey));
+    require(inbox[303].back().type == mid::sfco::QueryAResponse &&
+                get_i32(inbox[303].back().body, 0x18) == 0 &&
+                get_i32(inbox[303].back().body, 0x1c) == 0,
+            "SFLS QueryA (1:0x9B -> 1:0x9C) returns 0 active games and StatusCode 0 at +0x1C");
+
+    send_mls(mid::sfco::QueryB, original_request(0x2c, "qb", sfls_skey));
+    require(inbox[303].back().type == mid::sfco::QueryBResponse &&
+                get_i32(inbox[303].back().body, 0x18) == 1 &&
+                get_i32(inbox[303].back().body, 0x1c) == 0 &&
+                get_i32(inbox[303].back().body, 0x20) == 0,
+            "SFLS QueryB (1:0xA1 -> 1:0xA2) returns TotalOnline=1, TotalInGame=0, StatusCode=0 at +0x20");
+
+    auto self_pi = original_request(0x2c, "pi0", sfls_skey);
+    put_i32(self_pi, 0x28, static_cast<std::int32_t>(gabe_id));
+    send_mls(mid::PlayerInfo, self_pi);
+    require(inbox[303].back().type == mid::PlayerInfoResponse &&
+                get_i32(inbox[303].back().body, 0x18) == 0 &&
+                get_str(inbox[303].back().body, 0x1c, 32) == "GabeLogan" &&
+                get_i32(inbox[303].back().body, 0x40) == 1,
+            "SFLS PlayerInfo succeeds with state 1 before JoinChannel");
+
+    // Medius 3.02 wide file ops: missing LobbySettings.ini -> XferError=0 & -963, then multi-chunk 700B upload & download!
+    {
+        std::vector<std::uint8_t> dl_req(0xc1, 0);
+        put_str(dl_req, 0x00, 128, "LobbySettings.ini");
+        put_str(dl_req, 0xac, 21, "dl_missing");
+        inbox[303].clear();
+        send_mls(mid::FileDownload, dl_req);
+        require(inbox[303].size() == 1 && inbox[303][0].type == mid::FileDownloadResponse &&
+                    inbox[303][0].body.size() == 0x1fc &&
+                    get_i32(inbox[303][0].body, 0x1dc) == 0 &&
+                    get_i32(inbox[303][0].body, 0x1e0) == status::FileDoesNotExist &&
+                    get_str(inbox[303][0].body, 0x1e4, 21) == "dl_missing",
+                "Missing LobbySettings.ini returns 0x1FC FileDownloadResponse with XferError=0 and -963 MediusFileDoesNotExist");
+
+        std::vector<std::uint8_t> file_bytes(700);
+        for (std::size_t i = 0; i < file_bytes.size(); ++i) file_bytes[i] = static_cast<std::uint8_t>((i * 7 + 3) & 0xff);
+
+        std::vector<std::uint8_t> fc_req(0x1d5, 0);
+        put_str(fc_req, 0x00, 128, "LobbySettings.ini");
+        put_i32(fc_req, 0x94, static_cast<std::int32_t>(file_bytes.size()));
+        put_str(fc_req, 0xac, 256, "SFLS settings");
+        put_str(fc_req, 0x1c0, 21, "fc1");
+        inbox[303].clear();
+        send_mls(mid::FileCreate, fc_req);
+        require(inbox[303].size() == 1 && inbox[303][0].type == mid::FileCreateResponse &&
+                    inbox[303][0].body.size() == 0xc8 && get_i32(inbox[303][0].body, 0xac) == 0 &&
+                    get_str(inbox[303][0].body, 0xb0, 21) == "fc1",
+                "Medius 3.02 FileCreate (0x1D5 -> 0xC8) succeeds");
+
+        std::vector<std::uint8_t> fu_req(0xc9, 0);
+        put_str(fu_req, 0x00, 128, "LobbySettings.ini");
+        put_i32(fu_req, 0x94, static_cast<std::int32_t>(file_bytes.size()));
+        put_i32(fu_req, 0xb0, 0);
+        put_str(fu_req, 0xb4, 21, "fu1");
+        inbox[303].clear();
+        send_mls(mid::FileUpload, fu_req);
+        require(inbox[303].size() == 1 && inbox[303][0].type == mid::FileUploadServerReq &&
+                    inbox[303][0].body.size() == 0x28 && get_i32(inbox[303][0].body, 0x00) == 0 &&
+                    get_i32(inbox[303][0].body, 0x08) == 1 && get_i32(inbox[303][0].body, 0x0c) == 0 &&
+                    get_str(inbox[303][0].body, 0x10, 21) == "fu1",
+                "FileUpload (0xC9 -> 0xA9 0x28B) requests chunk 0 with XferStatus=1");
+
+        std::vector<std::uint8_t> c1(0x1fc, 0);
+        std::copy_n(file_bytes.begin(), 464, c1.begin());
+        put_i32(c1, 0x1d0, 0);
+        put_i32(c1, 0x1d4, 464);
+        put_i32(c1, 0x1dc, 1);
+        put_str(c1, 0x1e4, 21, "fu1");
+        inbox[303].clear();
+        send_mls(mid::FileUploadResponse, c1);
+        require(inbox[303].size() == 1 && inbox[303][0].type == mid::FileUploadServerReq &&
+                    get_i32(inbox[303][0].body, 0x00) == 464 && get_i32(inbox[303][0].body, 0x08) == 2,
+                "Server requests second upload chunk at byte 464 with XferStatus=2");
+
+        std::vector<std::uint8_t> c2(0x1fc, 0);
+        std::copy_n(file_bytes.begin() + 464, 236, c2.begin());
+        put_i32(c2, 0x1d0, 464);
+        put_i32(c2, 0x1d4, 236);
+        put_i32(c2, 0x1d8, 1);
+        put_i32(c2, 0x1dc, 3);
+        put_str(c2, 0x1e4, 21, "fu1");
+        inbox[303].clear();
+        send_mls(mid::FileUploadResponse, c2);
+        require(inbox[303].size() == 1 && inbox[303][0].type == mid::FileUploadServerReq &&
+                    get_i32(inbox[303][0].body, 0x00) == 700 && get_i32(inbox[303][0].body, 0x08) == 3 &&
+                    get_i32(inbox[303][0].body, 0x0c) == 0,
+                "Final upload chunk completes with XferStatus=3");
+
+        std::vector<std::uint8_t> fcl_req(0xc1, 0);
+        put_str(fcl_req, 0x00, 128, "LobbySettings.ini");
+        put_str(fcl_req, 0xac, 21, "fcl1");
+        inbox[303].clear();
+        send_mls(mid::FileClose, fcl_req);
+        require(inbox[303].size() == 1 && inbox[303][0].type == mid::FileCloseResponse &&
+                    inbox[303][0].body.size() == 0xc8 && get_i32(inbox[303][0].body, 0x94) == 700 &&
+                    get_i32(inbox[303][0].body, 0xac) == 0 && get_str(inbox[303][0].body, 0xb0, 21) == "fcl1",
+                "FileClose (0xC1 -> 0xC8) echoes stored file size 700");
+
+        put_str(dl_req, 0xac, 21, "dl_ok");
+        inbox[303].clear();
+        send_mls(mid::FileDownload, dl_req);
+        require(inbox[303].size() == 2 &&
+                    get_i32(inbox[303][0].body, 0x1d0) == 0 && get_i32(inbox[303][0].body, 0x1d4) == 464 &&
+                    get_i32(inbox[303][0].body, 0x1dc) == 1 && get_i32(inbox[303][0].body, 0x1e0) == 0 &&
+                    get_i32(inbox[303][1].body, 0x1d0) == 464 && get_i32(inbox[303][1].body, 0x1d4) == 236 &&
+                    get_i32(inbox[303][1].body, 0x1dc) == 3 && get_i32(inbox[303][1].body, 0x1e0) == 0 &&
+                    get_str(inbox[303][1].body, 0x1e4, 21) == "dl_ok",
+                "FileDownload streams back 2 chunks (464 + 236 = 700 bytes)");
+        std::vector<std::uint8_t> reassembled(inbox[303][0].body.begin(), inbox[303][0].body.begin() + 464);
+        reassembled.insert(reassembled.end(), inbox[303][1].body.begin(), inbox[303][1].body.begin() + 236);
+        require(reassembled == file_bytes, "Downloaded LobbySettings.ini matches uploaded bytes verbatim");
+    }
+
+    // Channel discovery, JoinChannel, SFCO isolation, 8-player room creation, and 2-player SFLS DME relay!
+    {
+        srv.on_connect(304, 0x0a010171u, ClientKind::Original);
+        srv.set_conn_sfco_rsa_public_key(304, key_sfco.n);
+        require(srv.accept_original_client(304, 21064, "RT 1.13, software id 21064"), "SFCO peer accepted");
+        srv.on_frame(304, Frame{mid::sfco::SessionBegin, original_request(0x28, "cosb", "")});
+        const std::string sfco_skey = get_str(inbox[304].back().body, 0x1c, 17);
+        srv.on_frame(304, Frame{mid::GetPolicy, request::policy(sfco_skey, false)});
+        srv.on_frame(304, Frame{mid::AccountLogin, request::login(sfco_skey, "CombatOnly", "sfco-pw-1")});
+        require(get_i32(inbox[304].back().body, 0x18) == 0, "SFCO peer logged in");
+
+        auto ch_page = original_request(0x1a, "chp", "");
+        put_i32(ch_page, 0x16, 0x000a0001);
+        srv.on_frame(304, Frame{mid::ChannelListExtraInfo, ch_page});
+        const std::int32_t sfco_ch = get_i32(inbox[304].back().body, 0x1c);
+        require(get_str(inbox[304].back().body, 0x40, 64) == "Combat Ops", "SFCO sees Combat Ops channel");
+        auto sfco_jch = original_request(0x4c, "coj", sfco_skey);
+        put_i32(sfco_jch, 0x28, sfco_ch);
+        srv.on_frame(304, Frame{mid::JoinChannel, sfco_jch});
+        require(get_i32(inbox[304].back().body, 0x18) == 0, "SFCO joined Combat Ops channel");
+
+        inbox[303].clear();
+        auto plain_ch_out = mls_rt.feed(rt_message(0x0b, wrap_med(mid::ChannelListExtraInfo, ch_page)));
+        require(!plain_ch_out.close && plain_ch_out.medius.size() == 1,
+                "SFLS MLS accepts plain 0x0B ChannelList_ExtraInfo when secure_ && sfco_ready_");
+        srv.on_frame(303, plain_ch_out.medius[0]);
+        const std::int32_t sfls_ch = get_i32(inbox[303].back().body, 0x1c);
+        require(sfls_ch != sfco_ch && get_str(inbox[303].back().body, 0x40, 64) == "Logan's Shadow",
+                "SFLS discovers isolated Logan's Shadow channel");
+
+        inbox[303].clear();
+        auto cross_jch = original_request(0x4c, "xjch", sfls_skey);
+        put_i32(cross_jch, 0x28, sfco_ch);
+        send_mls(mid::JoinChannel, cross_jch);
+        require(inbox[303].size() == 1 &&
+                    get_i32(inbox[303].back().body, 0x18) == status::GameNotFound,
+                "SFLS client cannot join SFCO channel");
+
+        put_i32(cross_jch, 0x28, sfls_ch);
+        send_mls(mid::JoinChannel, cross_jch);
+        rtcrypto::Block jch_mod{};
+        std::copy_n(inbox[303].back().body.begin() + 0x54, 64, jch_mod.begin());
+        require(get_i32(inbox[303].back().body, 0x18) == 0 &&
+                    get_i32(inbox[303].back().body, 0x34) == 10071 && jch_mod == key_sfls.n,
+                "SFLS JoinChannelResponse carries sfco_port 10071 and 21514 RSA modulus at +0x54");
+
+        // Simulate JoinChannel reconnect via resumable_ (without calling set_conn_sfco_rsa_public_key) to prove
+        // account_sfco_profile_ and account_sfco_rsa_public_key_ survive SFLS channel MLS reconnect!
+        srv.on_disconnect(303);
+        srv.on_connect(303, 0x0a010170u, ClientKind::Original);
+        require(srv.accept_original_client(303, 21514, mls_rt.client_info(), sfls_skey),
+                "SFLS channel MLS reconnect via resumable_ succeeds");
+        inbox[303].clear();
+        send_mls(mid::PlayerInfo, self_pi);
+        require(inbox[303].back().type == mid::PlayerInfoResponse &&
+                    inbox[303].back().body[0x48] == 0x51 && inbox[303].back().body.back() == 0x88,
+                "SFLS profile preserved across JoinChannel resumable_ reconnect");
+
+        auto plist_req = original_request(0x2c, "pl", sfls_skey);
+        put_i32(plist_req, 0x28, sfls_ch);
+        inbox[303].clear();
+        send_mls(mid::LobbyWorldPlayerList, plist_req);
+        require(inbox[303].size() == 1 && get_str(inbox[303][0].body, 0x24, 32) == "GabeLogan" &&
+                    inbox[303][0].body[0x148] == 1,
+                "SFLS roster excludes SFCO players");
+
+        // Second SFLS peer in sfls_ch to verify dual-offset Chat & BinaryMessage delivery and SFCO isolation:
+        std::uint32_t teresa_id = 0;
+        require(store.create("TeresaLipan", "shadow-pw-t", now, &teresa_id) == CreateResult::Created, "create Teresa");
+        store.set_game_id("TeresaLipan", "sfls");
+        srv.on_connect(305, 0x0a010172u, ClientKind::Original);
+        srv.set_conn_sfco_rsa_public_key(305, key_sfls.n);
+        require(srv.accept_original_client(305, 21514, "RT 1.13, software id 21514"), "SFLS peer 2 accepted");
+        srv.on_frame(305, Frame{mid::sfco::SessionBegin, original_request(0x28, "tsb", "")});
+        const std::string teresa_skey = get_str(inbox[305].back().body, 0x1c, 17);
+        srv.on_frame(305, Frame{mid::GetPolicy, request::policy(teresa_skey, false)});
+        srv.on_frame(305, Frame{mid::AccountLogin, request::login(teresa_skey, "TeresaLipan", "shadow-pw-t")});
+        auto t_jch = original_request(0x4c, "tjch", teresa_skey);
+        put_i32(t_jch, 0x28, sfls_ch);
+        srv.on_frame(305, Frame{mid::JoinChannel, t_jch});
+        inbox[304].clear();
+        inbox[305].clear();
+
+        auto tf_req = original_request(0x30 + 3, "lstf", sfls_skey);
+        put_i32(tf_req, 0x2c, 3);
+        tf_req[0x30] = 'g';
+        tf_req[0x31] = 'g';
+        send_mls(mid::sfco::TextFilter, tf_req);
+        require(inbox[303].back().type == mid::sfco::TextFilterResponse &&
+                    get_i32(inbox[303].back().body, 0x15) == 0 &&
+                    get_i32(inbox[303].back().body, 0x19) == 3 &&
+                    get_str(inbox[303].back().body, 0x1d, 3) == "gg",
+                "SFLS TextFilter (4:0x75 -> 4:0x76) accepts +0x30 layout");
+
+        auto chat_req = original_request(0x34 + 3, "lschat", sfls_skey);
+        put_i32(chat_req, 0x28, 0);
+        put_i32(chat_req, 0x2c, sfls_ch);
+        put_i32(chat_req, 0x30, 3);
+        chat_req[0x34] = 'g';
+        chat_req[0x35] = 'g';
+        send_mls(mid::sfco::Chat, chat_req);
+        require(inbox[305].size() == 1 && inbox[305][0].type == mid::sfco::ChatReceived &&
+                    get_i32(inbox[305][0].body, 0x00) == static_cast<std::int32_t>(now) &&
+                    static_cast<std::uint32_t>(get_i32(inbox[305][0].body, 0x04)) == gabe_id &&
+                    get_i32(inbox[305][0].body, 0x08) == 0 &&
+                    get_str(inbox[305][0].body, 0x0c, 32) == "GabeLogan" &&
+                    get_str(inbox[305][0].body, 0x30, 3) == "gg" &&
+                    inbox[304].empty(),
+                "SFLS broadcast Chat delivers to SFLS peers and isolates from SFCO");
+
+        auto bin_req = original_request(0x34 + 2, "lsbin", sfls_skey);
+        put_i32(bin_req, 0x28, 1);
+        put_i32(bin_req, 0x2c, static_cast<std::int32_t>(teresa_id));
+        put_i32(bin_req, 0x30, 2);
+        bin_req[0x34] = 0xCA;
+        bin_req[0x35] = 0xFE;
+        inbox[305].clear();
+        send_mls(mid::sfco::BinaryMessage, bin_req);
+        require(inbox[305].size() == 1 && inbox[305][0].type == mid::sfco::BinaryMessageReceived &&
+                    inbox[305][0].body[0x21] == 0xCA && inbox[305][0].body[0x22] == 0xFE &&
+                    inbox[304].empty(),
+                "SFLS BinaryMessage delivers to SFLS target and isolates from SFCO");
+        srv.on_disconnect(305);
+
+        auto cg = original_request(0xe8, "lscg", sfls_skey);
+        put_i32(cg, 0x28, 21514);
+        put_i32(cg, 0x2c, 1);
+        put_i32(cg, 0x30, 8);
+        put_str(cg, 0x38, 64, "GabeLogan_US_LongGameName_1234567890_PvP8");
+        put_i32(cg, 0xb8, -1);
+        put_i32(cg, 0xbc, 3);
+        put_i32(cg, 0xe0, 4);
+        inbox[303].clear();
+        send_mls(mid::sfco::CreateGame, cg);
+        const std::int32_t sfls_world = get_i32(inbox[303].back().body, 0x1c);
+        require(inbox[303].back().type == mid::sfco::CreateGameResponse &&
+                    get_i32(inbox[303].back().body, 0x18) == 0 && sfls_world > 0,
+                "8-player SFLS PvP CreateGame replies via 1:0x1E and allows >31 char GameName");
+        send_mls(mid::sfco::CreateGame, cg);
+        require(inbox[303].back().type == mid::sfco::CreateGameResponse &&
+                    get_i32(inbox[303].back().body, 0x18) == 0 &&
+                    get_i32(inbox[303].back().body, 0x1c) == sfls_world,
+                "Idempotent SFLS CreateGame retry returns existing world");
+
+        // Verify game-scoped QueryA & QueryB isolate SFLS (1 game, 1 online, 1 in-game) from SFCO (0 games, 1 online, 0 in-game):
+        send_mls(mid::sfco::QueryA, original_request(0x2c, "qa1", sfls_skey));
+        require(get_i32(inbox[303].back().body, 0x18) == 1 && get_i32(inbox[303].back().body, 0x1c) == 0,
+                "SFLS QueryA reports 1 active SFLS game");
+        send_mls(mid::sfco::QueryB, original_request(0x2c, "qb1", sfls_skey));
+        require(get_i32(inbox[303].back().body, 0x18) == 1 &&
+                    get_i32(inbox[303].back().body, 0x1c) == 1 &&
+                    get_i32(inbox[303].back().body, 0x20) == 0,
+                "SFLS QueryB reports 1 online / 1 in-game SFLS player");
+        srv.on_frame(304, Frame{mid::sfco::QueryA, original_request(0x2c, "coqa", sfco_skey)});
+        require(get_i32(inbox[304].back().body, 0x18) == 0 && get_i32(inbox[304].back().body, 0x1c) == 0,
+                "SFCO QueryA excludes SFLS active games");
+        srv.on_frame(304, Frame{mid::sfco::QueryB, original_request(0x2c, "coqb", sfco_skey)});
+        require(get_i32(inbox[304].back().body, 0x18) == 1 &&
+                    get_i32(inbox[304].back().body, 0x1c) == 0 &&
+                    get_i32(inbox[304].back().body, 0x20) == 0,
+                "SFCO QueryB excludes SFLS online/in-game players");
+
+        inbox[304].clear();
+        srv.on_frame(304, Frame{mid::sfco::Games, ch_page});
+        require(get_i32(inbox[304].back().body, 0x18) == 1, "SFCO GetGames_ExtraInfo does not list SFLS games");
+        auto sfco_jg = request::join_game(sfco_skey, static_cast<std::uint32_t>(sfls_world), "");
+        put_i32(sfco_jg, 0x50, 4);
+        srv.on_frame(304, Frame{mid::JoinGameRequest, sfco_jg});
+        require(get_i32(inbox[304].back().body, 0x18) == status::GameNotFound, "SFCO cannot join SFLS room");
+
+        std::vector<std::uint8_t> wrep(0x180, 0);
+        put_i32(wrep, 0, sfls_world);
+        wrep[0x48] = 0x5A;
+        send_mls(mid::sfco::WorldReport, wrep);
+
+        inbox[303].clear();
+        auto plain_gl_out = mls_rt.feed(rt_message(0x0b, wrap_med(mid::sfco::Games, ch_page)));
+        require(!plain_gl_out.close && plain_gl_out.medius.size() == 1,
+                "SFLS MLS accepts plain 0x0B GetGames_ExtraInfo when secure_ && sfco_ready_");
+        srv.on_frame(303, plain_gl_out.medius[0]);
+        require(get_i32(inbox[303].back().body, 0x18) == 0 &&
+                    get_i32(inbox[303].back().body, 0x1c) == sfls_world &&
+                    inbox[303].back().body[0x24] == 8 && inbox[303].back().body[0xa0] == 0x5A,
+                "SFLS GetGames_ExtraInfo returns 8-player room and WorldReport GameStats");
+
+        auto ginfo_req = original_request(0x2c, "gi", sfls_skey);
+        put_i32(ginfo_req, 0x28, sfls_world);
+        send_mls(mid::sfco::GameInfo, ginfo_req);
+        require(inbox[303].back().type == mid::sfco::GameInfoResponse &&
+                    get_i32(inbox[303].back().body, 0x1c) == 21514 &&
+                    get_i32(inbox[303].back().body, 0x24) == 8 &&
+                    inbox[303].back().body[0x34] == 0x5A,
+                "SFLS GetGameInfo returns 21514 world details");
+
+        auto sfls_jg = request::join_game(sfls_skey, static_cast<std::uint32_t>(sfls_world), "");
+        put_i32(sfls_jg, 0x50, 4);
+        send_mls(mid::JoinGameRequest, sfls_jg);
+        const auto& jgr = inbox[303].back().body;
+        rtcrypto::Block dme_mod{};
+        std::copy_n(jgr.begin() + 0x58, 64, dme_mod.begin());
+        require(get_i32(jgr, 0x18) == 0 && get_i32(jgr, 0x20) == 3 && get_i32(jgr, 0x38) == 10074 &&
+                    dme_mod == key_sfls.n,
+                "SFLS JoinGameResponse points to SfcoDmeServer 10074 with 21514 RSA modulus");
+
+        // 5. Loopback 2-player SFLS (21514 + 21513) SfcoDmeServer match relay!
+        SfcoDmeServer dme("127.0.0.1", 0x7f000001u, 0, 0, shared_pool);
+        std::string err;
+        if (dme.start(&err)) {
+            std::atomic<bool> stop_dme{false};
+            std::thread dme_thread([&] {
+                while (!stop_dme) dme.poll(2);
+            });
+            struct JoinGuard {
+                std::atomic<bool>& stop;
+                std::thread& t;
+                ~JoinGuard() {
+                    stop = true;
+                    if (t.joinable()) t.join();
+                }
+            } guard{stop_dme, dme_thread};
+
+            struct Peer {
+                TcpRawClient tcp;
+                UdpSocket udp;
+                rtcrypto::Block rc{};
+                std::uint16_t pid = 0;
+                std::uint16_t srv_udp = 0;
+            };
+            auto connect_peer = [&](Peer& peer, std::int32_t app_id, const rtcrypto::RsaKey& client_rsa) {
+                require(peer.tcp.start_loopback(dme.tcp_port()), "SFLS DME TCP connect");
+                require(peer.udp.open(0x7f000001u, 0, &err), "SFLS DME UDP open");
+                require(peer.tcp.queue(make_cert_hello(cert_sfls_us), 65536), "SFLS DME hello");
+                auto rx = [&](std::size_t n) {
+                    std::vector<std::uint8_t> acc;
+                    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                    while (acc.size() < n && std::chrono::steady_clock::now() < dl) {
+                        peer.tcp.poll(acc);
+                        if (acc.size() < n) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                    return acc;
+                };
+                require(rx(7) == std::vector<std::uint8_t>{0x25, 4, 0, 113, 0, 1, 0}, "SFLS DME ServerHello");
+                rtcrypto::Block dummy{};
+                dummy.fill(0x21);
+                require(peer.tcp.queue(
+                            encrypted_message(0x12, {client_rsa.n.begin(), client_rsa.n.end()}, 7, dummy, &key_sfls.n),
+                            65536),
+                        "SFLS DME 0x12");
+                const auto k93 = rx(71);
+                require(k93.size() == 71 && k93[0] == 0x93, "SFLS DME 0x93");
+                std::vector<std::uint8_t> dec(k93.begin() + 7, k93.end());
+                rtcrypto::rsa_decrypt(client_rsa, dec);
+                std::copy_n(dec.begin(), 64, peer.rc.begin());
+
+                std::vector<std::uint8_t> c15(106, 0);
+                put_i32(c15, 0, sfls_world);
+                put_i32(c15, 4, app_id);
+                put_str(c15, 72, 17, sfls_skey);
+                require(peer.tcp.queue(encrypted_message(0x15, c15, 3, peer.rc), 65536), "SFLS DME 0x15");
+                const auto acc = open_messages(rx(31 + 25), peer.rc);
+                require(acc.size() == 2 && acc[0].type == 0x07 && acc[1].type == 0x18, "SFLS DME 0x07 + 0x18");
+                peer.pid = static_cast<std::uint16_t>(acc[0].data[0] | (acc[0].data[1] << 8));
+                peer.srv_udp = static_cast<std::uint16_t>(acc[1].data[16] | (acc[1].data[17] << 8));
+
+                std::vector<std::uint8_t> c16(32, 0);
+                put_i32(c16, 0, sfls_world);
+                put_i32(c16, 4, app_id);
+                peer.udp.send_to(0x7f000001u, peer.srv_udp, encrypted_message(0x16, c16, 3, peer.rc));
+                std::optional<UdpSocket::Datagram> urep;
+                const auto udl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (!urep && std::chrono::steady_clock::now() < udl) {
+                    urep = peer.udp.receive();
+                    if (!urep) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                require(urep.has_value(), "SFLS DME 0x19 Aux UDP accept");
+                require(peer.tcp.queue(rt_message(0x97, {}), 65536), "SFLS DME 0x97 ready");
+                require(!open_messages(rx(9), peer.rc).empty(), "SFLS DME 0x1A complete");
+            };
+
+            Peer host_p, join_p;
+            connect_peer(host_p, 21514, key_sfco);
+            connect_peer(join_p, 21513, key_sfls);
+            require(host_p.pid == 0 && join_p.pid == 1, "SFLS DME assigns player IDs 0 and 1");
+
+            const std::vector<std::uint8_t> pkt = {0x53, 0x46, 0x4C, 0x53, 0x01};
+            join_p.udp.send_to(0x7f000001u, join_p.srv_udp, encrypted_message(0x02, pkt, 3, join_p.rc));
+            std::optional<UdpSocket::Datagram> got;
+            const auto rdl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!got && std::chrono::steady_clock::now() < rdl) {
+                got = host_p.udp.receive();
+                if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            require(got.has_value() && got->bytes[0] == 0x83 && got->bytes[7] == 1 && got->bytes[8] == 0,
+                    "SFLS 2-player DME Aux UDP packet relayed");
+            const std::uint32_t rh = got->bytes[3] | (static_cast<std::uint32_t>(got->bytes[4]) << 8) |
+                                     (static_cast<std::uint32_t>(got->bytes[5]) << 16) |
+                                     (static_cast<std::uint32_t>(got->bytes[6]) << 24);
+            std::vector<std::uint8_t> rbody(got->bytes.begin() + 9, got->bytes.end());
+            rtcrypto::rc_decrypt(host_p.rc, rh, rbody);
+            require(rtcrypto::rt_hash(rbody, 3) == rh && rbody == pkt,
+                    "SFLS host decrypts joiner DME UDP packet cleanly");
+
+            // Plain 0x02 ((type & 0x80) == 0) DME TCP broadcast when c.secure && c.ready:
+            require(host_p.tcp.queue(rt_message(0x02, pkt), 65536), "SFLS DME plain 0x02 send");
+            std::vector<std::uint8_t> h_sink;
+            std::vector<std::uint8_t> jrx;
+            const auto pdl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (jrx.size() < 9 + pkt.size() && std::chrono::steady_clock::now() < pdl) {
+                host_p.tcp.poll(h_sink);
+                join_p.tcp.poll(jrx);
+                if (jrx.size() < 9 + pkt.size()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            require(jrx.size() == 9 + pkt.size() && jrx[0] == 0x83 && jrx[7] == 0 && jrx[8] == 0,
+                    "SFLS DME relays plain 0x02 gameplay frame from player 0");
+            const std::uint32_t jh = jrx[3] | (static_cast<std::uint32_t>(jrx[4]) << 8) |
+                                     (static_cast<std::uint32_t>(jrx[5]) << 16) |
+                                     (static_cast<std::uint32_t>(jrx[6]) << 24);
+            std::vector<std::uint8_t> jbody(jrx.begin() + 9, jrx.end());
+            rtcrypto::rc_decrypt(join_p.rc, jh, jbody);
+            require(rtcrypto::rt_hash(jbody, 3) == jh && jbody == pkt,
+                    "SFLS joiner decrypts plain-origin DME TCP broadcast cleanly");
+        }
+
+        std::vector<std::uint8_t> prep(0x118, 0);
+        put_str(prep, 0, 17, sfls_skey);
+        put_i32(prep, 0x14, sfls_world);
+        send_mls(mid::PlayerReport, prep);
+
+        std::vector<std::uint8_t> erep(0x7c, 0);
+        put_str(erep, 0, 17, sfls_skey);
+        put_i32(erep, 0x14, sfls_world);
+        send_mls(mid::EndGameReport, erep);
+        require(srv.games().empty(), "SFLS host EndGameReport closes world cleanly");
+
+        srv.on_disconnect(304);
+    }
+    srv.on_disconnect(303);
+
+    // 6. Passive PPSSPP OpenPSID detection on SFLS (DnasSignature + AccountLogin -> zero CheatQuery probes on MLS).
+    {
+        srv.on_connect(311, 0x0a01017au, ClientKind::Original);
+        srv.set_conn_sfco_rsa_public_key(311, key_sfls.n);
+        require(srv.accept_original_client(311, 21514, "RT 1.13, software id 21514"), "SFLS PPSSPP MAS accepted");
+        srv.on_frame(311, Frame{mid::sfco::SessionBegin, original_request(0x28, "psb", "")});
+        const std::string psk = get_str(inbox[311].back().body, 0x1c, 17);
+        srv.on_frame(311, Frame{mid::GetPolicy, request::policy(psk, false)});
+        auto ppsspp_sig = original_request(0x4d, "psig", psk);
+        put_i32(ppsspp_sig, 0x28, 32);
+        const std::array<std::uint8_t, 16> ppsspp_psid = {
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x93, 0xb0, 0xcc, 0x6e, 0xd1, 0x32, 0x27, 0x85, 0x0f, 0x9d};
+        std::copy(ppsspp_psid.begin(), ppsspp_psid.end(), ppsspp_sig.begin() + 0x2d);
+        srv.on_frame(311, Frame{mid::DnasSignature, ppsspp_sig});
+        srv.on_frame(311, Frame{mid::AccountRegistration, request::registration(psk, "LianXing", "shadow-pw-2")});
+        srv.on_frame(311, Frame{mid::AccountLogin, request::login(psk, "LianXing", "shadow-pw-2")});
+        require(get_i32(inbox[311].back().body, 0x18) == 0, "SFLS PPSSPP user logged in");
+        srv.on_disconnect(311);
+
+        srv.on_connect(312, 0x0a01017au, ClientKind::Original);
+        srv.set_conn_sfco_rsa_public_key(312, key_sfls.n);
+        require(srv.accept_original_client(312, 21514, "RT 1.13, software id 21514", psk), "SFLS PPSSPP MLS resumed");
+        inbox[312].clear();
+        srv.on_frame(312, Frame{mid::AccountUpdateStats, original_request(msize::AccountUpdateStats, "pst", psk)});
+        std::string plat;
+        for (const auto& ps : srv.admin_sessions()) {
+            if (ps.name == "LianXing") plat = ps.platform_label;
+        }
+        require(inbox[312].size() == 1 && inbox[312][0].type == mid::AccountUpdateStatsResponse && plat == "PPSSPP",
+                "SFLS PPSSPP OpenPSID detected passively across MAS->MLS handoff with zero CheatQuery probes");
+        srv.on_disconnect(312);
+    }
+    std::filesystem::remove(missions_base);
+    std::filesystem::remove(std::filesystem::path(missions_base.string() + ".files"));
+}
+
 void test_online_server() {
     test_hashes();
     test_discord_and_mission_decode();
@@ -7309,6 +8092,7 @@ void test_online_server() {
     test_combat_ops_lobby();
     test_combat_ops_games();
     test_combat_ops_vita_signin_svo_and_dme();
+    test_logans_shadow_online();
     test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();

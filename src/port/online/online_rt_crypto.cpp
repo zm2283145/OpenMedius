@@ -543,6 +543,9 @@ std::vector<SfcoCertKey> read_sfco_elf_keys(std::span<const std::uint8_t> elf) {
                         const std::string_view view(reinterpret_cast<const char*>(entry.cert.data()), entry.cert.size());
                         if (view.find("21064") != std::string_view::npos) entry.app_id = 21064;
                         else if (view.find("21074") != std::string_view::npos) entry.app_id = 21074;
+                        else if (view.find("21514") != std::string_view::npos) entry.app_id = 21514;
+                        else if (view.find("21513") != std::string_view::npos) entry.app_id = 21513;
+                        else if (view.find("21060") != std::string_view::npos) entry.app_id = 21060;
                         break;
                     }
                 }
@@ -651,6 +654,9 @@ SfcoCertKey parse_sfco_cert_key(std::string_view text) {
         const std::string_view view(reinterpret_cast<const char*>(out.cert.data()), out.cert.size());
         if (view.find("21064") != std::string_view::npos) out.app_id = 21064;
         else if (view.find("21074") != std::string_view::npos) out.app_id = 21074;
+        else if (view.find("21514") != std::string_view::npos) out.app_id = 21514;
+        else if (view.find("21513") != std::string_view::npos) out.app_id = 21513;
+        else if (view.find("21060") != std::string_view::npos) out.app_id = 21060;
     }
     return out;
 }

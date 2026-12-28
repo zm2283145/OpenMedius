@@ -5,6 +5,7 @@
 #include "rcuya/rcuya_module.hpp"
 #include "sfos/sfos_module.hpp"
 #include "sfco/sfco_module.hpp"
+#include "sfls/sfls_module.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -464,7 +465,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
     case rtmsg::ClientConnectTcp:
     case rtmsg::ClientConnectUdp: {
         if (sfco_hello_) {
-            if ((p.size() != 72 && p.size() != 89 && p.size() != 106) || !games::is_sfco(get_i32(p, 4))) {
+            if ((p.size() != 72 && p.size() != 89 && p.size() != 106) || !games::is_psp_syphon(get_i32(p, 4))) {
                 char diag[128];
                 std::snprintf(diag, sizeof diag, "rt: invalid Combat Ops connect (len=%zu app=%d), closing",
                               p.size(), p.size() >= 8 ? static_cast<int>(get_i32(p, 4)) : 0);
@@ -496,7 +497,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             return;
         }
         const auto app_id = get_i32(p, 5);
-        if (games::is_sfco(app_id)) {
+        if (games::is_psp_syphon(app_id)) {
             out.log.push_back("rt: Combat Ops requires a secure hello, closing");
             out.close = true;
             return;

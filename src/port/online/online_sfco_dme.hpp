@@ -9,6 +9,7 @@
 #include "online_server.hpp"
 #include "online_tcp.hpp"
 #include "sfco/sfco_module.hpp"
+#include "sfls/sfls_module.hpp"
 
 #include <algorithm>
 #include <array>
@@ -471,7 +472,7 @@ private:
         case kRtClientConnectTcp: {
             if (!c.hello || c.connected || (c.secure && (wire_type & rtmsg::kEncrypted) == 0) ||
                 (!c.secure && (wire_type & rtmsg::kEncrypted) != 0) ||
-                (p.size() != 72 && p.size() != 89 && p.size() != 106) || !games::is_sfco(get_i32(p, 4))) {
+                (p.size() != 72 && p.size() != 89 && p.size() != 106) || !games::is_psp_syphon(get_i32(p, 4))) {
                 char diag[160];
                 std::snprintf(diag, sizeof diag,
                               "sfco dme: invalid connect on conn %u (type=0x%02x secure=%d len=%zu)",
