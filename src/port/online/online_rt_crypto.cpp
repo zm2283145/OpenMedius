@@ -629,6 +629,12 @@ SfcoCertKey parse_sfco_cert_key(std::string_view text) {
             if (hi < 0 || lo < 0) throw std::runtime_error("bad hex digit in cert=");
             out.cert.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
         }
+        if (out.cert.size() < 8 || out.cert[0] != 0x30 || out.cert[1] != 0x82 ||
+            4u + ((static_cast<std::size_t>(out.cert[2]) << 8) | out.cert[3]) != out.cert.size() ||
+            out.cert[4] != 0x30 || out.cert[5] != 0x82) {
+            throw std::runtime_error(
+                "cert= must be a complete DER X.509 Certificate (30 82 .. .. 30 82 ..), not a truncated TBSCertificate");
+        }
         const auto cert_mod = extract_der_rsa512_modulus(out.cert);
         if (!cert_mod) throw std::runtime_error("cert= does not contain a 512-bit RSA public key");
         if (*cert_mod != out.key.n) throw std::runtime_error("cert= modulus does not match n=");

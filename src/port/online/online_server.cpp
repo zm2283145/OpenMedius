@@ -2334,30 +2334,325 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         }
         empty_list(mid::sfco::ClanMessagesResponse, 0xea, 0xe9, 0x15);
         return;
-    case 0xa5: {  // FileCreate (0x1d5) -> FileCreateResponse (0xa6, 0xc8)
-        if (b.size() != 0x1d5) break;
-        std::vector<std::uint8_t> r(0xc8, 0);
-        put_i32(r, 0xac, c.account_id ? -960 : status::RequestDenied);
-        std::copy_n(b.begin() + 0x1c0, kMessageIdLength, r.begin() + 0xb0);
-        send(c.id, 0xa6, r);
-        return;
-    }
-    case 0xaa: {  // FileClose (0xc1) -> FileCloseResponse (0xab, 0xc8)
-        if (b.size() != 0xc1) break;
-        std::vector<std::uint8_t> r(0xc8, 0);
-        put_i32(r, 0xac, c.account_id ? status::Success : status::RequestDenied);
-        std::copy_n(b.begin() + 0xac, kMessageIdLength, r.begin() + 0xb0);
-        send(c.id, 0xab, r);
-        return;
-    }
-    case 0xac: {  // FileDownload (0xc1) -> FileDownloadResponse (0xad, 0x1fc: iXferStatus=3 at +0x1dc, StatusCode at +0x1e0, MessageID at +0x1e4)
-        if (b.size() != 0xc1) break;
-        std::vector<std::uint8_t> r(0x1fc, 0);
-        put_i32(r, 0x1dc, 3);  // XferComplete / end-of-transfer so callback does not wait for more chunks
-        put_i32(r, 0x1e0, c.account_id ? -960 : status::RequestDenied);
-        std::copy_n(b.begin() + 0xac, kMessageIdLength, r.begin() + 0x1e4);
-        send(c.id, 0xad, r);
-        return;
+    case 0xa5:     // FileCreate (0x1d5) -> FileCreateResponse (0xa6, 0xc8)
+    case 0xa7:     // FileUpload (0xc9) -> FileUploadServerReq (0xa9, 0x28)
+    case 0xa8:     // FileUploadResponse client->server (0x1fc) -> FileUploadServerReq (0xa9, 0x28)
+    case 0xaa:     // FileClose (0xc1) -> FileCloseResponse (0xab, 0xc8)
+    case 0xac:     // FileDownload (0xc1) -> FileDownloadResponse (0xad, 0x1fc)
+    case 0xae:     // FileDownloadStreaming (0xc1) -> FileDownloadStreamingResponse (0xaf, 0x1fc)
+    case 0xb0:     // FileDelete (0xc1) -> FileDeleteResponse (0xb1, 0x1c)
+    case 0xb2: {   // FileList (0xad) -> FileListResponse (0xb3, 0xc8)
+        ensure_sfco_files_loaded();
+        static constexpr std::int32_t kFileQuotaExceeded = -960;
+        static constexpr std::int32_t kFileInvalidFilename = -961;
+        static constexpr std::int32_t kFileDoesNotExist = -963;
+        static constexpr std::int32_t kFileNoPermissions = -964;
+        static constexpr std::size_t kMaxFileBytes = 65536;
+        static constexpr std::size_t kMaxFilesPerAccount = 16;
+
+        auto put_u16_le = [](std::span<std::uint8_t> dst, std::size_t off, std::uint16_t v) {
+            dst[off] = static_cast<std::uint8_t>(v & 0xffu);
+            dst[off + 1] = static_cast<std::uint8_t>((v >> 8) & 0xffu);
+        };
+        auto get_u16_le = [](std::span<const std::uint8_t> src, std::size_t off) -> std::uint16_t {
+            return static_cast<std::uint16_t>(src[off] | (static_cast<std::uint16_t>(src[off + 1]) << 8));
+        };
+        auto valid_fname = [](std::string_view fn) {
+            if (fn.empty() || fn.size() > 127 || fn.find("..") != std::string_view::npos) return false;
+            return std::all_of(fn.begin(), fn.end(), [](unsigned char ch) { return ch >= 0x20 && ch <= 0x7e; });
+        };
+        auto write_medius_file = [&](std::span<std::uint8_t> dst, const SfcoCloudFile& f) {
+            put_str(dst, 0x00, 128, f.filename);
+            std::copy(f.checksum.begin(), f.checksum.end(), dst.begin() + 0x80);
+            put_i32(dst, 0x90, static_cast<std::int32_t>(f.file_id));
+            put_i32(dst, 0x94, static_cast<std::int32_t>(f.data.size()));
+            put_i32(dst, 0x98, static_cast<std::int32_t>(f.created_at));
+            put_i32(dst, 0x9c, static_cast<std::int32_t>(f.owner_id));
+            put_i32(dst, 0xa0, static_cast<std::int32_t>(f.group_id));
+            put_u16_le(dst, 0xa4, f.owner_perm);
+            put_u16_le(dst, 0xa6, f.group_perm);
+            put_u16_le(dst, 0xa8, f.global_perm);
+            put_u16_le(dst, 0xaa, 0);
+        };
+        auto commit_file = [&](const std::string& fname, std::uint32_t owner_id, std::uint32_t group_id,
+                               std::uint16_t ow_perm, std::uint16_t gr_perm, std::uint16_t gl_perm,
+                               std::vector<std::uint8_t> payload) -> const SfcoCloudFile& {
+            const auto key = std::make_tuple(c.game_id, owner_id, fname);
+            auto& entry = sfco_files_[key];
+            if (entry.file_id == 0) entry.file_id = next_sfco_file_id_++;
+            entry.filename = fname;
+            entry.owner_id = owner_id;
+            entry.group_id = group_id;
+            if (entry.created_at == 0) entry.created_at = static_cast<std::uint32_t>(clock_ ? clock_() : 0);
+            entry.owner_perm = ow_perm ? ow_perm : 0x777;
+            entry.group_perm = gr_perm;
+            entry.global_perm = gl_perm;
+            entry.data = std::move(payload);
+            entry.checksum = rtcrypto::md5(entry.data);
+            save_sfco_files();
+            return entry;
+        };
+        auto count_account_files = [&](std::uint32_t owner_id) {
+            std::size_t cnt = 0;
+            for (const auto& [k, f] : sfco_files_) {
+                (void)f;
+                if (std::get<0>(k) == c.game_id && std::get<1>(k) == owner_id) ++cnt;
+            }
+            return cnt;
+        };
+        auto send_upload_req = [&](std::int32_t req_start, std::int32_t pkt_num, std::int32_t xfer_status,
+                                   std::int32_t st_code, std::span<const std::uint8_t> mid_bytes) {
+            std::vector<std::uint8_t> r(0x28, 0);
+            put_i32(r, 0x00, req_start);
+            put_i32(r, 0x04, pkt_num);
+            put_i32(r, 0x08, xfer_status);
+            put_i32(r, 0x0c, st_code);
+            std::copy_n(mid_bytes.begin(), kMessageIdLength, r.begin() + 0x10);
+            send(c.id, 0xa9, r);
+        };
+
+        if (frame.type == 0xa5) {
+            if (b.size() != 0x1d5) break;
+            std::vector<std::uint8_t> r(0xc8, 0);
+            std::copy_n(b.begin(), 0xac, r.begin());
+            std::copy_n(b.begin() + 0x1c0, kMessageIdLength, r.begin() + 0xb0);
+            const std::string fname = get_str(b, 0, 128);
+            const std::int32_t sz = get_i32(b, 0x94);
+            if (!c.account_id) {
+                put_i32(r, 0xac, status::RequestDenied);
+            } else if (!valid_fname(fname)) {
+                put_i32(r, 0xac, kFileInvalidFilename);
+            } else if (sz < 0 || static_cast<std::size_t>(sz) > kMaxFileBytes ||
+                       (!sfco_files_.contains({c.game_id, c.account_id, fname}) &&
+                        count_account_files(c.account_id) >= kMaxFilesPerAccount)) {
+                put_i32(r, 0xac, kFileQuotaExceeded);
+            } else {
+                std::vector<std::uint8_t> existing;
+                if (const auto it = sfco_files_.find({c.game_id, c.account_id, fname}); it != sfco_files_.end()) {
+                    existing = it->second.data;
+                }
+                const auto& entry = commit_file(fname, c.account_id, static_cast<std::uint32_t>(get_i32(b, 0xa0)),
+                                                get_u16_le(b, 0xa4), get_u16_le(b, 0xa6), get_u16_le(b, 0xa8),
+                                                std::move(existing));
+                write_medius_file(r, entry);
+                put_i32(r, 0x94, sz);
+                put_i32(r, 0xac, status::Success);
+            }
+            send(c.id, 0xa6, r);
+            return;
+        }
+        if (frame.type == 0xa7) {
+            if (b.size() != 0xc9) break;
+            const auto mid_span = b.subspan(0xb4, kMessageIdLength);
+            const std::string fname = get_str(b, 0, 128);
+            const std::int32_t total_sz = get_i32(b, 0x94);
+            const std::int32_t req_start = std::max<std::int32_t>(0, get_i32(b, 0xb0));
+            if (!c.account_id) {
+                send_upload_req(0, 0, 0, status::RequestDenied, mid_span);
+                return;
+            }
+            if (!valid_fname(fname)) {
+                send_upload_req(0, 0, 0, kFileInvalidFilename, mid_span);
+                return;
+            }
+            if (total_sz < 0 || static_cast<std::size_t>(total_sz) > kMaxFileBytes ||
+                (!sfco_files_.contains({c.game_id, c.account_id, fname}) &&
+                 count_account_files(c.account_id) >= kMaxFilesPerAccount)) {
+                send_upload_req(0, 0, 0, kFileQuotaExceeded, mid_span);
+                return;
+            }
+            if (total_sz == 0) {
+                commit_file(fname, c.account_id, static_cast<std::uint32_t>(get_i32(b, 0xa0)),
+                            get_u16_le(b, 0xa4), get_u16_le(b, 0xa6), get_u16_le(b, 0xa8), {});
+                send_upload_req(0, 0, 3, status::Success, mid_span);
+                return;
+            }
+            if (c.sfco_uploads.size() >= 4) c.sfco_uploads.erase(c.sfco_uploads.begin());
+            Conn::SfcoActiveUpload up;
+            up.filename = fname;
+            up.owner_id = c.account_id;
+            up.group_id = static_cast<std::uint32_t>(get_i32(b, 0xa0));
+            up.owner_perm = get_u16_le(b, 0xa4);
+            up.group_perm = get_u16_le(b, 0xa6);
+            up.global_perm = get_u16_le(b, 0xa8);
+            up.expected_size = static_cast<std::uint32_t>(total_sz);
+            up.data.reserve(up.expected_size);
+            c.sfco_uploads[get_str(mid_span, 0, kMessageIdLength)] = std::move(up);
+            send_upload_req(req_start, 0, 1, status::Success, mid_span);
+            return;
+        }
+        if (frame.type == 0xa8) {
+            if (b.size() != 0x1fc) break;
+            const auto mid_span = b.subspan(0x1e4, kMessageIdLength);
+            if (!c.account_id) {
+                send_upload_req(0, 0, 0, status::RequestDenied, mid_span);
+                return;
+            }
+            const std::string mid_key = get_str(mid_span, 0, kMessageIdLength);
+            auto it = c.sfco_uploads.find(mid_key);
+            if (it == c.sfco_uploads.end() && c.sfco_uploads.size() == 1) it = c.sfco_uploads.begin();
+            if (it == c.sfco_uploads.end()) {
+                send_upload_req(0, 0, 0, kFileDoesNotExist, mid_span);
+                return;
+            }
+            const std::int32_t start_off = get_i32(b, 0x1d0);
+            const std::int32_t dsize = get_i32(b, 0x1d4);
+            const std::int32_t pkt_num = get_i32(b, 0x1d8);
+            const std::int32_t cli_xfer = get_i32(b, 0x1dc);
+            const std::int32_t cli_status = get_i32(b, 0x1e0);
+            if (cli_status < 0 || start_off < 0 || dsize < 0 || dsize > 464 ||
+                static_cast<std::size_t>(start_off + dsize) > kMaxFileBytes) {
+                c.sfco_uploads.erase(it);
+                send_upload_req(0, pkt_num + 1, 0, kFileQuotaExceeded, mid_span);
+                return;
+            }
+            auto& up = it->second;
+            const auto needed = static_cast<std::size_t>(start_off + dsize);
+            if (up.data.size() < needed) up.data.resize(needed, 0);
+            std::copy_n(b.begin(), static_cast<std::size_t>(dsize), up.data.begin() + start_off);
+            if (up.data.size() >= up.expected_size || dsize < 464 || cli_xfer == 3) {
+                if (up.expected_size > 0 && up.data.size() > up.expected_size) up.data.resize(up.expected_size);
+                const auto final_len = static_cast<std::int32_t>(up.data.size());
+                commit_file(up.filename, up.owner_id, up.group_id, up.owner_perm, up.group_perm, up.global_perm,
+                            std::move(up.data));
+                c.sfco_uploads.erase(it);
+                send_upload_req(final_len, pkt_num + 1, 3, status::Success, mid_span);
+            } else {
+                send_upload_req(static_cast<std::int32_t>(up.data.size()), pkt_num + 1, 2, status::Success, mid_span);
+            }
+            return;
+        }
+        if (frame.type == 0xaa) {
+            if (b.size() != 0xc1) break;
+            std::vector<std::uint8_t> r(0xc8, 0);
+            std::copy_n(b.begin(), 0xac, r.begin());
+            std::copy_n(b.begin() + 0xac, kMessageIdLength, r.begin() + 0xb0);
+            if (!c.account_id) {
+                put_i32(r, 0xac, status::RequestDenied);
+            } else {
+                const std::string fname = get_str(b, 0, 128);
+                const std::int32_t req_owner = get_i32(b, 0x9c);
+                const std::uint32_t owner_id = req_owner > 0 ? static_cast<std::uint32_t>(req_owner) : c.account_id;
+                if (const auto it = sfco_files_.find({c.game_id, owner_id, fname}); it != sfco_files_.end()) {
+                    write_medius_file(r, it->second);
+                }
+                put_i32(r, 0xac, status::Success);
+            }
+            send(c.id, 0xab, r);
+            return;
+        }
+        if (frame.type == 0xac || frame.type == 0xae) {
+            if (b.size() != 0xc1) break;
+            const std::uint16_t resp_id = (frame.type == 0xae) ? 0xaf : 0xad;
+            const auto mid_span = b.subspan(0xac, kMessageIdLength);
+            if (!c.account_id) {
+                std::vector<std::uint8_t> r(0x1fc, 0);
+                put_i32(r, 0x1dc, 0);  // XFER_ERROR
+                put_i32(r, 0x1e0, status::RequestDenied);
+                std::copy_n(mid_span.begin(), kMessageIdLength, r.begin() + 0x1e4);
+                send(c.id, resp_id, r);
+                return;
+            }
+            const std::string fname = get_str(b, 0, 128);
+            const std::int32_t req_owner = get_i32(b, 0x9c);
+            const std::uint32_t owner_id = req_owner > 0 ? static_cast<std::uint32_t>(req_owner) : c.account_id;
+            auto it = sfco_files_.find({c.game_id, owner_id, fname});
+            if (it == sfco_files_.end() && owner_id != c.account_id) {
+                it = sfco_files_.find({c.game_id, c.account_id, fname});
+            }
+            if (it == sfco_files_.end()) {
+                std::vector<std::uint8_t> r(0x1fc, 0);
+                put_i32(r, 0x1dc, 0);  // XFER_ERROR
+                put_i32(r, 0x1e0, kFileDoesNotExist);  // -963 FILE_DOES_NOT_EXIST
+                std::copy_n(mid_span.begin(), kMessageIdLength, r.begin() + 0x1e4);
+                send(c.id, resp_id, r);
+                return;
+            }
+            const auto& data = it->second.data;
+            if (data.empty()) {
+                std::vector<std::uint8_t> r(0x1fc, 0);
+                put_i32(r, 0x1dc, 3);  // XFER_END
+                put_i32(r, 0x1e0, status::Success);
+                std::copy_n(mid_span.begin(), kMessageIdLength, r.begin() + 0x1e4);
+                send(c.id, resp_id, r);
+                return;
+            }
+            std::size_t off = 0;
+            std::int32_t pkt = 0;
+            while (off < data.size()) {
+                const std::size_t chunk = std::min<std::size_t>(464, data.size() - off);
+                const bool is_last = (off + chunk >= data.size());
+                const std::int32_t xfer = is_last ? 3 : (pkt == 0 ? 1 : 2);
+                std::vector<std::uint8_t> r(0x1fc, 0);
+                std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(off), chunk, r.begin());
+                put_i32(r, 0x1d0, static_cast<std::int32_t>(off));
+                put_i32(r, 0x1d4, static_cast<std::int32_t>(chunk));
+                put_i32(r, 0x1d8, pkt++);
+                put_i32(r, 0x1dc, xfer);
+                put_i32(r, 0x1e0, status::Success);
+                std::copy_n(mid_span.begin(), kMessageIdLength, r.begin() + 0x1e4);
+                send(c.id, resp_id, r);
+                off += chunk;
+            }
+            return;
+        }
+        if (frame.type == 0xb0) {
+            if (b.size() != 0xc1) break;
+            std::vector<std::uint8_t> r(0x1c, 0);
+            std::copy_n(b.begin() + 0xac, kMessageIdLength, r.begin() + 0x04);
+            if (!c.account_id) {
+                put_i32(r, 0x00, status::RequestDenied);
+            } else {
+                const std::string fname = get_str(b, 0, 128);
+                const std::int32_t req_owner = get_i32(b, 0x9c);
+                const std::uint32_t owner_id = req_owner > 0 ? static_cast<std::uint32_t>(req_owner) : c.account_id;
+                if (owner_id != c.account_id) {
+                    put_i32(r, 0x00, kFileNoPermissions);
+                } else if (sfco_files_.erase({c.game_id, c.account_id, fname}) > 0) {
+                    save_sfco_files();
+                    put_i32(r, 0x00, status::Success);
+                } else {
+                    put_i32(r, 0x00, kFileDoesNotExist);
+                }
+            }
+            send(c.id, 0xb1, r);
+            return;
+        }
+        if (frame.type == 0xb2) {
+            if (b.size() != 0xad) break;
+            const auto mid_span = b.subspan(0x98, kMessageIdLength);
+            if (!c.account_id) {
+                std::vector<std::uint8_t> r(0xc8, 0);
+                put_i32(r, 0xac, status::RequestDenied);
+                std::copy_n(mid_span.begin(), kMessageIdLength, r.begin() + 0xb0);
+                r[0xc5] = 1;
+                send(c.id, 0xb3, r);
+                return;
+            }
+            const std::int32_t req_owner = get_i32(b, 0x80);
+            const std::uint32_t owner_id = req_owner > 0 ? static_cast<std::uint32_t>(req_owner) : c.account_id;
+            std::vector<const SfcoCloudFile*> matches;
+            for (const auto& [k, f] : sfco_files_) {
+                if (std::get<0>(k) == c.game_id && std::get<1>(k) == owner_id) matches.push_back(&f);
+            }
+            if (matches.empty()) {
+                std::vector<std::uint8_t> r(0xc8, 0);
+                put_i32(r, 0xac, kMediusNoResult);
+                std::copy_n(mid_span.begin(), kMessageIdLength, r.begin() + 0xb0);
+                r[0xc5] = 1;
+                send(c.id, 0xb3, r);
+                return;
+            }
+            for (std::size_t i = 0; i < matches.size(); ++i) {
+                std::vector<std::uint8_t> r(0xc8, 0);
+                write_medius_file(r, *matches[i]);
+                put_i32(r, 0xac, status::Success);
+                std::copy_n(mid_span.begin(), kMessageIdLength, r.begin() + 0xb0);
+                r[0xc5] = (i + 1 == matches.size()) ? 1 : 0;
+                send(c.id, 0xb3, r);
+            }
+            return;
+        }
     }
     }
     unsigned msg_class = 1, msg_id = frame.type;
@@ -2375,6 +2670,107 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
     std::snprintf(desc, sizeof desc, "Combat Ops: unhandled Medius request class %u id 0x%02x (%zu bytes)",
                   msg_class, msg_id, b.size());
     log(desc);
+}
+
+void OmegaServer::ensure_sfco_files_loaded() {
+    if (sfco_files_loaded_) return;
+    sfco_files_loaded_ = true;
+    if (sfco_missions_.file().empty()) return;
+    std::filesystem::path p = sfco_missions_.file();
+    p += ".files";
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return;
+    std::vector<std::uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (buf.size() < 12 || buf[0] != 'S' || buf[1] != 'F' || buf[2] != 'C' || buf[3] != 'F') return;
+    auto rd_u32 = [&](std::size_t& off, std::uint32_t& v) {
+        if (off + 4 > buf.size()) return false;
+        v = static_cast<std::uint32_t>(buf[off]) | (static_cast<std::uint32_t>(buf[off + 1]) << 8) |
+            (static_cast<std::uint32_t>(buf[off + 2]) << 16) | (static_cast<std::uint32_t>(buf[off + 3]) << 24);
+        off += 4;
+        return true;
+    };
+    auto rd_u16 = [&](std::size_t& off, std::uint16_t& v) {
+        if (off + 2 > buf.size()) return false;
+        v = static_cast<std::uint16_t>(buf[off]) | static_cast<std::uint16_t>(buf[off + 1] << 8);
+        off += 2;
+        return true;
+    };
+    auto rd_str = [&](std::size_t& off, std::string& s) {
+        std::uint16_t len = 0;
+        if (!rd_u16(off, len) || off + len > buf.size()) return false;
+        s.assign(reinterpret_cast<const char*>(buf.data() + off), len);
+        off += len;
+        return true;
+    };
+    std::size_t off = 4;
+    std::uint32_t ver = 0, count = 0;
+    if (!rd_u32(off, ver) || ver != 1 || !rd_u32(off, count) || count > 100000) return;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::string gid;
+        SfcoCloudFile f;
+        std::uint32_t dlen = 0;
+        if (!rd_str(off, gid) || !rd_str(off, f.filename) || !rd_u32(off, f.file_id) || !rd_u32(off, f.owner_id) ||
+            !rd_u32(off, f.group_id) || !rd_u32(off, f.created_at) || !rd_u16(off, f.owner_perm) ||
+            !rd_u16(off, f.group_perm) || !rd_u16(off, f.global_perm) || !rd_u32(off, dlen) ||
+            dlen > 65536 || off + dlen > buf.size()) {
+            break;
+        }
+        f.data.assign(buf.begin() + static_cast<std::ptrdiff_t>(off),
+                      buf.begin() + static_cast<std::ptrdiff_t>(off + dlen));
+        off += dlen;
+        f.checksum = rtcrypto::md5(f.data);
+        if (f.file_id >= next_sfco_file_id_) next_sfco_file_id_ = f.file_id + 1;
+        sfco_files_[{std::move(gid), f.owner_id, f.filename}] = std::move(f);
+    }
+}
+
+void OmegaServer::save_sfco_files() const {
+    if (sfco_missions_.file().empty()) return;
+    std::filesystem::path p = sfco_missions_.file();
+    p += ".files";
+    std::filesystem::path tmp = p;
+    tmp += ".tmp";
+    std::vector<std::uint8_t> out = {'S', 'F', 'C', 'F'};
+    auto wr_u32 = [&](std::uint32_t v) {
+        out.push_back(static_cast<std::uint8_t>(v & 0xffu));
+        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xffu));
+        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xffu));
+        out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xffu));
+    };
+    auto wr_u16 = [&](std::uint16_t v) {
+        out.push_back(static_cast<std::uint8_t>(v & 0xffu));
+        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xffu));
+    };
+    auto wr_str = [&](std::string_view s) {
+        const auto len = static_cast<std::uint16_t>(std::min<std::size_t>(s.size(), 65535));
+        wr_u16(len);
+        out.insert(out.end(), s.begin(), s.begin() + static_cast<std::ptrdiff_t>(len));
+    };
+    wr_u32(1);
+    wr_u32(static_cast<std::uint32_t>(sfco_files_.size()));
+    for (const auto& [k, f] : sfco_files_) {
+        wr_str(std::get<0>(k));
+        wr_str(f.filename);
+        wr_u32(f.file_id);
+        wr_u32(f.owner_id);
+        wr_u32(f.group_id);
+        wr_u32(f.created_at);
+        wr_u16(f.owner_perm);
+        wr_u16(f.group_perm);
+        wr_u16(f.global_perm);
+        wr_u32(static_cast<std::uint32_t>(f.data.size()));
+        out.insert(out.end(), f.data.begin(), f.data.end());
+    }
+    if (std::ofstream fs(tmp, std::ios::binary | std::ios::trunc); fs) {
+        fs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+        fs.close();
+        std::error_code ec;
+        std::filesystem::rename(tmp, p, ec);
+        if (ec) {
+            std::filesystem::remove(p, ec);
+            std::filesystem::rename(tmp, p, ec);
+        }
+    }
 }
 
 void OmegaServer::on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req) {

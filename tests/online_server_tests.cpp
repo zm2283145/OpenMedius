@@ -5977,6 +5977,26 @@ void test_combat_ops_vita_signin_svo_and_dme() {
             bad_cert_threw = true;
         }
         require(bad_cert_threw, "parse_sfco_cert_key rejects mismatched DER certificate modulus");
+        // Verify truncated inner TBSCertificate (30 82 .. .. A0 03 .. instead of outer signed 30 82 .. .. 30 82 ..) is rejected!
+        auto trunc_tbs = std::vector<std::uint8_t>(cert_us.begin() + 4, cert_us.end());
+        trunc_tbs[4] = 0xa0;
+        bool trunc_threw = false;
+        try {
+            (void)rtcrypto::parse_sfco_cert_key(
+                "app_id=21064\nn=0x" + rtcrypto::to_hex_be(key_us.n) + "\nd=0x" + rtcrypto::to_hex_be(key_us.d) +
+                "\ncert=0x" + bytes_hex(trunc_tbs) + "\n");
+        } catch (const std::exception&) {
+            trunc_threw = true;
+        }
+        require(trunc_threw, "parse_sfco_cert_key rejects truncated TBSCertificate lacking outer Certificate SEQUENCE");
+
+        // Verify SSL 3.0 client alert logging includes alert level and description!
+        SfcoSsl3Session alert_ssl(cert_us, key_us);
+        const std::uint8_t fatal_bad_cert[] = {21, 3, 0, 0, 2, 2, 42};
+        const auto alert_out = alert_ssl.feed(fatal_bad_cert);
+        require(alert_out.error && alert_out.closed &&
+                    alert_out.log == "ssl3: client alert level=2 desc=42",
+                "SfcoSsl3Session logs SSL 3.0 client alert level and description");
     }
 
     // 2. NP Ticket v2.1 (Vita PSN + PPSSPP 0xF8 with trailing zero padding), reserved IDs 10..12, and OpenPSID binding.
@@ -6795,14 +6815,101 @@ void test_combat_ops_vita_signin_svo_and_dme() {
                 "Offline PlayerInfo returns status 0 and offline state 0");
         inbox[203].clear();
 
+        // 1) Missing file on FileDownload (0xAC -> 0xAD) MUST return StatusCode = -963 (FILE_DOES_NOT_EXIST) and XferStatus = 0 (XFER_ERROR)!
         std::vector<std::uint8_t> fdl(0xc1, 0);
+        put_str(fdl, 0x00, 128, "BonusPvP.dat");
         put_str(fdl, 0xac, 21, "fdl1");
         srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(0xac, fdl), 3, mls_rc)).medius.at(0));
         require(inbox[203].back().type == 0xad && inbox[203].back().body.size() == 0x1fc &&
-                    get_i32(inbox[203].back().body, 0x1dc) == 3 &&
-                    get_i32(inbox[203].back().body, 0x1e0) < 0 &&
+                    get_i32(inbox[203].back().body, 0x1dc) == 0 &&
+                    get_i32(inbox[203].back().body, 0x1e0) == -963 &&
                     get_str(inbox[203].back().body, 0x1e4, 21) == "fdl1",
-                "FileDownload (0xAC -> 0xAD) returns XferComplete=3 immediately when no cloud file exists");
+                "Missing FileDownload (0xAC -> 0xAD) returns StatusCode=-963 (FILE_DOES_NOT_EXIST) and XferStatus=0");
+        inbox[203].clear();
+
+        // 2) Full multi-chunk FileCreate (0xA5->0xA6) + FileUpload (0xA7->0xA9, 3x 0xA8->0xA9) + FileClose (0xAA->0xAB) +
+        //    FileDownload (0xAC->3x 0xAD) + FileDelete (0xB0->0xB1)!
+        std::vector<std::uint8_t> bonus_data(1000);
+        for (std::size_t i = 0; i < bonus_data.size(); ++i) bonus_data[i] = static_cast<std::uint8_t>((i * 37 + 11) & 0xff);
+        std::vector<std::uint8_t> fc_req(0x1d5, 0);
+        put_str(fc_req, 0x00, 128, "BonusPvP.dat");
+        put_i32(fc_req, 0x94, static_cast<std::int32_t>(bonus_data.size()));
+        put_str(fc_req, 0x1c0, 21, "fcr1");
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(0xa5, fc_req), 3, mls_rc)).medius.at(0));
+        require(inbox[203].back().type == 0xa6 && inbox[203].back().body.size() == 0xc8 &&
+                    get_i32(inbox[203].back().body, 0xac) == 0 &&
+                    get_str(inbox[203].back().body, 0xb0, 21) == "fcr1",
+                "FileCreate (0xA5 -> 0xA6) succeeds");
+        inbox[203].clear();
+
+        std::vector<std::uint8_t> fu_req(0xc9, 0);
+        put_str(fu_req, 0x00, 128, "BonusPvP.dat");
+        put_i32(fu_req, 0x94, static_cast<std::int32_t>(bonus_data.size()));
+        put_i32(fu_req, 0xb0, 0);
+        put_str(fu_req, 0xb4, 21, "fup1");
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(0xa7, fu_req), 3, mls_rc)).medius.at(0));
+        require(inbox[203].back().type == 0xa9 && inbox[203].back().body.size() == 0x28 &&
+                    get_i32(inbox[203].back().body, 0x00) == 0 &&
+                    get_i32(inbox[203].back().body, 0x08) == 1 &&
+                    get_i32(inbox[203].back().body, 0x0c) == 0 &&
+                    get_str(inbox[203].back().body, 0x10, 21) == "fup1",
+                "FileUpload (0xA7 -> 0xA9) requests initial chunk with XferStatus=1");
+        inbox[203].clear();
+
+        for (std::int32_t pkt = 0; pkt < 3; ++pkt) {
+            const std::size_t off = static_cast<std::size_t>(pkt) * 464;
+            const std::size_t clen = std::min<std::size_t>(464, bonus_data.size() - off);
+            std::vector<std::uint8_t> chunk_msg(0x1fc, 0);
+            std::copy_n(bonus_data.begin() + static_cast<std::ptrdiff_t>(off), clen, chunk_msg.begin());
+            put_i32(chunk_msg, 0x1d0, static_cast<std::int32_t>(off));
+            put_i32(chunk_msg, 0x1d4, static_cast<std::int32_t>(clen));
+            put_i32(chunk_msg, 0x1d8, pkt);
+            put_i32(chunk_msg, 0x1dc, pkt == 2 ? 3 : (pkt == 0 ? 1 : 2));
+            put_str(chunk_msg, 0x1e4, 21, "fup1");
+            srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(0xa8, chunk_msg), 3, mls_rc)).medius.at(0));
+            const auto& req_next = inbox[203].back().body;
+            require(inbox[203].back().type == 0xa9 && req_next.size() == 0x28 &&
+                        get_i32(req_next, 0x0c) == 0 &&
+                        get_i32(req_next, 0x08) == (pkt == 2 ? 3 : 2),
+                    "FileUploadResp (0xA8 -> 0xA9) advances XferStatus 2 -> 3");
+            inbox[203].clear();
+        }
+
+        std::vector<std::uint8_t> fcl_req(0xc1, 0);
+        put_str(fcl_req, 0x00, 128, "BonusPvP.dat");
+        put_str(fcl_req, 0xac, 21, "fcl1");
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(0xaa, fcl_req), 3, mls_rc)).medius.at(0));
+        require(inbox[203].back().type == 0xab && get_i32(inbox[203].back().body, 0x94) == 1000 &&
+                    get_i32(inbox[203].back().body, 0xac) == 0,
+                "FileClose (0xAA -> 0xAB) reports committed 1000-byte size");
+        inbox[203].clear();
+
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(0xac, fdl), 3, mls_rc)).medius.at(0));
+        require(inbox[203].size() == 3, "FileDownload streams 3 chunks (464 + 464 + 72) for 1000-byte file");
+        std::vector<std::uint8_t> reassembled;
+        for (std::size_t idx = 0; idx < 3; ++idx) {
+            const auto& bchunk = inbox[203][idx].body;
+            const std::int32_t csz = get_i32(bchunk, 0x1d4);
+            require(inbox[203][idx].type == 0xad && get_i32(bchunk, 0x1e0) == 0 &&
+                        get_i32(bchunk, 0x1dc) == (idx == 2 ? 3 : (idx == 0 ? 1 : 2)),
+                    "FileDownload chunk XferStatus is 1 -> 2 -> 3");
+            reassembled.insert(reassembled.end(), bchunk.begin(), bchunk.begin() + csz);
+        }
+        require(reassembled == bonus_data, "FileDownload reassembles exact 1000-byte payload");
+        inbox[203].clear();
+
+        std::vector<std::uint8_t> fdel(0xc1, 0);
+        put_str(fdel, 0x00, 128, "BonusPvP.dat");
+        put_str(fdel, 0xac, 21, "del1");
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(0xb0, fdel), 3, mls_rc)).medius.at(0));
+        require(inbox[203].back().type == 0xb1 && inbox[203].back().body.size() == 0x1c &&
+                    get_i32(inbox[203].back().body, 0x00) == 0 &&
+                    get_str(inbox[203].back().body, 0x04, 21) == "del1",
+                "FileDelete (0xB0 -> 0xB1) deletes file cleanly");
+        inbox[203].clear();
+        srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(0xac, fdl), 3, mls_rc)).medius.at(0));
+        require(get_i32(inbox[203].back().body, 0x1dc) == 0 && get_i32(inbox[203].back().body, 0x1e0) == -963,
+                "Deleted file returns -963 FILE_DOES_NOT_EXIST again");
         inbox[203].clear();
 
         auto ch_req = original_request(0x1a, "mch", "");

@@ -698,6 +698,12 @@ SfcoSsl3Session::Output SfcoSsl3Session::feed(std::span<const std::uint8_t> wire
             out.closed = true;
             if (frag.size() != 2 || frag[1] != 0) {
                 failed_ = out.error = true;
+                if (frag.size() >= 2) {
+                    out.log = "ssl3: client alert level=" + std::to_string(frag[0]) +
+                              " desc=" + std::to_string(frag[1]);
+                } else {
+                    out.log = "ssl3: truncated client alert (" + std::to_string(frag.size()) + " bytes)";
+                }
             }
             break;
         } else {

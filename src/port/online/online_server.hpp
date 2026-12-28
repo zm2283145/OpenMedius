@@ -873,6 +873,17 @@ private:
         std::uint32_t applied_fixes_mask = 0;
         std::uint32_t loaded_caves_mask = 0;
         std::uint32_t chat_kbd_init_world = 0;
+        struct SfcoActiveUpload {
+            std::string filename;
+            std::uint32_t owner_id = 0;
+            std::uint32_t group_id = 0;
+            std::uint16_t owner_perm = 0x777;
+            std::uint16_t group_perm = 0;
+            std::uint16_t global_perm = 0;
+            std::uint32_t expected_size = 0;
+            std::vector<std::uint8_t> data;
+        };
+        std::map<std::string, SfcoActiveUpload> sfco_uploads;
         Platform platform() const { return kind == ClientKind::Original ? Platform::Ps2 : hello.platform; }
         // The session speaks the original lobby flow: a PS2, or a native port that ran the real SessionBegin (3).
         // The older port client starts with message 27 and keeps its own meanings of 27 and 253.
@@ -1212,6 +1223,23 @@ private:
     std::string status_text(std::uint64_t now) const;
     SocialStore social_;
     SfcoMissionStore sfco_missions_;
+    struct SfcoCloudFile {
+        std::uint32_t file_id = 0;
+        std::uint32_t owner_id = 0;
+        std::uint32_t group_id = 0;
+        std::uint32_t created_at = 0;
+        std::uint16_t owner_perm = 0x777;
+        std::uint16_t group_perm = 0;
+        std::uint16_t global_perm = 0;
+        std::array<std::uint8_t, 16> checksum{};
+        std::string filename;
+        std::vector<std::uint8_t> data;
+    };
+    std::map<std::tuple<std::string, std::uint32_t, std::string>, SfcoCloudFile> sfco_files_;
+    std::uint32_t next_sfco_file_id_ = 1;
+    bool sfco_files_loaded_ = false;
+    void ensure_sfco_files_loaded();
+    void save_sfco_files() const;
     ChatFilter chat_filter_;
     struct Stop {
         Lifecycle kind = Lifecycle::None;
