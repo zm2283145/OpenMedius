@@ -1941,7 +1941,7 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             return;
         }
         auto it = std::find_if(channels_.begin(), channels_.end(), [&](const auto& item) {
-            return item.second.app_id == c.app_id;
+            return games::is_sfco(item.second.app_id);
         });
         if (it == channels_.end()) {
             ServerChannel ch;
@@ -1971,6 +1971,67 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             static_cast<std::uint32_t>(get_i32(b, 0x28)) != channel_of(c)) break;
         on_lobby_world_player_list(c, b);
         return;
+    case mid::AccountUpdateStats: {
+        if (b.size() != msize::AccountUpdateStats) break;
+        if (!valid_key() || !c.account_id) return deny(mid::AccountUpdateStatsResponse, msize::AccountUpdateStatsResponse);
+        // The PSP profile is opaque, not an Omega Strain score record.
+        c.sfco_profile.assign(b.begin() + 0x26, b.end());
+        send(c.id, mid::AccountUpdateStatsResponse, response(b, msize::AccountUpdateStatsResponse));
+        return;
+    }
+    case mid::PlayerInfo: {
+        if (b.size() != msize::GetAccountStats) break;
+        if (!valid_key() || !channel_of(c)) return deny(mid::PlayerInfoResponse, msize::GetAccountStatsResponse);
+        auto r = response(b, msize::GetAccountStatsResponse);
+        const auto* player = conn_of_account(static_cast<std::uint32_t>(get_i32(b, 0x28)));
+        if (!player || player->closing || player->game_id != "sfco" || channel_of(*player) != channel_of(c)) {
+            put_i32(r, kStatusOffset, status::AccountNotFound);
+        } else {
+            put_str(r, 0x1c, 32, player->name);
+            put_i32(r, 0x3c, player->app_id);
+            put_i32(r, 0x40, player->world_id ? 3 : 2);
+            put_i32(r, 0x44, 1);
+            std::copy(player->sfco_profile.begin(), player->sfco_profile.end(), r.begin() + 0x48);
+        }
+        send(c.id, mid::PlayerInfoResponse, r);
+        return;
+    }
+    case mid::sfco::Chat:
+    case mid::sfco::TextFilter: {
+        const bool chat = frame.type == mid::sfco::Chat;
+        const std::size_t offset = chat ? 0x32 : 0x2e;
+        const auto room = channel_of(c);
+        if (!room || !valid_key() || b.size() <= offset || b.size() > offset + 383 ||
+            get_i32(b, offset - 4) != static_cast<std::int32_t>(b.size() - offset)) break;
+        const auto text = get_str(b, offset, b.size() - offset);
+        if (text.empty() || text.size() + (b.back() == 0) != b.size() - offset) break;
+        const auto filtered = chat_filter_.apply(text);
+        if (!chat) {
+            auto r = response(b, 0x1d + filtered.size());
+            put_i32(r, 0x19, static_cast<std::int32_t>(filtered.size()));
+            std::copy(filtered.begin(), filtered.end(), r.begin() + 0x1d);
+            send(c.id, mid::sfco::TextFilterResponse, r);
+            return;
+        }
+        const auto type = get_i32(b, 0x26);
+        const auto target = get_i32(b, 0x2a);
+        if ((type != 0 && type != 1) || (type == 0 && target != 0)) break;
+        if (!chat_allowed(c, clock_ ? clock_() : 0)) return;
+        for (const auto& [id, other] : conns_) {
+            if (id == c.id || other.closing || other.game_id != "sfco" || channel_of(other) != room ||
+                (type == 1 && target != static_cast<std::int32_t>(other.account_id))) continue;
+            const auto& message = filter_for(other) ? filtered : text;
+            std::vector<std::uint8_t> r(0x30 + message.size());
+            put_i32(r, 0, type);
+            put_i32(r, 4, static_cast<std::int32_t>(c.account_id));
+            put_i32(r, 8, static_cast<std::int32_t>(clock_ ? clock_() : 0));
+            put_str(r, 0xc, 32, c.name);
+            put_i32(r, 0x2c, static_cast<std::int32_t>(message.size()));
+            std::copy(message.begin(), message.end(), r.begin() + 0x30);
+            send(id, mid::sfco::ChatReceived, r);
+        }
+        return;
+    }
     case mid::sfco::CreateGame:
         if (b.size() != 0xe8) break;
         if (!valid_key() || !channel_of(c)) return deny(mid::CreateGameResponse, msize::CreateGameResponse);
@@ -2041,7 +2102,7 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         empty_list(mid::sfco::ClanMessagesResponse, 0xea, 0xe9, 0x15);
         return;
     }
-    log("Combat Ops: invalid or unsupported request " + std::to_string(frame.type) + " on conn " + std::to_string(c.id));
+    log("Combat Ops: invalid or unsupported request " + std::to_string(frame.type));
 }
 
 void OmegaServer::on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req) {
@@ -3169,7 +3230,7 @@ void OmegaServer::on_join_channel(Conn& c, std::span<const std::uint8_t> req) {
     std::int32_t code = status::Success;
     if (!c.account_id) code = status::WMError;
     else if (it == channels_.end()) code = status::GameNotFound;
-    else if ((games::is_sfco(c.app_id) || games::is_sfco(it->second.app_id)) && c.app_id != it->second.app_id)
+    else if (games::is_sfco(c.app_id) != games::is_sfco(it->second.app_id))
         code = status::GameNotFound;
     else if (!it->second.password.empty() && get_str(req, 0x2c, 0x20) != it->second.password) code = status::InvalidPassword;
     else if (it->second.max_players > 0 && channel_of(c) != id &&
@@ -3741,7 +3802,10 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     put_i32(r, 0x1c, static_cast<std::int32_t>(account->id));  // 0x004475e0: account id -> lobby+0x2480
     put_i32(r, 0x20, 1);
     std::uint32_t login_world = 0;
-    if (conn_gid == "sfco") account_channel_.erase(c.account_id);
+    if (conn_gid == "sfco") {
+        account_channel_.erase(c.account_id);
+        c.sfco_profile.clear();
+    }
     if (conn_gid == "rcuya") {
         ensure_default_uya_channels();
         for (const auto& [cid, ch] : channels_) {
@@ -4285,7 +4349,7 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
     std::int32_t code = status::Success;
     if (!c.account_id) code = status::WMError;
     else if (it == games_.end()) code = status::GameNotFound;
-    else if ((c.game_id == "sfco" || games::is_sfco(it->second.app_id)) && c.app_id != it->second.app_id)
+    else if ((c.game_id == "sfco") != games::is_sfco(it->second.app_id))
         code = status::GameNotFound;
     else if (it->second.world_status == kWorldClosed ||
              (c.world_id != world && static_cast<int>(it->second.players.size()) >= it->second.max_players))
@@ -4514,7 +4578,7 @@ void OmegaServer::on_game_info(Conn& c, std::span<const std::uint8_t> req) {
     const bool sfco = c.game_id == "sfco";
     auto r = response(req, sfco ? 0x1a0 : msize::GameInfoResponse);
     auto it = games_.find(world);
-    if (it == games_.end() || ((sfco || games::is_sfco(it->second.app_id)) && c.app_id != it->second.app_id)) {
+    if (it == games_.end() || sfco != games::is_sfco(it->second.app_id)) {
         put_i32(r, kStatusOffset, status::GameNotFound);
     } else if (sfco || game_id_for_app(it->second.app_id) == "rcuya") {
         const ServerGame& g = it->second;
@@ -9292,7 +9356,7 @@ void OmegaServer::on_game_list_extra_info(Conn& c, std::span<const std::uint8_t>
     for (const auto& [id, g] : games_) {
         if (open.size() == limit) break;
         if (g.world_status == kWorldClosed || g.players.empty()) continue;
-        if (sfco ? g.app_id != c.app_id : game_id_for_app(g.app_id) != c.game_id) continue;
+        if (game_id_for_app(g.app_id) != c.game_id) continue;
         if (skip) {
             --skip;
             continue;
@@ -9366,7 +9430,7 @@ void OmegaServer::on_lobby_world_player_list(Conn& c, std::span<const std::uint8
     const auto room = static_cast<std::uint32_t>(get_i32(req, 0x28));
     std::vector<const Conn*> list;
     for (const auto& [id, other] : conns_) {
-        if ((games::is_sfco(c.app_id) || games::is_sfco(other.app_id)) && c.app_id != other.app_id) continue;
+        if (games::is_sfco(c.app_id) != games::is_sfco(other.app_id)) continue;
         if (!other.closing && other.account_id && (room == 0 || channel_of(other) == room))
             list.push_back(&other);
     }
@@ -9383,7 +9447,9 @@ void OmegaServer::on_lobby_world_player_list(Conn& c, std::span<const std::uint8
         put_i32(r, 0x1c, list[i]->world_id ? 3 : 2);
         put_i32(r, 0x20, static_cast<std::int32_t>(list[i]->account_id));
         put_str(r, 0x24, 32, list[i]->name);
-        if (const AccountStatsRecord* s = stats_.find(list[i]->account_id))
+        if (c.game_id == "sfco")
+            std::copy(list[i]->sfco_profile.begin(), list[i]->sfco_profile.end(), r.begin() + 0x44);
+        else if (const AccountStatsRecord* s = stats_.find(list[i]->account_id))
             std::copy(s->blob.begin(), s->blob.end(), r.begin() + 0x44);
         put_i32(r, 0x144, 1);
         r[0x148] = (i + 1 == list.size()) ? 1 : 0;

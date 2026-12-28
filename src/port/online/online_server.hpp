@@ -805,6 +805,7 @@ private:
         bool admin = false;
         bool moderator = false;
         bool in_channel = false;
+        std::vector<std::uint8_t> sfco_profile;
         std::uint32_t world_id = 0;
         std::int32_t location_id = 0;
         std::int32_t app_id = 0;

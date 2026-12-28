@@ -77,7 +77,10 @@ The server can return a universe, a lobby roster and empty social lists. It reje
 unverified tickets, so retail sign-in and in-game lobby access are not established.
 
 With `sfco` set to `online` in the test harness, authenticated channel members can
-create, browse, inspect, join and leave unranked rooms within their application ID.
+create, browse, inspect, join and leave unranked rooms. US and EU players share
+one channel, roster and room list. Reconnects still require the original application ID.
+Synthetic clients can send lobby chat and whispers, request text filtering and
+read player profiles. Profile updates last only for the current connection.
 Joining reserves a lobby slot only. There is no Combat Ops match relay, game-list
 filtering or score submission. The module remains in maintenance by default, and
 `sfco-prelogin` does not enable game or account access.
@@ -99,7 +102,8 @@ or identifiers. Ctrl+C stops it early. To check HTTP independently, use a second
 curl.exe --noproxy "*" -i "http://192.168.1.23:10070/SPYWARSGPS_SVML/?"
 ```
 
-Expect `text/svml`, `BROWSER_INIT` and `SVML sent`. This checks the page, not the Vita.
+Expect `text/svml`, `BROWSER_INIT` and `SVML sent`. The advertised `homeURI` returns
+an empty SVML document without restarting the browser. This checks the page, not the Vita.
 Stock **Infrastructure** play may require platform sign-in and a ticket before any TCP
 connection. The game's regional lobby hostname must already resolve to the PC and both
 ports must be reachable. Sharing Wi-Fi alone is not enough. No client settings are changed.

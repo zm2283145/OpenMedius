@@ -1231,6 +1231,7 @@ int run_sfco_prelogin(int argc, char** argv) try {
         if (state == HttpParser::State::Error) response.status = parser.error_status();
         else if (req.method != "GET" || !req.body.empty()) response.status = 405;
         else if (req.path != "/SPYWARSGPS_SVML/" && req.path != "/SPYWARSGPS_SVML/home") response.status = 404;
+        else if (req.path == "/SPYWARSGPS_SVML/home") response.body = "<SVML/>";
         else {
             response.body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<SVML><BROWSER_INIT name=\"init\"/>"
                             "<DATA dataType=\"URI\" name=\"homeURI\" value=\"http://" + cfg.public_ip +

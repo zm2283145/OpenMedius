@@ -172,6 +172,10 @@ constexpr std::uint16_t Games = kClass4ExtBase + 0x37;
 constexpr std::uint16_t GamesResponse = kClass4ExtBase + 0x38;
 constexpr std::uint16_t TicketLogin = kClass4ExtBase + 0x58;
 constexpr std::uint16_t TicketLoginResponse = kClass4ExtBase + 0x59;
+constexpr std::uint16_t Chat = kClass4ExtBase + 0x73;
+constexpr std::uint16_t ChatReceived = kClass4ExtBase + 0x74;
+constexpr std::uint16_t TextFilter = kClass4ExtBase + 0x75;
+constexpr std::uint16_t TextFilterResponse = kClass4ExtBase + 0x76;
 constexpr std::uint16_t ClanMessagesResponse = kClass4ExtBase + 0x77;
 constexpr std::uint16_t Localization = kClass4ExtBase + 0x7b;
 }  // namespace sfco

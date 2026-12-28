@@ -48,6 +48,12 @@ def page():
             assert root.tag == "SVML" and root.find("BROWSER_INIT").get("name") == "init"
             assert root.find("DATA[@name='homeURI']").get("value") == f"http://{HOST}:10070{START}home"
     with closing(http.client.HTTPConnection(HOST, 10070, timeout=2)) as client:
+        client.request("GET", START + "home")
+        response = client.getresponse()
+        assert response.status == 200 and response.getheader("Content-Type") == "text/svml"
+        home = ET.fromstring(response.read())
+        assert home.tag == "SVML" and home.find("BROWSER_INIT") is None
+    with closing(http.client.HTTPConnection(HOST, 10070, timeout=2)) as client:
         client.request("POST", START, b"private-marker")
         assert client.getresponse().status == 405
 
@@ -108,11 +114,11 @@ def run(binary, keyed):
                     stages = ["TCP connected", "hello started", "hello accepted", "secure transport established",
                               "application connected"]
                     assert output[:-1] == (stages + ["universe sent"] + stages + ["session begun",
-                        "localization accepted", "SVML sent", "web request refused", "policy sent",
+                        "localization accepted", "SVML sent", "SVML sent", "web request refused", "policy sent",
                         "policy sent", "login denied"]) * 2
                 else:
                     assert output[:-1] == ["transport key not configured: hello observation only", "TCP connected",
-                        "hello started", "stopped: transport key not configured", "SVML sent", "web request refused"]
+                        "hello started", "stopped: transport key not configured", "SVML sent", "SVML sent", "web request refused"]
                 assert set(root.iterdir()) == ({root / "fixture"} if keyed else set())
             finally:
                 if proc.poll() is None:

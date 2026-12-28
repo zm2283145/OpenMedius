@@ -449,7 +449,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         // handler 0x002ff760 takes one off its count of unanswered echoes, and any received byte restarts its 35 s
         // receive timer (0x002fdae8). The answer is type 5 with the same payload.
         reply(out.to_client, rtmsg::ServerEcho, p);
-        out.log.push_back(std::string(head) + ": echo " + hex_preview(p) + ", answered (type 5)");
+        out.log.push_back(std::string(head) + (sfco_hello_ ? ": echo answered" : ": echo " + hex_preview(p) + ", answered (type 5)"));
         return;
     }
     case rtmsg::ClientDisconnect:
@@ -495,7 +495,8 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             f.type = static_cast<std::uint16_t>(mid::kMgclBase + body[1]);  // 134on4 batch 3: MGCL (class 3)
         } else {
             out.log.push_back(std::string(head) + ": app channel " + std::to_string(body[0]) + " type " +
-                              std::to_string(body[1]) + " (no Medius registration), " + hex_preview(body.subspan(2)));
+                              std::to_string(body[1]) + " (no Medius registration)" +
+                              (sfco_hello_ ? "" : ", " + hex_preview(body.subspan(2))));
             return;
         }
         f.body.assign(body.begin() + 2, body.end());

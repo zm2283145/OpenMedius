@@ -2867,6 +2867,10 @@ void test_combat_ops_lobby() {
         };
         RtSession auth(1, 0x7f000001), lobby(2, 0x7f000001);
         connect(auth, mas, "");
+        const auto unknown = auth.feed(encrypted_message(0x0b, {9, 99, 42, 43, 44}, 3, rc));
+        require(unknown.medius.empty() && unknown.log.size() == 1 &&
+                    unknown.log.front().ends_with("app channel 9 type 99 (no Medius registration)"),
+                "unknown Combat Ops messages log only the channel and type, not the payload");
         const auto request_frame = [&](std::uint32_t conn, std::uint8_t channel, std::uint8_t id,
                                        std::size_t size, const std::string& key = "", int value = 0) {
             std::vector<std::uint8_t> body(size);
@@ -2931,8 +2935,11 @@ void test_combat_ops_lobby() {
         require(get_i32(joined, 0x18) == 0 && get_i32(joined, 0x34) == 10071 && get_i32(joined, 0x50) == world,
                 "Combat Ops channel join");
         request_frame(mls, 1, 0x2d, 0x2c, key, world);
-        const auto roster = h.take_one(mls, 0x2e).body;
-        require(roster.size() == 0x14c && get_str(roster, 0x24, 32) == name && roster[0x148], "authenticated roster");
+        const auto roster = h.take(mls, 0x2e);
+        require(roster.size() == (app == 21064 ? 1u : 2u) && roster.back().body[0x148] &&
+                    std::any_of(roster.begin(), roster.end(), [&](const Frame& row) {
+                        return row.body.size() == 0x14c && get_str(row.body, 0x24, 32) == name;
+                    }), "both regions share the authenticated roster after MLS reconnect");
         const auto check_empty = [&](std::uint8_t channel_id, std::uint8_t id, std::size_t size,
                                      std::uint16_t answer, std::size_t length, std::size_t end) {
             request_frame(mls, channel_id, id, size, size >= 0x26 ? key : "");
@@ -3516,8 +3523,64 @@ void test_combat_ops_games() {
             return h.take_one(id, 0x24).body;
         };
         require(get_i32(list(5), 0x18) < 0 && get_i32(join(5, host), 0x18) < 0, "no anonymous listing or join");
-        require(get_i32(list(4), 0x18) == 1 && get_i32(info(4, remote), 0x18) == status::GameNotFound &&
-                    get_i32(join(4, remote), 0x18) == status::GameNotFound, "world scoped to its application");
+        auto profile = original_request(0x126, "stats", host);
+        profile[0x26] = 42;
+        profile.back() = 87;
+        h.send(5, 0x11, profile);
+        require(get_i32(h.take_one(5, 0x12).body, 0x18) < 0, "anonymous profile update denied");
+        h.send(1, 0x11, profile);
+        require(get_i32(h.take_one(1, 0x12).body, 0x18) == 0, "session profile updated");
+        auto player = original_request(0x2c, "info", remote);
+        put_i32(player, 0x28, h.accounts.find("Agent1")->id);
+        h.send(4, 0x31, player);
+        const auto person = h.take_one(4, 0x32).body;
+        require(person.size() == 0x148 && get_str(person, 0x1c, 32) == "Agent1" &&
+                    get_i32(person, 0x3c) == app && person[0x48] == 42 && person.back() == 87,
+                "other region can read a channel member's full profile");
+        auto text = original_request(0x2e + 2, "filter", remote);
+        put_i32(text, 0x2a, 2);
+        text[0x2e] = 'h';
+        text[0x2f] = 'i';
+        h.send(4, 0x475, text);
+        const auto clean = h.take_one(4, 0x476).body;
+        require(get_i32(clean, 0x15) == 0 && get_i32(clean, 0x19) == 2 && get_str(clean, 0x1d, 2) == "hi",
+                "variable-length filter response");
+        auto chat = original_request(0x32 + 2, "chat", remote);
+        put_i32(chat, 0x26, 1);
+        put_i32(chat, 0x2a, h.accounts.find("Agent1")->id);
+        chat[0x32] = 'h';
+        chat[0x33] = 'i';
+        h.send(4, 0x473, chat);
+        require(h.take(1, 0x474).empty(), "chat rejects inconsistent length");
+        put_i32(chat, 0x2e, 2);
+        h.send(4, 0x473, chat);
+        const auto whisper = h.take_one(1, 0x474).body;
+        require(get_str(whisper, 0xc, 32) == "Agent4" && get_str(whisper, 0x30, 2) == "hi" &&
+                    h.take(2, 0x474).empty(), "cross-region whisper reaches only the target");
+        put_i32(chat, 0x26, 0);
+        put_i32(chat, 0x2a, 0);
+        h.send(4, 0x473, chat);
+        require(h.take(1, 0x474).size() == 1 && h.take(2, 0x474).size() == 1 && h.take(3, 0x474).size() == 1 &&
+                    h.take(4, 0x474).empty() && h.take(5, 0x474).empty(), "chat stays within the shared lobby");
+        h.send(4, 0x41f, page);
+        const auto channel = h.take_one(4, 0xed).body;
+        auto roster = original_request(0x2c, "players", remote);
+        put_i32(roster, 0x28, get_i32(channel, 0x1c));
+        h.send(4, 0x2d, roster);
+        const auto members = h.take(4, 0x2e);
+        require(channel[0x20] == 4 && members.size() == 4 && members.back().body[0x148] &&
+                    std::any_of(members.begin(), members.end(), [](const Frame& member) {
+                        return get_str(member.body, 0x24, 32) == "Agent1" && member.body[0x143] == 87;
+                    }),
+                "US and EU share one channel and roster");
+        require(get_i32(list(4), 0x1c) == world && get_i32(info(4, remote), 0x1c) == app &&
+                    get_i32(join(4, remote), 0x18) == 0 && list(2)[0x20] == 2,
+                "other region can discover and join the host's room");
+        std::vector<std::uint8_t> leave(0x18);
+        put_str(leave, 0, 17, remote);
+        put_i32(leave, 0x14, 2);
+        h.send(4, 0x49, leave);
+        require(list(2)[0x20] == 1, "cross-region leave releases the slot");
         h.connect_original(6);
         require(h.server.accept_original_client(6, 10411, ""), "legacy client connected");
         auto foreign_end = original_request(0x7c, "", "");
@@ -3535,9 +3598,7 @@ void test_combat_ops_games() {
         put_i32(page, 0x16, 0x00010002);
         require(get_i32(list(2), 0x1c) == second_world, "second page skips the first game");
         put_i32(page, 0x16, 0x000a0001);
-        std::vector<std::uint8_t> leave(0x18);
         put_str(leave, 0, 17, third);
-        put_i32(leave, 0x14, 2);
         h.send(3, 0x49, leave);
         std::vector<std::uint8_t> report(0x180);
         put_i32(report, 0, world);
