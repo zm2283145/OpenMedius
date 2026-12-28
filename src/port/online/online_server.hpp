@@ -66,6 +66,7 @@ struct ServerConfig {
     // 133on1 (ONLINE.md §8.4): the original clients' SCE-RT port (0: none); an original session's login ConnectInfo
     // names it, since the original moves from the MAS to the MLS address it is given (0044ce60).
     std::uint16_t original_port = 0;
+    std::uint16_t sfco_start_port = 0;  // Only set when the isolated pre-login web listener is running.
     // 134on7 (ONLINE.md §8.7, online_rt.hpp nat_service_answer): the UDP port of the NAT service an original MGCL host
     // resolves its public address with before its ServerAuthentication (0: none; the MGCL SessionBegin answer then
     // names no NAT service and the original host cannot create a game). omega_server opens it next to original_port.
@@ -1197,5 +1198,6 @@ std::string format_ban_message(std::uint64_t ban_until, std::uint64_t now, std::
 std::string ipv4_text(std::uint32_t ip);
 // 132on2e: a private / loopback / link-local / carrier-grade NAT (100.64.0.0/10) address (no UPnP forward applies).
 bool is_private_ipv4(std::uint32_t ip);
+std::optional<std::uint32_t> parse_ipv4_literal(std::string_view s);
 
 }  // namespace omega::online

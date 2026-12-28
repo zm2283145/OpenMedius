@@ -102,6 +102,8 @@ void put_connect_info(std::span<std::uint8_t> s, std::size_t base, const std::st
     put_str(s, base + 0x89, 17, access_key);
 }
 
+}  // namespace
+
 std::optional<std::uint32_t> parse_ipv4_literal(std::string_view s) {
     if (s.empty() || s.size() > 15) return std::nullopt;
     std::uint32_t out = 0;
@@ -125,8 +127,6 @@ std::optional<std::uint32_t> parse_ipv4_literal(std::string_view s) {
     }
     return out;
 }
-
-}  // namespace
 
 // RFC 1918, loopback, link-local and the shared (carrier-grade NAT) range 100.64.0.0/10.
 bool is_private_ipv4(std::uint32_t ip) {
@@ -1851,9 +1851,17 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
     switch (frame.type) {
     case mid::sfco::Universe: {
         if (b.size() != 0x24) break;
-        // The web-disabled client still expects a length-prefixed, NUL-terminated page before the universe.
-        auto page = response(b, 0x17);
-        page[0x15] = 1;
+        // Even web-disabled tests expect the page message before the universe.
+        const std::string url = config_.sfco_start_port
+            ? "http://" + config_.public_ip + ":" + std::to_string(config_.sfco_start_port) + "/SPYWARSGPS_SVML/"
+            : "";
+        if (url.size() >= 127) {
+            log("Combat Ops: start URL too long");
+            return;
+        }
+        auto page = response(b, 0x17 + url.size());
+        page[0x15] = static_cast<std::uint8_t>(url.size() + 1);
+        put_str(page, 0x16, url.size() + 1, url);
         send(c.id, mid::sfco::UniversePage, page);
         auto r = response(b, 0x2b2);
         put_i32(r, 0x15, status::Success);

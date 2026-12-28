@@ -89,6 +89,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -692,6 +693,7 @@ int usage() {
                  "               [--umbrellanet-tls-cert FILE] [--umbrellanet-tls-key FILE]\n"
                  "               [--umbrellanet-f1-patch FILE] [--umbrellanet-verbose-wire]\n"
                  "  omega_server check [the server's options]   (validate the config and the stores, change nothing)\n"
+                 "  omega_server sfco-prelogin --bind PRIVATE_IPV4 [--run-seconds N] [--original-rt-key FILE]\n"
                  "  omega_server uya-transport-probe --bind IP --original-port N --original-rt-key FILE [--run-seconds N]\n"
                  "  omega_server shared-transport-probe --bind IP --original-port N --original-rt-key FILE [--run-seconds N]\n"
                  "  omega_server import-player-data --config FILE --data-dir DIR [--empty]\n"
@@ -1085,6 +1087,184 @@ std::string ip_text(std::uint32_t ip) {
 }
 
 enum class ServerMode { Run, Check, Import, Export, UyaProbe, SharedProbe };
+
+// Dedicated listeners: never load a deployment, open account stores or forward wire/debug logs.
+int run_sfco_prelogin(int argc, char** argv) try {
+    Settings settings;
+    int seconds = 600;
+    if (argc < 4 || std::string_view(argv[2]) != "--bind" || argc % 2) return usage();
+    const auto ip = parse_ipv4_literal(argv[3]);
+    const auto local = [](std::uint32_t addr) {
+        return (addr >> 24) == 127 || (addr >> 24) == 10 || (addr >> 20) == 0xac1 || (addr >> 16) == 0xc0a8;
+    };
+    if (!ip || !local(*ip) || ip_text(*ip) != argv[3]) {
+        std::cerr << "Use a private LAN or loopback IPv4 address.\n";
+        return 1;
+    }
+    for (int i = 4; i < argc; i += 2) {
+        const std::string_view flag = argv[i], value = argv[i + 1];
+        if (flag == "--original-rt-key" && !value.empty()) settings.rt_key_path = value;
+        else if (flag == "--run-seconds") {
+            auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), seconds);
+            if (ec != std::errc{} || end != value.data() + value.size() || seconds < 1 || seconds > 1500) return usage();
+        } else return usage();
+    }
+    std::string detail;
+    const auto key = load_rt_key(settings, &detail);
+    auto& cfg = settings.cfg;
+    cfg.public_ip = ip_text(*ip);
+    cfg.original_port = 10071;
+    cfg.sfco_start_port = 10070;
+    cfg.server_name = "Combat Ops local test";
+    cfg.usage_policy = "Local pre-login test only. Stop here; do not enter credentials.";
+    cfg.privacy_policy = "This test prints stages only. No accounts or tickets are saved.";
+    TcpServer rt, web;
+    std::string error;
+    if (!rt.listen(*ip, cfg.original_port, &error) || !web.listen(*ip, cfg.sfco_start_port, &error)) {
+        std::cerr << "Cannot bind both test ports. Check the local address and TCP 10070/10071 availability.\n";
+        return 1;
+    }
+    const auto stage = [](std::string_view name) { std::cout << name << '\n' << std::flush; };
+    using Clock = std::chrono::steady_clock;
+    struct Peer {
+        RtSession session;
+        Clock::time_point last;
+        bool first = true;
+    };
+    struct Request {
+        HttpParser parser;
+        Clock::time_point start = Clock::now();
+    };
+    std::map<std::uint32_t, Peer> peers;
+    std::map<std::uint32_t, Request> requests;
+    AccountStore accounts;
+    OmegaServer server(accounts, cfg, [&](std::uint32_t id, std::vector<std::uint8_t> data) {
+        FrameReader frames;
+        frames.feed(data);
+        while (const auto f = frames.next()) {
+            rt.send(id, peers.at(id).session.seal(RtSession::from_server_frame(*f)));
+            switch (f->type) {
+            case mid::sfco::UniverseResponse: stage("universe sent"); break;
+            case mid::MediusSessionBeginResponse: stage("session begun"); break;
+            case mid::SetLocalizationParamsResponse: stage("localization accepted"); break;
+            case mid::GetPolicyResponse: stage("policy sent"); break;
+            case mid::sfco::TicketLoginResponse: stage("login denied"); break;
+            }
+        }
+    }, [&](std::uint32_t id) { rt.close(id); }, {}, unix_now);
+    TcpServer::Events transport, http;
+    transport.connected = [&](std::uint32_t id, std::uint32_t addr) {
+        if (!local(addr) || peers.size() >= 16) return rt.close(id);
+        auto& peer = peers.emplace(id, Peer{RtSession(0, addr), Clock::now()}).first->second;
+        peer.session.set_security(key);
+        server.on_connect(id, addr, ClientKind::Original);
+        stage("TCP connected");
+    };
+    transport.raw = [&](std::uint32_t id, std::span<const std::uint8_t> bytes) {
+        const auto it = peers.find(id);
+        if (it == peers.end() || bytes.empty()) return;
+        auto& peer = it->second;
+        peer.last = Clock::now();
+        if (peer.first) {
+            peer.first = false;
+            if (bytes.front() != rtmsg::ClientHello) {
+                stage("unexpected transport");
+                return rt.abort(id);
+            }
+            stage("hello started");
+            if (!key) {
+                stage("stopped: transport key not configured");
+                return rt.abort(id);
+            }
+        }
+        const bool hello = peer.session.combat_ops(), secure = peer.session.secure();
+        auto out = peer.session.feed(bytes);
+        if (!hello && peer.session.combat_ops()) stage("hello accepted");
+        if (!secure && peer.session.secure()) stage("secure transport established");
+        if (out.close) {
+            stage("transport closed");
+            return rt.close(id);
+        }
+        if (out.connected) {
+            if (!peer.session.combat_ops() || !out.connect_session_key.empty() ||
+                !server.accept_original_client(id, out.app_id, "")) {
+                stage("connection refused");
+                return rt.close(id);
+            }
+            stage("application connected");
+        }
+        if (!out.to_client.empty()) rt.send(id, std::move(out.to_client));
+        for (const auto& f : out.medius) {
+            switch (f.type) {
+            case mid::sfco::Universe:
+            case mid::sfco::SessionBegin:
+            case mid::MediusSessionBegin:
+            case mid::sfco::Localization:
+            case mid::GetPolicy:
+            case mid::SessionEnd:
+            case mid::sfco::TicketLogin:
+                server.on_frame(id, f);
+                break;
+            case mid::DnasSignature: break;  // Discard without inspecting or logging device data.
+            default:
+                stage("stopped: outside pre-login scope");
+                return rt.close(id);
+            }
+        }
+    };
+    transport.disconnected = [&](std::uint32_t id) {
+        if (peers.erase(id)) server.on_disconnect(id);
+    };
+    http.connected = [&](std::uint32_t id, std::uint32_t addr) {
+        if (!local(addr) || requests.size() >= 16) return web.close(id);
+        requests.try_emplace(id);
+    };
+    http.raw = [&](std::uint32_t id, std::span<const std::uint8_t> bytes) {
+        const auto it = requests.find(id);
+        if (it == requests.end()) return;
+        auto& parser = it->second.parser;
+        const auto state = parser.feed(bytes);
+        if (state == HttpParser::State::Incomplete) return;
+        const auto& req = parser.request();
+        HttpResponse response;
+        response.content_type = "text/svml";
+        if (state == HttpParser::State::Error) response.status = parser.error_status();
+        else if (req.method != "GET" || !req.body.empty()) response.status = 405;
+        else if (req.path != "/SPYWARSGPS_SVML/" && req.path != "/SPYWARSGPS_SVML/home") response.status = 404;
+        else {
+            response.body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<SVML><BROWSER_INIT name=\"init\"/>"
+                            "<DATA dataType=\"URI\" name=\"homeURI\" value=\"http://" + cfg.public_ip +
+                            ":10070/SPYWARSGPS_SVML/home\"/></SVML>";
+        }
+        web.send(id, response.bytes());
+        stage(response.status == 200 ? "SVML sent" : "web request refused");
+        requests.erase(it);
+        web.close(id);
+    };
+    http.disconnected = [&](std::uint32_t id) { requests.erase(id); };
+    std::signal(SIGINT, [](int) { g_stop = true; });
+    std::signal(SIGTERM, [](int) { g_stop = true; });
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    stage("pre-login ready");
+    if (!key) stage("transport key not configured: hello observation only");
+    const auto deadline = Clock::now() + std::chrono::seconds(seconds);
+    while (!g_stop && Clock::now() < deadline) {
+        rt.poll(10, transport);
+        web.poll(10, http);
+        const auto now = Clock::now();
+        for (const auto& [id, peer] : peers)
+            if (now - peer.last > std::chrono::seconds(30)) rt.close(id);
+        for (const auto& [id, request] : requests)
+            if (now - request.start > std::chrono::seconds(5)) web.close(id);
+    }
+    stage("pre-login stopped");
+    return 0;
+} catch (const std::exception&) {
+    std::cerr << "Pre-login test failed. Check transport configuration and local listener availability.\n";
+    return 1;
+}
 
 int run_transport_probe(const Settings& s, int run_seconds, bool include_sfos) {
     const auto ip = resolve_ipv4(s.bind_text);
@@ -2899,6 +3079,8 @@ int run_login(int argc, char** argv) {
 int run_load(int argc, char** argv);  // omega_server_load.cpp
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string_view(argv[1]) == "sfco-prelogin")
+        return run_sfco_prelogin(argc, argv);
     if (argc >= 2 && std::string_view(argv[1]) == "shared-transport-probe")
         return run_server(argc - 1, argv + 1, false, ServerMode::SharedProbe);
     if (argc >= 2 && std::string_view(argv[1]) == "uya-transport-probe")

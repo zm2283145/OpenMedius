@@ -76,6 +76,35 @@ and synthetic OpenMedius accounts. Keep `SVO_DISABLED=1` confined to isolated te
 The server can return a universe, a lobby roster and empty game and social lists. It rejects
 unverified tickets, so retail sign-in and in-game lobby access are not established.
 
+### Combat Ops: isolated Windows pre-login test
+
+In PowerShell, from the directory containing `omega_server.exe`, replace the example
+address with the PC's private LAN IPv4 address from `ipconfig`:
+
+```powershell
+.\omega_server.exe sfco-prelogin --bind 192.168.1.23 --run-seconds 600
+```
+
+This mode uses only TCP 10071 (Medius) and 10070 (HTTP) on that address. It ignores
+deployment files, opens no DNS or admin service, and prints stages without packet contents
+or identifiers. Ctrl+C stops it early. To check HTTP independently, use a second window:
+
+```powershell
+curl.exe --noproxy "*" -i "http://192.168.1.23:10070/SPYWARSGPS_SVML/?"
+```
+
+Expect `text/svml`, `BROWSER_INIT` and `SVML sent`. This checks the page, not the Vita.
+Stock **Infrastructure** play may require platform sign-in and a ticket before any TCP
+connection. The game's regional lobby hostname must already resolve to the PC and both
+ports must be reachable. Sharing Wi-Fi alone is not enough. No client settings are changed.
+
+Without a matching trusted RT key, expect at most `TCP connected`, `hello started` and
+`stopped: transport key not configured`. The game gets its page URL only after secure
+transport and universe discovery. Stop at policy; this mode cannot authenticate accounts
+or serve HTTPS login. To test the later stages with synthetic fixtures only, stop the
+listener and run `python tests\sfco_prelogin_test.py <path-to-omega_server.exe>` from
+the repository root with both loopback ports free.
+
 ---
 
 ## Building OpenMedius
