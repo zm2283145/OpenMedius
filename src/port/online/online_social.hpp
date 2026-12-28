@@ -43,11 +43,17 @@ public:
         std::uint64_t when = 0;
         std::uint32_t world = 0;
     };
+    struct ClanNote {
+        std::uint32_t id = 0;
+        std::string text;
+    };
     struct Clan {
         std::uint32_t id = 0;
         std::uint32_t leader = 0;
+        std::string game_id;
         std::string name;
         std::string message;
+        std::vector<ClanNote> notes;
         std::set<std::uint32_t> members;
         std::array<std::uint8_t, 256> stats{};
     };
@@ -82,13 +88,18 @@ public:
     const std::vector<Recent>& recent(std::uint32_t owner) const;
 
     const Clan* clan(std::uint32_t id) const;
-    const Clan* clan_by_name(std::string_view name) const;
+    const Clan* clan_by_name(std::string_view name, std::string_view game_id = {}) const;
     const Clan* clan_for(std::uint32_t account) const;
     const std::map<std::uint32_t, Clan>& clans() const { return clans_; }
     std::pair<std::int32_t, std::uint32_t> create_clan(std::uint32_t leader, std::string name,
-                                                       std::span<const std::uint8_t> initial_stats = {});
+                                                       std::span<const std::uint8_t> initial_stats = {},
+                                                       std::string game_id = {});
     std::int32_t disband_clan(std::uint32_t account, std::uint32_t clan_id);
     std::int32_t set_clan_message(std::uint32_t account, std::string message);
+    std::pair<std::int32_t, std::uint32_t> add_clan_note(std::uint32_t account, std::string message);
+    std::int32_t modify_clan_note(std::uint32_t account, std::uint32_t note_id, std::string message);
+    std::int32_t delete_clan_note(std::uint32_t account, std::uint32_t note_id);
+    std::int32_t add_clan_member(std::uint32_t leader, std::uint32_t account);
     std::int32_t set_clan_stats(std::uint32_t account, std::uint32_t clan_id, std::span<const std::uint8_t> stats);
     std::int32_t transfer_clan_leadership(std::uint32_t leader, std::uint32_t new_leader);
     std::pair<std::int32_t, std::uint32_t> invite_to_clan(std::uint32_t leader, std::uint32_t account,
@@ -119,6 +130,7 @@ private:
     std::vector<ClanInvitation> clan_invitations_;
     std::uint32_t next_clan_id_ = 1;
     std::uint32_t next_clan_invitation_id_ = 1;
+    std::uint32_t next_clan_note_id_ = 1;
 };
 
 class ChatFilter {

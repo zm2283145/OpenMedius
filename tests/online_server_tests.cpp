@@ -8055,6 +8055,350 @@ void test_logans_shadow_online() {
     std::filesystem::remove(std::filesystem::path(missions_base.string() + ".files"));
 }
 
+void test_psp_cells_buddies_and_ignore() {
+    const auto social_path = std::filesystem::temp_directory_path() / "omega_psp_cells_buddies_test.txt";
+    std::filesystem::remove(social_path);
+
+    ServerConfig cfg;
+    cfg.public_ip = "10.1.1.146";
+    cfg.original_port = 10075;
+    cfg.sfco_port = 10071;
+
+    AccountStore store;
+    std::uint64_t now = 1700000500;
+    std::map<std::uint32_t, std::vector<Frame>> inbox;
+    OmegaServer srv(
+        store, cfg,
+        [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
+            FrameReader fr;
+            fr.feed(bytes);
+            while (auto f = fr.next()) inbox[c].push_back(std::move(*f));
+        },
+        [](std::uint32_t) {}, nullptr, [&] { return now; });
+    srv.social() = SocialStore(social_path);
+
+    auto login_psp = [&](std::uint32_t cid, std::int32_t app_id, const char* game_id, const char* name) {
+        std::uint32_t aid = 0;
+        require(store.create(name, "pw123", now, &aid) == CreateResult::Created, "create PSP account");
+        store.set_game_id(name, game_id);
+        srv.on_connect(cid, 0x0a010200u + cid, ClientKind::Original);
+        require(srv.accept_original_client(cid, app_id, "RT 1.13, software id " + std::to_string(app_id)),
+                "accept PSP client");
+        srv.on_frame(cid, Frame{mid::sfco::SessionBegin, original_request(0x28, "sb", "")});
+        const std::string sk = get_str(inbox[cid].back().body, 0x1c, 17);
+        srv.on_frame(cid, Frame{mid::GetPolicy, request::policy(sk, false)});
+        srv.on_frame(cid, Frame{mid::AccountLogin, request::login(sk, name, "pw123")});
+        require(get_i32(inbox[cid].back().body, 0x18) == 0, "PSP login ok");
+        auto ch_page = original_request(0x1a, "chp", "");
+        put_i32(ch_page, 0x16, 0x000a0001);
+        srv.on_frame(cid, Frame{mid::ChannelListExtraInfo, ch_page});
+        const std::int32_t ch_id = get_i32(inbox[cid].back().body, 0x1c);
+        auto jch = original_request(0x4c, "jch", sk);
+        put_i32(jch, 0x28, ch_id);
+        srv.on_frame(cid, Frame{mid::JoinChannel, jch});
+        require(get_i32(inbox[cid].back().body, 0x18) == 0, "PSP join channel ok");
+        inbox[cid].clear();
+        return std::make_tuple(aid, sk, ch_id);
+    };
+
+    const auto [co_us_id, co_us_sk, co_ch] = login_psp(401, 21064, "sfco", "CoLeaderUS");
+    const auto [co_eu_id, co_eu_sk, co_eu_ch] = login_psp(402, 21074, "sfco", "CoMemberEU");
+    const auto [co_other_id, co_other_sk, co_other_ch] = login_psp(403, 21064, "sfco", "CoOutsider");
+    const auto [ls_id, ls_sk, ls_ch] = login_psp(404, 21514, "sfls", "LsLeader");
+    (void)co_eu_ch;
+    (void)co_other_ch;
+
+    // Upload 256B profile for CoLeaderUS to verify GetClanMemberList_ExtraInfo (1:0xDA -> 1:0xDB) embeds PSP profile!
+    auto prof_req = original_request(msize::AccountUpdateStats, "p1", co_us_sk);
+    prof_req[0x26] = 0x78;
+    prof_req[0x27] = 0x56;
+    prof_req[0x28] = 0x34;
+    prof_req[0x29] = 0x12;
+    prof_req.back() = 0xAB;
+    srv.on_frame(401, Frame{mid::AccountUpdateStats, prof_req});
+    inbox[401].clear();
+
+    // 1. CreateClan (1:0x54 -> 1:0x55) on SFCO & SFLS with identical name ("Agency Alpha") to verify game_id scoping!
+    auto make_create_clan = [](const std::string& sk, std::int32_t app_id, const char* cname) {
+        auto r = original_request(0x4c, "cc", sk);
+        put_i32(r, 0x28, app_id);
+        put_str(r, 0x2c, 32, cname);
+        return r;
+    };
+    srv.on_frame(401, Frame{mid::CreateClan, make_create_clan(co_us_sk, 21064, "Agency Alpha")});
+    require(inbox[401].back().type == mid::CreateClanResponse && inbox[401].back().body.size() == 0x20 &&
+                get_i32(inbox[401].back().body, 0x18) == 0,
+            "SFCO CreateClan (1:0x54 -> 1:0x55, 76B -> 32B) succeeds");
+    const auto co_clan_id = static_cast<std::uint32_t>(get_i32(inbox[401].back().body, 0x1c));
+    require(co_clan_id > 0, "SFCO CreateClan returns non-zero ClanID at +0x1C");
+
+    // Duplicate name in SFCO fails with -970 ClanNameInUse, while SFLS can create "Agency Alpha" independently!
+    srv.on_frame(402, Frame{mid::CreateClan, make_create_clan(co_eu_sk, 21074, "Agency Alpha")});
+    require(get_i32(inbox[402].back().body, 0x18) == status::ClanNameInUse,
+            "Duplicate SFCO Cell name across US/EU returns -970 ClanNameInUse");
+    srv.on_frame(404, Frame{mid::CreateClan, make_create_clan(ls_sk, 21514, "Agency Alpha")});
+    require(get_i32(inbox[404].back().body, 0x18) == 0 &&
+                static_cast<std::uint32_t>(get_i32(inbox[404].back().body, 0x1c)) != co_clan_id,
+            "SFLS CreateClan allows same Cell name in isolated sfls pool");
+    const auto ls_clan_id = static_cast<std::uint32_t>(get_i32(inbox[404].back().body, 0x1c));
+
+    // SFLS cannot read SFCO's Cell by ID:
+    auto gbi_cross = original_request(0x30, "gbi", ls_sk);
+    put_i32(gbi_cross, 0x28, 21514);
+    put_i32(gbi_cross, 0x2c, static_cast<std::int32_t>(co_clan_id));
+    srv.on_frame(404, Frame{mid::GetClanByID, gbi_cross});
+    require(get_i32(inbox[404].back().body, 0x18) == status::ClanNotFound,
+            "GetClanByID isolates SFCO Cells from SFLS");
+
+    // 2. UpdateClanStats (1:0x84 -> 1:0x85, 300B), GetMyClans (1:0x7C -> 1:0x7D, 368B), GetClanByID (1:0x58 -> 1:0x59, 360B), GetClanByName (1:0x5A -> 1:0x5B, 328B)
+    auto ucs = original_request(0x12c, "ucs", co_us_sk);
+    put_i32(ucs, 0x28, static_cast<std::int32_t>(co_clan_id));
+    put_str(ucs, 0x2c, 8, "IPCA");
+    ucs[0x12b] = 0xEE;
+    srv.on_frame(401, Frame{mid::UpdateClanStats, ucs});
+    require(inbox[401].back().type == mid::UpdateClanStatsResponse && get_i32(inbox[401].back().body, 0x18) == 0,
+            "UpdateClanStats (1:0x84 -> 1:0x85) stores 256-byte Cell stats blob");
+
+    auto gmc = original_request(0x30, "gmc", co_us_sk);
+    put_i32(gmc, 0x28, 1);
+    put_i32(gmc, 0x2c, 10);
+    srv.on_frame(401, Frame{mid::GetMyClans, gmc});
+    const auto& my_clan = inbox[401].back().body;
+    require(inbox[401].back().type == mid::GetMyClansResponse && my_clan.size() == 0x170 &&
+                get_i32(my_clan, 0x18) == 0 && static_cast<std::uint32_t>(get_i32(my_clan, 0x1c)) == co_clan_id &&
+                get_i32(my_clan, 0x20) == 21064 && get_str(my_clan, 0x24, 32) == "Agency Alpha" &&
+                static_cast<std::uint32_t>(get_i32(my_clan, 0x44)) == co_us_id &&
+                get_str(my_clan, 0x48, 32) == "CoLeaderUS" && get_str(my_clan, 0x68, 8) == "IPCA" &&
+                my_clan[0x167] == 0xEE && my_clan[0x16c] == 1,
+            "GetMyClans (1:0x7C -> 1:0x7D) returns full 368B Cell record + 256B stats");
+
+    auto gbi_eu = original_request(0x30, "gbieu", co_eu_sk);
+    put_i32(gbi_eu, 0x28, 21074);
+    put_i32(gbi_eu, 0x2c, static_cast<std::int32_t>(co_clan_id));
+    srv.on_frame(402, Frame{mid::GetClanByID, gbi_eu});
+    require(inbox[402].back().type == mid::GetClanByIDResponse && inbox[402].back().body.size() == 0x168 &&
+                get_i32(inbox[402].back().body, 0x18) == 0 &&
+                get_str(inbox[402].back().body, 0x20, 32) == "Agency Alpha" &&
+                get_str(inbox[402].back().body, 0x64, 8) == "IPCA",
+            "EU Combat Ops peer reads US Cell via GetClanByID (shared sfco pool)");
+
+    auto gbn = original_request(0x4c, "gbn", co_eu_sk);
+    put_i32(gbn, 0x28, 21074);
+    put_str(gbn, 0x2c, 32, "Agency Alpha");
+    srv.on_frame(402, Frame{mid::GetClanByName, gbn});
+    require(inbox[402].back().type == mid::GetClanByNameResponse && inbox[402].back().body.size() == 0x148 &&
+                get_i32(inbox[402].back().body, 0x18) == 0 &&
+                static_cast<std::uint32_t>(get_i32(inbox[402].back().body, 0x1c)) == co_clan_id,
+            "GetClanByName (1:0x5A -> 1:0x5B) resolves SFCO Cell ID");
+
+    // 3. InvitePlayerToClan (1:0x62 -> 1:0x63), CheckMyClanInvitations (1:0x64 -> 1:0x65), RespondToClanInvitation (1:0x66 -> 1:0x67), GetClanMemberList_ExtraInfo (1:0xDA -> 1:0xDB)
+    auto inv_req = original_request(0xf4, "inv", co_us_sk);
+    put_i32(inv_req, 0x28, static_cast<std::int32_t>(ls_id));
+    put_str(inv_req, 0x2c, 200, "Cross-game invite");
+    srv.on_frame(401, Frame{mid::InvitePlayerToClan, inv_req});
+    require(get_i32(inbox[401].back().body, 0x18) == status::AccountNotFound,
+            "SFCO leader cannot invite SFLS player into SFCO Cell");
+
+    put_i32(inv_req, 0x28, static_cast<std::int32_t>(co_eu_id));
+    put_str(inv_req, 0x2c, 200, "Join Agency Alpha");
+    srv.on_frame(401, Frame{mid::InvitePlayerToClan, inv_req});
+    require(inbox[401].back().type == mid::InvitePlayerToClanResponse && get_i32(inbox[401].back().body, 0x18) == 0,
+            "InvitePlayerToClan (1:0x62 -> 1:0x63) invites EU Combat Ops agent");
+
+    auto chk_inv = original_request(0x30, "chi", co_eu_sk);
+    put_i32(chk_inv, 0x28, 1);
+    put_i32(chk_inv, 0x2c, 10);
+    srv.on_frame(402, Frame{mid::CheckMyClanInvitations, chk_inv});
+    const auto& inv_row = inbox[402].back().body;
+    const std::int32_t clan_inv_id = get_i32(inv_row, 0x1c);
+    require(inbox[402].back().type == mid::CheckMyClanInvitationsResponse && inv_row.size() == 0x118 &&
+                get_i32(inv_row, 0x18) == 0 && clan_inv_id > 0 &&
+                static_cast<std::uint32_t>(get_i32(inv_row, 0x20)) == co_clan_id &&
+                get_str(inv_row, 0x28, 200) == "Join Agency Alpha" &&
+                static_cast<std::uint32_t>(get_i32(inv_row, 0xf0)) == co_us_id &&
+                get_str(inv_row, 0xf4, 32) == "CoLeaderUS" && inv_row[0x114] == 1,
+            "CheckMyClanInvitations (1:0x64 -> 1:0x65) returns 280B invitation row");
+
+    auto ans_inv = original_request(0xf8, "ansi", co_eu_sk);
+    put_i32(ans_inv, 0x28, clan_inv_id);
+    put_i32(ans_inv, 0x2c, 1);
+    put_str(ans_inv, 0x30, 200, "Reporting in");
+    srv.on_frame(402, Frame{mid::RespondToClanInvitation, ans_inv});
+    require(inbox[402].back().type == mid::RespondToClanInvitationResponse &&
+                get_i32(inbox[402].back().body, 0x18) == 0,
+            "RespondToClanInvitation (1:0x66 -> 1:0x67) accepts Cell invite");
+
+    auto mlist_req = original_request(0x24, "ml", "");
+    put_i32(mlist_req, 0x18, static_cast<std::int32_t>(co_clan_id));
+    inbox[402].clear();
+    srv.on_frame(402, Frame{mid::GetClanMemberListExtraInfo, mlist_req});
+    require(inbox[402].size() == 2 &&
+                inbox[402][0].type == mid::GetClanMemberListExtraInfoResponse &&
+                inbox[402][0].body.size() == 0x1dc &&
+                inbox[402][0].body[0x1d8] == 0 && inbox[402][1].body[0x1d8] == 1 &&
+                inbox[402][0].body[0x40] == 0x78 && inbox[402][0].body[0x13f] == 0xAB &&
+                get_i32(inbox[402][0].body, 0x140) == 2,
+            "GetClanMemberList_ExtraInfo (1:0xDA -> 1:0xDB) returns 2 members with 256B PSP profile & lobby state");
+
+    // 4. Clan Messages (SendClanMessage 1:0x6E, GetMyClanMessages 1:0x6C -> 4:0x77, ModifyClanMessage 1:0x70, DeleteClanMessage 1:0x72) & Cell Chat (type 3)
+    auto send_cm = original_request(0xee, "scm", co_us_sk);
+    put_str(send_cm, 0x26, 200, "Briefing at 2100 UTC");
+    srv.on_frame(401, Frame{mid::SendClanMessage, send_cm});
+    require(inbox[401].back().type == mid::SendClanMessageResponse && get_i32(inbox[401].back().body, 0x18) == 0,
+            "SendClanMessage (1:0x6E -> 1:0x6F) posts Cell MOTD/message");
+
+    auto get_cm = original_request(0x34, "gcm", co_eu_sk);
+    put_i32(get_cm, 0x28, static_cast<std::int32_t>(co_clan_id));
+    put_i32(get_cm, 0x2c, 1);
+    put_i32(get_cm, 0x30, 10);
+    srv.on_frame(402, Frame{mid::GetMyClanMessages, get_cm});
+    const auto& cm_row = inbox[402].back().body;
+    const std::int32_t cm_id = get_i32(cm_row, 0x19);
+    require(inbox[402].back().type == mid::sfco::ClanMessagesResponse && cm_row.size() == 0xea &&
+                get_i32(cm_row, 0x15) == 0 && cm_id > 0 &&
+                get_str(cm_row, 0x21, 200) == "Briefing at 2100 UTC" && cm_row[0xe9] == 1,
+            "GetMyClanMessages (1:0x6C -> 4:0x77) packs StatusCode@+0x15, MsgID@+0x19, Text@+0x21, EndOfList@+0xE9");
+
+    auto mod_cm = original_request(0xf4, "mcm", co_us_sk);
+    put_i32(mod_cm, 0x28, cm_id);
+    put_str(mod_cm, 0x2c, 200, "Updated briefing 2200 UTC");
+    srv.on_frame(401, Frame{mid::ModifyClanMessage, mod_cm});
+    require(get_i32(inbox[401].back().body, 0x18) == 0, "ModifyClanMessage (1:0x70 -> 1:0x71) updates message");
+    srv.on_frame(402, Frame{mid::GetMyClanMessages, get_cm});
+    require(get_str(inbox[402].back().body, 0x21, 200) == "Updated briefing 2200 UTC",
+            "Modified Cell message visible to members");
+
+    // Cell Chat (4:0x73 with MessageType=3) reaches only Cell members, NOT CoOutsider or LsLeader!
+    inbox[402].clear();
+    inbox[403].clear();
+    inbox[404].clear();
+    auto cchat = original_request(0x34 + 5, "cchat", co_us_sk);
+    put_i32(cchat, 0x28, 3);
+    put_i32(cchat, 0x2c, static_cast<std::int32_t>(co_clan_id));
+    put_i32(cchat, 0x30, 5);
+    put_str(cchat, 0x34, 5, "cell");
+    srv.on_frame(401, Frame{mid::sfco::Chat, cchat});
+    require(inbox[402].size() == 1 && inbox[402][0].type == mid::sfco::ChatReceived &&
+                get_i32(inbox[402][0].body, 0x08) == 3 &&
+                get_str(inbox[402][0].body, 0x30, 5) == "cell" &&
+                inbox[403].empty() && inbox[404].empty(),
+            "Cell Chat (type 3) delivers only to Cell members in the same game");
+
+    auto del_cm = original_request(0x2c, "dcm", co_us_sk);
+    put_i32(del_cm, 0x28, cm_id);
+    srv.on_frame(401, Frame{mid::DeleteClanMessage, del_cm});
+    require(get_i32(inbox[401].back().body, 0x18) == 0, "DeleteClanMessage (1:0x72 -> 1:0x73) removes message");
+
+    // 5. BuddyGetPermission (4:0x63 -> 4:0x64), GetBuddyInvitations (4:0x08 -> 4:0x09), BuddyAddConfirmation (4:0x07), GetBuddyList_ExtraInfo (1:0xD6 -> 1:0xD7), RemoveFromBuddyList (1:0x41 -> 1:0x42), and Ignore List (1:0xC2 / 1:0xC0 / 1:0xC4)
+    auto bperm = original_request(0x30, "bp", co_us_sk);
+    put_i32(bperm, 0x28, static_cast<std::int32_t>(co_other_id));
+    put_i32(bperm, 0x2c, 1);
+    srv.on_frame(401, Frame{mid::sfco::BuddyGetPermission, bperm});
+    require(inbox[401].back().type == mid::sfco::BuddyGetPermissionResponse &&
+                inbox[401].back().body.size() == 0x40 &&
+                get_i32(inbox[401].back().body, 0x18) == 0 &&
+                static_cast<std::uint32_t>(get_i32(inbox[401].back().body, 0x1c)) == co_other_id &&
+                get_str(inbox[401].back().body, 0x20, 32) == "CoOutsider",
+            "BuddyGetPermission (4:0x63 -> 4:0x64) queues buddy request and echoes target ID/name");
+
+    // Duplicate BuddyGetPermission returns -958 DataAlreadyExists (matching 0x4dc844):
+    srv.on_frame(401, Frame{mid::sfco::BuddyGetPermission, bperm});
+    require(get_i32(inbox[401].back().body, 0x18) == status::DataAlreadyExists,
+            "Duplicate BuddyGetPermission returns -958 DataAlreadyExists");
+
+    // CoOutsider polls GetBuddyInvitations (4:0x08 -> 4:0x09) and accepts via 4:0x07:
+    srv.on_frame(403, Frame{mid::GetBuddyInvitations, original_request(0x15, "gbi", "")});
+    require(inbox[403].back().type == mid::GetBuddyInvitationsResponse &&
+                get_i32(inbox[403].back().body, 0x18) == 0 &&
+                static_cast<std::uint32_t>(get_i32(inbox[403].back().body, 0x1c)) == co_us_id &&
+                get_str(inbox[403].back().body, 0x20, 32) == "CoLeaderUS",
+            "GetBuddyInvitations (4:0x08 -> 4:0x09) delivers pending buddy request even when target was online");
+
+    std::vector<std::uint8_t> bconf(0x38, 0);
+    put_str(bconf, 0x00, 21, "bc");
+    put_i32(bconf, 0x18, 2);  // MediusRequestAccepted
+    put_str(bconf, 0x1c, 17, co_other_sk);
+    put_i32(bconf, 0x30, static_cast<std::int32_t>(co_us_id));
+    put_i32(bconf, 0x34, 1);
+    srv.on_frame(403, Frame{mid::AddToBuddyListFwdConfirmationResponse, bconf});
+
+    srv.on_frame(401, Frame{mid::GetBuddyListExtraInfo, original_request(0x15, "bl", "")});
+    require(inbox[401].back().type == mid::GetBuddyListExtraInfoResponse &&
+                inbox[401].back().body.size() == 0xd0 &&
+                get_i32(inbox[401].back().body, 0x18) == 0 &&
+                static_cast<std::uint32_t>(get_i32(inbox[401].back().body, 0x1c)) == co_other_id &&
+                get_i32(inbox[401].back().body, 0x40) == 2 &&
+                get_i32(inbox[401].back().body, 0x44) == co_ch &&
+                inbox[401].back().body[0xcc] == 1,
+            "GetBuddyList_ExtraInfo (1:0xD6 -> 1:0xD7) lists accepted online buddy with channel status");
+
+    // Ignore list (AddToIgnoreList 1:0xC2 -> GetIgnoreList 1:0xC0 -> chat suppression -> RemoveFromIgnoreList 1:0xC4):
+    auto ig_add = original_request(0x2c, "iga", co_us_sk);
+    put_i32(ig_add, 0x28, static_cast<std::int32_t>(co_other_id));
+    srv.on_frame(401, Frame{mid::AddToIgnoreList, ig_add});
+    require(inbox[401].back().type == mid::AddToIgnoreListResponse && get_i32(inbox[401].back().body, 0x18) == 0,
+            "AddToIgnoreList (1:0xC2 -> 1:0xC3) succeeds");
+    srv.on_frame(401, Frame{mid::GetIgnoreList, original_request(0x26, "igl", co_us_sk)});
+    require(inbox[401].back().type == mid::GetIgnoreListResponse &&
+                static_cast<std::uint32_t>(get_i32(inbox[401].back().body, 0x1c)) == co_other_id &&
+                inbox[401].back().body[0x44] == 1,
+            "GetIgnoreList (1:0xC0 -> 1:0xC1) returns ignored agent");
+    inbox[401].clear();
+    auto ig_chat = original_request(0x34 + 3, "igc", co_other_sk);
+    put_i32(ig_chat, 0x28, 1);
+    put_i32(ig_chat, 0x2c, static_cast<std::int32_t>(co_us_id));
+    put_i32(ig_chat, 0x30, 3);
+    put_str(ig_chat, 0x34, 3, "hi");
+    srv.on_frame(403, Frame{mid::sfco::Chat, ig_chat});
+    require(inbox[401].empty(), "Ignored sender's chat is suppressed");
+    srv.on_frame(401, Frame{mid::RemoveFromIgnoreList, ig_add});
+    require(inbox[401].back().type == mid::RemoveFromIgnoreListResponse && get_i32(inbox[401].back().body, 0x18) == 0,
+            "RemoveFromIgnoreList (1:0xC4 -> 1:0xC5) clears ignore");
+
+    // Verify SocialStore disk persistence preserves game_id, stats, and memberships across reload!
+    SocialStore reloaded(social_path);
+    reloaded.load();
+    require(reloaded.clan(co_clan_id) && reloaded.clan(co_clan_id)->game_id == "sfco" &&
+                reloaded.clan(co_clan_id)->members.size() == 2 &&
+                reloaded.clan(ls_clan_id) && reloaded.clan(ls_clan_id)->game_id == "sfls" &&
+                reloaded.clan_by_name("Agency Alpha", "sfco")->id == co_clan_id &&
+                reloaded.clan_by_name("Agency Alpha", "sfls")->id == ls_clan_id,
+            "SocialStore persists game-scoped sfco and sfls Cells cleanly on disk");
+
+    // TransferClanLeadership (1:0x5C -> 1:0x5D), RemovePlayerFromClan (1:0x60 -> 1:0x61), DisbandClan (1:0x56 -> 1:0x57)
+    auto xfer = original_request(0x4c, "xf", co_us_sk);
+    put_i32(xfer, 0x28, static_cast<std::int32_t>(co_eu_id));
+    put_str(xfer, 0x2c, 32, "CoMemberEU");
+    srv.on_frame(401, Frame{mid::TransferClanLeadership, xfer});
+    require(inbox[401].back().type == mid::TransferClanLeadershipResponse &&
+                get_i32(inbox[401].back().body, 0x18) == 0,
+            "TransferClanLeadership (1:0x5C -> 1:0x5D, 76B) transfers Cell leadership");
+
+    auto rem_mem = original_request(0x30, "rmm", co_us_sk);
+    put_i32(rem_mem, 0x28, static_cast<std::int32_t>(co_us_id));
+    put_i32(rem_mem, 0x2c, static_cast<std::int32_t>(co_clan_id));
+    srv.on_frame(401, Frame{mid::RemovePlayerFromClan, rem_mem});
+    require(inbox[401].back().type == mid::RemovePlayerFromClanResponse &&
+                get_i32(inbox[401].back().body, 0x18) == 0,
+            "Former leader can leave Cell via RemovePlayerFromClan (1:0x60 -> 1:0x61)");
+
+    auto rem_buddy = original_request(0x2c, "rmb", co_us_sk);
+    put_i32(rem_buddy, 0x28, static_cast<std::int32_t>(co_other_id));
+    srv.on_frame(401, Frame{mid::RemoveFromBuddyList, rem_buddy});
+    require(inbox[401].back().type == mid::RemoveFromBuddyListResponse &&
+                get_i32(inbox[401].back().body, 0x18) == 0,
+            "RemoveFromBuddyList (1:0x41 -> 1:0x42) removes buddy");
+
+    auto disband = original_request(0x2c, "dis", co_eu_sk);
+    put_i32(disband, 0x28, static_cast<std::int32_t>(co_clan_id));
+    srv.on_frame(402, Frame{mid::DisbandClan, disband});
+    require(inbox[402].back().type == mid::DisbandClanResponse && get_i32(inbox[402].back().body, 0x18) == 0 &&
+                srv.social_view().clan(co_clan_id) == nullptr,
+            "New leader disbands Cell via DisbandClan (1:0x56 -> 1:0x57)");
+
+    std::filesystem::remove(social_path);
+}
+
 void test_online_server() {
     test_hashes();
     test_discord_and_mission_decode();
@@ -8093,6 +8437,7 @@ void test_online_server() {
     test_combat_ops_games();
     test_combat_ops_vita_signin_svo_and_dme();
     test_logans_shadow_online();
+    test_psp_cells_buddies_and_ignore();
     test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();

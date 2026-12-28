@@ -2355,6 +2355,7 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         const auto ts = static_cast<std::int32_t>(clock_ ? clock_() : 0);
         for (const auto& [id, other] : conns_) {
             if (id == c.id || other.closing || other.game_id != c.game_id || !other.account_id) continue;
+            if (social_.ignored(other.account_id).contains(c.account_id)) continue;
             if (type == 0 && channel_of(other) != room) continue;
             if (type == 1 && target != static_cast<std::int32_t>(other.account_id)) continue;
             if (type == 3 && (!sender_clan || social_.clan_for(other.account_id) != sender_clan)) continue;
@@ -2398,6 +2399,7 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         const auto* sender_clan = (type == 3) ? social_.clan_for(c.account_id) : nullptr;
         for (const auto& [id, other] : conns_) {
             if (id == c.id || other.closing || other.game_id != c.game_id || !other.account_id) continue;
+            if (social_.ignored(other.account_id).contains(c.account_id)) continue;
             if (type == 0 && channel_of(other) != room) continue;
             if (type == 1 && target != static_cast<std::int32_t>(other.account_id)) continue;
             if (type == 3 && (!sender_clan || social_.clan_for(other.account_id) != sender_clan)) continue;
@@ -2473,39 +2475,629 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         leave_world(c);
         broadcast_roster();
         return;
-    case mid::GetBuddyListExtraInfo:
-        if (b.size() != msize::GetBuddyListExtraInfo) break;
-        empty_list(mid::GetBuddyListExtraInfoResponse, msize::GetBuddyListExtraInfoResponse, 0xcc);
-        return;
-    case mid::GetBuddyInvitations:
-        if (b.size() != kMessageIdLength) break;
-        empty_list(mid::GetBuddyInvitationsResponse, 0x48, 0x44);
-        return;
-    case mid::CheckMyClanInvitations:
-        if (b.size() != 0x30) break;
-        if (!valid_key()) return deny(mid::CheckMyClanInvitationsResponse, 0x118);
-        empty_list(mid::CheckMyClanInvitationsResponse, 0x118, 0x114);
-        return;
-    case mid::GetIgnoreList:
+    case mid::GetBuddyList: {
         if (b.size() != 0x26) break;
-        if (!valid_key()) return deny(mid::GetIgnoreListResponse, 0x48);
-        empty_list(mid::GetIgnoreListResponse, 0x48, 0x44);
+        if (!valid_key() || !c.account_id) return deny(mid::GetBuddyListResponse, 0x48);
+        std::vector<const Account*> list;
+        for (const std::uint32_t id : social_.contacts(c.account_id)) {
+            if (const Account* a = accounts_.find(id); a && (a->game_id.empty() || a->game_id == c.game_id))
+                list.push_back(a);
+        }
+        if (list.empty()) {
+            empty_list(mid::GetBuddyListResponse, 0x48, 0x44);
+            return;
+        }
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            auto r = response(b, 0x48);
+            put_i32(r, 0x18, status::Success);
+            put_i32(r, 0x1c, static_cast<std::int32_t>(list[i]->id));
+            put_str(r, 0x20, 32, list[i]->name);
+            if (const Conn* o = conn_of_account(list[i]->id); o && !o->closing && o->game_id == c.game_id) {
+                put_i32(r, 0x40, o->world_id ? 3 : (channel_of(*o) ? 2 : 1));
+            }
+            r[0x44] = (i + 1 == list.size()) ? 1 : 0;
+            send(c.id, mid::GetBuddyListResponse, r);
+        }
         return;
-    case mid::GetMyClans:
+    }
+    case mid::GetBuddyListExtraInfo: {
+        if (b.size() != msize::GetBuddyListExtraInfo) break;
+        if (!c.account_id) {
+            empty_list(mid::GetBuddyListExtraInfoResponse, msize::GetBuddyListExtraInfoResponse, 0xcc);
+            return;
+        }
+        std::vector<const Account*> list;
+        for (const std::uint32_t id : social_.contacts(c.account_id)) {
+            if (const Account* a = accounts_.find(id); a && (a->game_id.empty() || a->game_id == c.game_id))
+                list.push_back(a);
+        }
+        if (list.empty()) {
+            empty_list(mid::GetBuddyListExtraInfoResponse, msize::GetBuddyListExtraInfoResponse, 0xcc);
+            return;
+        }
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            auto r = response(b, msize::GetBuddyListExtraInfoResponse);
+            put_i32(r, kStatusOffset, status::Success);
+            put_i32(r, 0x1c, static_cast<std::int32_t>(list[i]->id));
+            put_str(r, 0x20, 32, list[i]->name);
+            if (const Conn* o = conn_of_account(list[i]->id); o && !o->closing && o->game_id == c.game_id) {
+                put_i32(r, 0x40, o->world_id ? 3 : (channel_of(*o) ? 2 : 1));
+                const std::uint32_t ch_id = channel_of(*o);
+                const auto ch_it = ch_id ? channels_.find(ch_id) : channels_.end();
+                if (ch_id) {
+                    put_i32(r, 0x44, static_cast<std::int32_t>(ch_id));
+                    put_str(r, 0x4c, 64, ch_it != channels_.end() ? ch_it->second.name : config_.server_name);
+                }
+                if (o->world_id) {
+                    put_i32(r, 0x48, static_cast<std::int32_t>(o->world_id));
+                    if (const auto g = games_.find(o->world_id); g != games_.end())
+                        put_str(r, 0x8c, 64, g->second.game_name);
+                }
+            }
+            r[0xcc] = (i + 1 == list.size()) ? 1 : 0;
+            send(c.id, mid::GetBuddyListExtraInfoResponse, r);
+        }
+        return;
+    }
+    case mid::AddToBuddyList: {
+        if (b.size() != 0x2c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::AddToBuddyListResponse, 0x1c);
+        const auto target = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const Account* a = accounts_.find(target);
+        auto r = response(b, 0x1c);
+        std::int32_t code = status::Success;
+        if (!a || target == c.account_id || (!a->game_id.empty() && a->game_id != c.game_id)) {
+            code = status::AccountNotFound;
+        } else if (!social_.add_contacts(c.account_id, target)) {
+            code = status::RequestDenied;
+        } else {
+            save_social();
+        }
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::AddToBuddyListResponse, r);
+        return;
+    }
+    case mid::RemoveFromBuddyList: {
+        if (b.size() != 0x2c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::RemoveFromBuddyListResponse, 0x1c);
+        const auto other = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        auto r = response(b, 0x1c);
+        std::int32_t code = kMediusNoResult;
+        if (social_.remove_contact(c.account_id, other)) {
+            code = status::Success;
+            save_social();
+            log("contacts: " + c.name + " removed account " + std::to_string(other));
+        }
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::RemoveFromBuddyListResponse, r);
+        return;
+    }
+    case mid::AddToBuddyListConfirmation:
+    case mid::sfco::BuddyGetPermission: {
+        if (b.size() != 0x30) break;
+        const std::uint16_t resp_type = (frame.type == mid::sfco::BuddyGetPermission)
+                                            ? mid::sfco::BuddyGetPermissionResponse
+                                            : mid::AddToBuddyListConfirmationResponse;
+        if (!valid_key() || !c.account_id) return deny(resp_type, 0x40);
+        const auto target = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const Account* a = accounts_.find(target);
+        auto r = response(b, 0x40);
+        std::int32_t code = status::Success;
+        if (!a || target == c.account_id || (!a->game_id.empty() && a->game_id != c.game_id)) {
+            code = status::AccountNotFound;
+        } else if (social_.is_contact(c.account_id, target)) {
+            code = status::DataAlreadyExists;
+        } else if (!social_.invite(c.account_id, target, clock_ ? clock_() : 0)) {
+            code = (social_.invitations(target).size() >= SocialStore::kMaxInvitations)
+                       ? status::RequestDenied
+                       : status::DataAlreadyExists;
+        } else {
+            save_social();
+            log("contacts: " + c.name + " invited " + a->name);
+        }
+        put_i32(r, kStatusOffset, code);
+        if (a) {
+            put_i32(r, 0x1c, static_cast<std::int32_t>(a->id));
+            put_str(r, 0x20, 32, a->name);
+        }
+        send(c.id, resp_type, r);
+        return;
+    }
+    case mid::AddToBuddyListFwdConfirmationResponse: {
+        // MediusBuddyAddConfirmation (4:0x07, 0x38B, no reply):
+        // +0x18 StatusCode (2 accepted, -985/-984 declined), +0x1c SessionKey[17], +0x30 OriginatorAccountID, +0x34 AddType.
+        if (b.size() != 0x38 || !valid_key(0x1c) || !c.account_id) break;
+        const std::int32_t answer = get_i32(b, 0x18);
+        const auto from = static_cast<std::uint32_t>(get_i32(b, 0x30));
+        if (!social_.take_invitation(from, c.account_id)) break;
+        const bool accepted = (answer >= 0);
+        if (accepted) (void)social_.add_contacts(from, c.account_id);
+        save_social();
+        log("contacts: " + c.name + (accepted ? " accepted " : " declined ") + "buddy invitation from #" +
+            std::to_string(from));
+        return;
+    }
+    case mid::GetBuddyInvitations: {
+        if (b.size() != kMessageIdLength) break;
+        if (!c.account_id) {
+            empty_list(mid::GetBuddyInvitationsResponse, 0x48, 0x44);
+            return;
+        }
+        std::vector<std::pair<std::uint32_t, const Account*>> list;
+        for (const auto& inv : social_.invitations(c.account_id)) {
+            if (const Account* a = accounts_.find(inv.from); a && (a->game_id.empty() || a->game_id == c.game_id)) {
+                list.emplace_back(inv.from, a);
+            }
+        }
+        if (list.empty()) {
+            empty_list(mid::GetBuddyInvitationsResponse, 0x48, 0x44);
+            return;
+        }
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            auto r = response(b, 0x48);
+            put_i32(r, kStatusOffset, status::Success);
+            put_i32(r, 0x1c, static_cast<std::int32_t>(list[i].first));
+            put_str(r, 0x20, 32, list[i].second->name);
+            put_i32(r, 0x40, 1);
+            r[0x44] = (i + 1 == list.size()) ? 1 : 0;
+            send(c.id, mid::GetBuddyInvitationsResponse, r);
+        }
+        return;
+    }
+    case mid::GetIgnoreList: {
+        if (b.size() != 0x26) break;
+        if (!valid_key() || !c.account_id) return deny(mid::GetIgnoreListResponse, 0x48);
+        std::vector<const Account*> list;
+        for (const std::uint32_t id : social_.ignored(c.account_id)) {
+            if (const Account* a = accounts_.find(id); a && (a->game_id.empty() || a->game_id == c.game_id))
+                list.push_back(a);
+        }
+        if (list.empty()) {
+            empty_list(mid::GetIgnoreListResponse, 0x48, 0x44);
+            return;
+        }
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            auto r = response(b, 0x48);
+            put_i32(r, 0x18, status::Success);
+            put_i32(r, 0x1c, static_cast<std::int32_t>(list[i]->id));
+            put_str(r, 0x20, 32, list[i]->name);
+            if (const Conn* o = conn_of_account(list[i]->id); o && !o->closing && o->game_id == c.game_id) {
+                put_i32(r, 0x40, o->world_id ? 3 : (channel_of(*o) ? 2 : 1));
+            }
+            r[0x44] = (i + 1 == list.size()) ? 1 : 0;
+            send(c.id, mid::GetIgnoreListResponse, r);
+        }
+        return;
+    }
+    case mid::AddToIgnoreList: {
+        if (b.size() != 0x2c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::AddToIgnoreListResponse, 0x1c);
+        const auto target = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const Account* a = accounts_.find(target);
+        auto r = response(b, 0x1c);
+        std::int32_t code = status::Success;
+        if (!a || target == c.account_id || (!a->game_id.empty() && a->game_id != c.game_id)) {
+            code = status::AccountNotFound;
+        } else if (!social_.add_ignore(c.account_id, target)) {
+            code = status::RequestDenied;
+        } else {
+            save_social();
+        }
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::AddToIgnoreListResponse, r);
+        return;
+    }
+    case mid::RemoveFromIgnoreList: {
+        if (b.size() != 0x2c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::RemoveFromIgnoreListResponse, 0x1c);
+        const auto target = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        auto r = response(b, 0x1c);
+        if (social_.remove_ignore(c.account_id, target)) save_social();
+        put_i32(r, kStatusOffset, status::Success);
+        send(c.id, mid::RemoveFromIgnoreListResponse, r);
+        return;
+    }
+    case mid::CreateClan: {
+        if (b.size() != 0x4c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::CreateClanResponse, 0x20);
+        auto r = response(b, 0x20);
+        const std::string cname = get_str(b, 0x2c, 32);
+        const auto [code, cid] = social_.create_clan(c.account_id, cname, {}, c.game_id);
+        if (code == status::Success) {
+            save_social();
+            log("cell: " + c.name + " (" + c.game_id + ") created cell " + std::to_string(cid) + " '" + cname + "'");
+        }
+        put_i32(r, kStatusOffset, code);
+        put_i32(r, 0x1c, static_cast<std::int32_t>(cid));
+        send(c.id, mid::CreateClanResponse, r);
+        return;
+    }
+    case mid::DisbandClan: {
+        if (b.size() != 0x2c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::DisbandClanResponse, 0x1c);
+        const auto cid = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const auto* existing = social_.clan(cid);
+        auto r = response(b, 0x1c);
+        std::int32_t code = status::ClanNotFound;
+        if (existing && (existing->game_id.empty() || existing->game_id == c.game_id)) {
+            code = social_.disband_clan(c.account_id, cid);
+            if (code == status::Success) {
+                save_social();
+                log("cell: " + c.name + " (" + c.game_id + ") disbanded cell " + std::to_string(cid));
+            }
+        }
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::DisbandClanResponse, r);
+        return;
+    }
+    case mid::GetClanByID: {
+        if (b.size() != 0x30) break;
+        if (!valid_key() || !c.account_id) return deny(mid::GetClanByIDResponse, 0x168);
+        const auto cid = static_cast<std::uint32_t>(get_i32(b, 0x2c));
+        const auto* clan = social_.clan(cid);
+        if (clan && !clan->game_id.empty() && clan->game_id != c.game_id) clan = nullptr;
+        auto r = response(b, 0x168);
+        put_i32(r, kStatusOffset, clan ? status::Success : status::ClanNotFound);
+        if (clan) {
+            put_i32(r, 0x1c, c.app_id);
+            put_str(r, 0x20, 32, clan->name);
+            put_i32(r, 0x40, static_cast<std::int32_t>(clan->leader));
+            if (const Account* leader = accounts_.find(clan->leader)) put_str(r, 0x44, 32, leader->name);
+            std::copy(clan->stats.begin(), clan->stats.end(), r.begin() + 0x64);
+            put_i32(r, 0x164, 0);
+        }
+        send(c.id, mid::GetClanByIDResponse, r);
+        return;
+    }
+    case mid::GetClanByName: {
+        if (b.size() != 0x4c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::GetClanByNameResponse, 0x148);
+        const auto* clan = social_.clan_by_name(get_str(b, 0x2c, 32), c.game_id);
+        auto r = response(b, 0x148);
+        put_i32(r, kStatusOffset, clan ? status::Success : status::ClanNotFound);
+        if (clan) {
+            put_i32(r, 0x1c, static_cast<std::int32_t>(clan->id));
+            put_i32(r, 0x20, static_cast<std::int32_t>(clan->leader));
+            if (const Account* leader = accounts_.find(clan->leader)) put_str(r, 0x24, 32, leader->name);
+            std::copy(clan->stats.begin(), clan->stats.end(), r.begin() + 0x44);
+            put_i32(r, 0x144, 0);
+        }
+        send(c.id, mid::GetClanByNameResponse, r);
+        return;
+    }
+    case mid::TransferClanLeadership: {
+        if (b.size() != 0x4c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::TransferClanLeadershipResponse, 0x1c);
+        auto new_leader = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        if (!new_leader) {
+            if (const Account* by_name = accounts_.find(get_str(b, 0x2c, 32))) new_leader = by_name->id;
+        }
+        auto r = response(b, 0x1c);
+        const std::int32_t code = social_.transfer_clan_leadership(c.account_id, new_leader);
+        if (code == status::Success) save_social();
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::TransferClanLeadershipResponse, r);
+        return;
+    }
+    case mid::AddPlayerToClan: {
+        if (b.size() != 0xf4) break;
+        if (!valid_key() || !c.account_id) return deny(mid::AddPlayerToClanResponse, 0x1c);
+        const auto target = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const Account* a = accounts_.find(target);
+        auto r = response(b, 0x1c);
+        std::int32_t code = status::AccountNotFound;
+        if (a && (a->game_id.empty() || a->game_id == c.game_id)) {
+            code = social_.add_clan_member(c.account_id, target);
+            if (code == status::Success) save_social();
+        }
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::AddPlayerToClanResponse, r);
+        return;
+    }
+    case mid::RemovePlayerFromClan: {
+        if (b.size() != 0x30) break;
+        if (!valid_key() || !c.account_id) return deny(mid::RemovePlayerFromClanResponse, 0x1c);
+        const auto target = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const auto cid = static_cast<std::uint32_t>(get_i32(b, 0x2c));
+        const auto* clan = social_.clan(cid);
+        auto r = response(b, 0x1c);
+        std::int32_t code = status::ClanNotFound;
+        if (clan && (clan->game_id.empty() || clan->game_id == c.game_id)) {
+            code = social_.remove_clan_member(c.account_id, cid, target);
+            if (code == status::Success) save_social();
+        }
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::RemovePlayerFromClanResponse, r);
+        return;
+    }
+    case mid::InvitePlayerToClan: {
+        if (b.size() != 0xf4) break;
+        if (!valid_key() || !c.account_id) return deny(mid::InvitePlayerToClanResponse, 0x1c);
+        const auto target = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const Account* a = accounts_.find(target);
+        auto r = response(b, 0x1c);
+        std::int32_t code = status::AccountNotFound;
+        if (a && (a->game_id.empty() || a->game_id == c.game_id)) {
+            const auto [icode, inv_id] = social_.invite_to_clan(c.account_id, target, get_str(b, 0x2c, 200));
+            (void)inv_id;
+            code = icode;
+            if (code == status::Success) {
+                save_social();
+                log("cell: " + c.name + " (" + c.game_id + ") invited " + a->name);
+            }
+        }
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::InvitePlayerToClanResponse, r);
+        return;
+    }
+    case mid::CheckMyClanInvitations: {
+        if (b.size() != 0x30) break;
+        if (!valid_key() || !c.account_id) return deny(mid::CheckMyClanInvitationsResponse, 0x118);
+        std::vector<SocialStore::ClanInvitation> list;
+        for (const auto& inv : social_.clan_invitations(c.account_id)) {
+            const auto* clan = social_.clan(inv.clan);
+            if (clan && (clan->game_id.empty() || clan->game_id == c.game_id)) list.push_back(inv);
+        }
+        if (list.empty()) {
+            empty_list(mid::CheckMyClanInvitationsResponse, 0x118, 0x114);
+            return;
+        }
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            auto r = response(b, 0x118);
+            const auto* clan = social_.clan(list[i].clan);
+            put_i32(r, kStatusOffset, status::Success);
+            put_i32(r, 0x1c, static_cast<std::int32_t>(list[i].id));
+            put_i32(r, 0x20, static_cast<std::int32_t>(list[i].clan));
+            put_i32(r, 0x24, 0);
+            put_str(r, 0x28, 200, list[i].message);
+            if (clan) {
+                put_i32(r, 0xf0, static_cast<std::int32_t>(clan->leader));
+                if (const Account* leader = accounts_.find(clan->leader)) put_str(r, 0xf4, 32, leader->name);
+            }
+            r[0x114] = (i + 1 == list.size()) ? 1 : 0;
+            send(c.id, mid::CheckMyClanInvitationsResponse, r);
+        }
+        return;
+    }
+    case mid::RespondToClanInvitation: {
+        if (b.size() != 0xf8) break;
+        if (!valid_key() || !c.account_id) return deny(mid::RespondToClanInvitationResponse, 0x1c);
+        auto inv_id = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const bool accept = (get_i32(b, 0x2c) == 1);
+        for (const auto& inv : social_.clan_invitations(c.account_id)) {
+            const auto* clan = social_.clan(inv.clan);
+            if (!clan || (!clan->game_id.empty() && clan->game_id != c.game_id)) continue;
+            if (inv.id == inv_id || clan->leader == inv_id) {
+                inv_id = inv.id;
+                break;
+            }
+        }
+        auto r = response(b, 0x1c);
+        const std::int32_t code = social_.answer_clan_invitation(c.account_id, inv_id, accept);
+        if (code == status::Success) save_social();
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::RespondToClanInvitationResponse, r);
+        return;
+    }
+    case mid::RevokeClanInvitation: {
+        if (b.size() != 0x2c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::RevokeClanInvitationResponse, 0x1c);
+        const auto target = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        auto r = response(b, 0x1c);
+        const std::int32_t code = social_.revoke_clan_invitation(c.account_id, target);
+        if (code == status::Success) save_social();
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::RevokeClanInvitationResponse, r);
+        return;
+    }
+    case mid::GetClanInvitationsSent: {
+        if (b.size() != 0x30) break;
+        if (!valid_key() || !c.account_id) return deny(mid::GetClanInvitationsSentResponse, 0x114);
+        const auto list = social_.clan_invitations_sent(c.account_id);
+        if (list.empty()) {
+            empty_list(mid::GetClanInvitationsSentResponse, 0x114, 0x110);
+            return;
+        }
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            auto r = response(b, 0x114);
+            put_i32(r, 0x18, status::Success);
+            put_i32(r, 0x1c, static_cast<std::int32_t>(list[i].account));
+            if (const Account* a = accounts_.find(list[i].account)) put_str(r, 0x20, 32, a->name);
+            put_str(r, 0x40, 200, list[i].message);
+            put_i32(r, 0x108, 0);
+            put_i32(r, 0x10c, static_cast<std::int32_t>(list[i].id));
+            r[0x110] = (i + 1 == list.size()) ? 1 : 0;
+            send(c.id, mid::GetClanInvitationsSentResponse, r);
+        }
+        return;
+    }
+    case mid::GetMyClans: {
         if (b.size() != msize::GetMyClans) break;
-        if (!valid_key()) return deny(mid::GetMyClansResponse, msize::GetMyClansResponse);
-        empty_list(mid::GetMyClansResponse, msize::GetMyClansResponse, 0x16c);
+        if (!valid_key() || !c.account_id) return deny(mid::GetMyClansResponse, msize::GetMyClansResponse);
+        const auto* clan = social_.clan_for(c.account_id);
+        if (clan && !clan->game_id.empty() && clan->game_id != c.game_id) clan = nullptr;
+        if (!clan) {
+            empty_list(mid::GetMyClansResponse, msize::GetMyClansResponse, 0x16c);
+            return;
+        }
+        auto r = response(b, msize::GetMyClansResponse);
+        put_i32(r, kStatusOffset, status::Success);
+        put_i32(r, 0x1c, static_cast<std::int32_t>(clan->id));
+        put_i32(r, 0x20, c.app_id);
+        put_str(r, 0x24, 32, clan->name);
+        put_i32(r, 0x44, static_cast<std::int32_t>(clan->leader));
+        if (const Account* leader = accounts_.find(clan->leader)) put_str(r, 0x48, 32, leader->name);
+        std::copy(clan->stats.begin(), clan->stats.end(), r.begin() + 0x68);
+        put_i32(r, 0x168, 0);
+        r[0x16c] = 1;
+        send(c.id, mid::GetMyClansResponse, r);
         return;
-    case mid::GetMyClanMessages:
+    }
+    case mid::GetClanMemberListExtraInfo: {
+        if (b.size() != 0x24) break;
+        if (!c.account_id) return deny(mid::GetClanMemberListExtraInfoResponse, 0x1dc);
+        const auto cid = static_cast<std::uint32_t>(get_i32(b, 0x18));
+        const auto* clan = social_.clan(cid);
+        if (clan && !clan->game_id.empty() && clan->game_id != c.game_id) clan = nullptr;
+        std::vector<const Account*> members;
+        if (clan) {
+            for (const std::uint32_t mid_acc : clan->members) {
+                if (const Account* a = accounts_.find(mid_acc)) members.push_back(a);
+            }
+        }
+        if (!clan || members.empty()) {
+            auto r = response(b, 0x1dc);
+            put_i32(r, kStatusOffset, clan ? kMediusNoResult : status::ClanNotFound);
+            r[0x1d8] = 1;
+            send(c.id, mid::GetClanMemberListExtraInfoResponse, r);
+            return;
+        }
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            auto r = response(b, 0x1dc);
+            put_i32(r, kStatusOffset, status::Success);
+            put_i32(r, 0x1c, static_cast<std::int32_t>(members[i]->id));
+            put_str(r, 0x20, 32, members[i]->name);
+            const std::vector<std::uint8_t>* prof = nullptr;
+            if (const Conn* o = conn_of_account(members[i]->id); o && !o->closing && o->game_id == c.game_id) {
+                if (!o->sfco_profile.empty()) prof = &o->sfco_profile;
+                put_i32(r, 0x140, o->world_id ? 3 : (channel_of(*o) ? 2 : 1));
+                const std::uint32_t ch_id = channel_of(*o);
+                const auto ch_it = ch_id ? channels_.find(ch_id) : channels_.end();
+                if (ch_id) {
+                    put_i32(r, 0x144, static_cast<std::int32_t>(ch_id));
+                    put_str(r, 0x14c, 64, ch_it != channels_.end() ? ch_it->second.name : config_.server_name);
+                }
+                if (o->world_id) {
+                    put_i32(r, 0x148, static_cast<std::int32_t>(o->world_id));
+                    if (const auto g = games_.find(o->world_id); g != games_.end())
+                        put_str(r, 0x18c, 64, g->second.game_name);
+                }
+            }
+            if (!prof) {
+                if (const auto pit = account_sfco_profile_.find(members[i]->id); pit != account_sfco_profile_.end())
+                    prof = &pit->second;
+            }
+            if (prof && !prof->empty()) {
+                std::copy_n(prof->begin(), std::min<std::size_t>(prof->size(), 256), r.begin() + 0x40);
+            }
+            put_i32(r, 0x1cc, 0);
+            put_i32(r, 0x1d0, static_cast<std::int32_t>(i + 1));
+            put_i32(r, 0x1d4, static_cast<std::int32_t>(members.size()));
+            r[0x1d8] = (i + 1 == members.size()) ? 1 : 0;
+            send(c.id, mid::GetClanMemberListExtraInfoResponse, r);
+        }
+        return;
+    }
+    case mid::GetMyClanMessages: {
         if (b.size() != msize::GetMyClanMessages) break;
-        if (!valid_key()) {
+        if (!valid_key() || !c.account_id) {
             auto r = response(b, 0xea);
             put_i32(r, 0x15, status::RequestDenied);
             r[0xe9] = 1;
             send(c.id, mid::sfco::ClanMessagesResponse, r);
             return;
         }
-        empty_list(mid::sfco::ClanMessagesResponse, 0xea, 0xe9, 0x15);
+        const auto req_cid = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const auto* clan = req_cid ? social_.clan(req_cid) : social_.clan_for(c.account_id);
+        if (clan && (!clan->members.contains(c.account_id) ||
+                     (!clan->game_id.empty() && clan->game_id != c.game_id))) {
+            clan = nullptr;
+        }
+        if (!clan || clan->notes.empty()) {
+            empty_list(mid::sfco::ClanMessagesResponse, 0xea, 0xe9, 0x15);
+            return;
+        }
+        const std::size_t start_idx = static_cast<std::size_t>(std::max<std::int32_t>(0, get_i32(b, 0x2c) - 1));
+        const std::int32_t req_page = get_i32(b, 0x30);
+        const std::size_t page_sz = req_page > 0 ? static_cast<std::size_t>(req_page) : clan->notes.size();
+        if (start_idx >= clan->notes.size()) {
+            empty_list(mid::sfco::ClanMessagesResponse, 0xea, 0xe9, 0x15);
+            return;
+        }
+        const std::size_t end_idx = std::min<std::size_t>(clan->notes.size(), start_idx + page_sz);
+        for (std::size_t i = start_idx; i < end_idx; ++i) {
+            auto r = response(b, 0xea);
+            put_i32(r, 0x15, status::Success);
+            put_i32(r, 0x19, static_cast<std::int32_t>(clan->notes[i].id));
+            put_i32(r, 0x1d, 0);
+            put_str(r, 0x21, 200, clan->notes[i].text);
+            r[0xe9] = (i + 1 == end_idx) ? 1 : 0;
+            send(c.id, mid::sfco::ClanMessagesResponse, r);
+        }
+        return;
+    }
+    case mid::SendClanMessage: {
+        if (b.size() != 0xee) break;
+        if (!valid_key() || !c.account_id) return deny(mid::SendClanMessageResponse, 0x1c);
+        auto r = response(b, 0x1c);
+        const auto [code, nid] = social_.add_clan_note(c.account_id, get_str(b, 0x26, 200));
+        (void)nid;
+        if (code == status::Success) save_social();
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::SendClanMessageResponse, r);
+        return;
+    }
+    case mid::ModifyClanMessage: {
+        if (b.size() != 0xf4) break;
+        if (!valid_key() || !c.account_id) return deny(mid::ModifyClanMessageResponse, 0x1c);
+        const auto note_id = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        auto r = response(b, 0x1c);
+        const std::int32_t code = social_.modify_clan_note(c.account_id, note_id, get_str(b, 0x2c, 200));
+        if (code == status::Success) save_social();
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::ModifyClanMessageResponse, r);
+        return;
+    }
+    case mid::DeleteClanMessage: {
+        if (b.size() != 0x2c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::DeleteClanMessageResponse, 0x1c);
+        const auto note_id = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        auto r = response(b, 0x1c);
+        const std::int32_t code = social_.delete_clan_note(c.account_id, note_id);
+        if (code == status::Success) save_social();
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::DeleteClanMessageResponse, r);
+        return;
+    }
+    case mid::UpdateClanStats: {
+        if (b.size() != 0x12c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::UpdateClanStatsResponse, 0x1c);
+        const auto cid = static_cast<std::uint32_t>(get_i32(b, 0x28));
+        const auto* clan = cid ? social_.clan(cid) : social_.clan_for(c.account_id);
+        auto r = response(b, 0x1c);
+        std::int32_t code = status::ClanNotFound;
+        if (clan && (clan->game_id.empty() || clan->game_id == c.game_id)) {
+            code = social_.set_clan_stats(c.account_id, clan->id, b.subspan(0x2c, 256));
+            if (code == status::Success) save_social();
+        }
+        put_i32(r, kStatusOffset, code);
+        send(c.id, mid::UpdateClanStatsResponse, r);
+        return;
+    }
+    case mid::RequestClanTeamChallenge:
+        if (b.size() != 0xf4) break;
+        if (!valid_key() || !c.account_id) return deny(mid::RequestClanTeamChallengeResponse, 0x1c);
+        send(c.id, mid::RequestClanTeamChallengeResponse, response(b, 0x1c));
+        return;
+    case mid::RespondToClanTeamChallenge:
+        if (b.size() != 0xf8) break;
+        if (!valid_key() || !c.account_id) return deny(mid::RespondToClanTeamChallengeResponse, 0x1c);
+        send(c.id, mid::RespondToClanTeamChallengeResponse, response(b, 0x1c));
+        return;
+    case mid::RevokeClanTeamChallenge:
+        if (b.size() != 0x2c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::RevokeClanTeamChallengeResponse, 0x1c);
+        send(c.id, mid::RevokeClanTeamChallengeResponse, response(b, 0x1c));
+        return;
+    case mid::GetClanTeamChallengeHistory:
+        if (b.size() != 0x38) break;
+        if (!valid_key() || !c.account_id) return deny(mid::GetClanTeamChallengeHistoryResponse, 0x28);
+        empty_list(mid::GetClanTeamChallengeHistoryResponse, 0x28, 0x24);
+        return;
+    case mid::GetClanTeamChallenges:
+        if (b.size() != 0x3c) break;
+        if (!valid_key() || !c.account_id) return deny(mid::GetClanTeamChallengesResponse, 0x1c4);
+        empty_list(mid::GetClanTeamChallengesResponse, 0x1c4, 0x1bc);
         return;
     case 0xa5:     // FileCreate (0x1d5) -> FileCreateResponse (0xa6, 0xc8)
     case 0xa7:     // FileUpload (0xc9) -> FileUploadServerReq (0xa9, 0x28)
@@ -2993,7 +3585,8 @@ void OmegaServer::on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req
     }
     const int max_allowed = std::max(config_.max_players, 8);
     if (!module || module->status != "online" || g.app_id != c.app_id || c.world_id ||
-        g.game_host_type != 4 || g.min_players != 1 || g.max_players < 1 || g.max_players > max_allowed ||
+        g.game_host_type != 4 || g.min_players < 0 || g.min_players > g.max_players ||
+        g.max_players < 1 || g.max_players > max_allowed ||
         g.game_name.empty() || g.game_name.size() > 63 || g.password.size() > 31) {
         put_i32(r, kStatusOffset, status::RequestDenied);
         send(c.id, mid::sfco::CreateGameResponse, r);

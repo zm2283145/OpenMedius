@@ -73,6 +73,7 @@ void SocialStore::load(std::istream& in) {
     clan_invitations_.clear();
     next_clan_id_ = 1;
     next_clan_invitation_id_ = 1;
+    next_clan_note_id_ = 1;
     std::string line;
     int number = 0;
     while (std::getline(in, line)) {
@@ -98,7 +99,21 @@ void SocialStore::load(std::istream& in) {
                 clan.members.insert(clan.leader);
                 if (clan.name.empty() || clans_.contains(clan.id)) throw std::invalid_argument("cell");
                 next_clan_id_ = std::max(next_clan_id_, clan.id + 1);
+                next_clan_note_id_ = std::max(next_clan_note_id_, clan.id + 1);
                 clans_.emplace(clan.id, std::move(clan));
+            } else if (f[0] == "cell_game" && f.size() == 3) {
+                const auto clan = to_u32(f[1]);
+                const auto it = clans_.find(clan);
+                if (it == clans_.end()) throw std::invalid_argument("cell game");
+                it->second.game_id = f[2];
+            } else if (f[0] == "cell_note" && f.size() == 4) {
+                const auto clan = to_u32(f[1]);
+                const auto note_id = to_u32(f[2]);
+                const auto it = clans_.find(clan);
+                if (it == clans_.end()) throw std::invalid_argument("cell note");
+                it->second.notes.push_back({note_id, f[3]});
+                it->second.message = f[3];
+                next_clan_note_id_ = std::max(next_clan_note_id_, note_id + 1);
             } else if (f[0] == "cell_stats" && f.size() == 3 && f[2].size() == 512) {
                 const auto clan = to_u32(f[1]);
                 const auto it = clans_.find(clan);
@@ -134,6 +149,12 @@ void SocialStore::load(std::istream& in) {
         }
     }
     if (in.bad()) throw std::runtime_error("social: input read failed");
+    for (auto& [id, clan] : clans_) {
+        if (clan.notes.empty() && !clan.message.empty()) {
+            clan.notes.push_back({id, clan.message});
+            next_clan_note_id_ = std::max(next_clan_note_id_, id + 1);
+        }
+    }
 }
 
 void SocialStore::save() const {
@@ -152,6 +173,9 @@ void SocialStore::save() const {
             out << "recent\t" << owner << '\t' << r.account << '\t' << r.when << '\t' << r.world << '\n';
     for (const auto& [id, clan] : clans_) {
         out << "cell\t" << id << '\t' << clan.leader << '\t' << clan.name << '\t' << clan.message << '\n';
+        if (!clan.game_id.empty()) out << "cell_game\t" << id << '\t' << clan.game_id << '\n';
+        for (const auto& note : clan.notes)
+            out << "cell_note\t" << id << '\t' << note.id << '\t' << note.text << '\n';
         if (std::any_of(clan.stats.begin(), clan.stats.end(), [](std::uint8_t b) { return b != 0; })) {
             static constexpr char kHex[] = "0123456789abcdef";
             out << "cell_stats\t" << id << '\t';
@@ -237,9 +261,9 @@ const SocialStore::Clan* SocialStore::clan(std::uint32_t id) const {
     return it == clans_.end() ? nullptr : &it->second;
 }
 
-const SocialStore::Clan* SocialStore::clan_by_name(std::string_view name) const {
+const SocialStore::Clan* SocialStore::clan_by_name(std::string_view name, std::string_view game_id) const {
     for (const auto& [_, clan] : clans_)
-        if (same_name(clan.name, name)) return &clan;
+        if (clan.game_id == game_id && same_name(clan.name, name)) return &clan;
     return nullptr;
 }
 
@@ -250,14 +274,18 @@ const SocialStore::Clan* SocialStore::clan_for(std::uint32_t account) const {
 }
 
 std::pair<std::int32_t, std::uint32_t> SocialStore::create_clan(std::uint32_t leader, std::string name,
-                                                                std::span<const std::uint8_t> initial_stats) {
-    if (!leader || name.empty() || name.size() > 32 || name.find_first_of("\t\r\n") != std::string::npos)
+                                                                std::span<const std::uint8_t> initial_stats,
+                                                                std::string game_id) {
+    if (!leader || name.empty() || name.size() > 32 || name.find_first_of("\t\r\n") != std::string::npos ||
+        game_id.find_first_of("\t\r\n") != std::string::npos)
         return {-968, 0};
     if (clan_for(leader)) return {-992, 0};
-    if (clan_by_name(name)) return {-970, 0};
+    if (clan_by_name(name, game_id)) return {-970, 0};
     Clan clan;
     clan.id = next_clan_id_++;
+    next_clan_note_id_ = std::max(next_clan_note_id_, clan.id + 1);
     clan.leader = leader;
+    clan.game_id = std::move(game_id);
     clan.name = std::move(name);
     clan.members.insert(leader);
     if (!initial_stats.empty())
@@ -285,6 +313,69 @@ std::int32_t SocialStore::set_clan_message(std::uint32_t account, std::string me
     if (found->leader != account) return -990;
     if (message.size() > 200 || message.find_first_of("\t\r\n") != std::string::npos) return -968;
     found->message = std::move(message);
+    found->notes.clear();
+    if (!found->message.empty()) {
+        const std::uint32_t nid = found->id ? found->id : next_clan_note_id_++;
+        next_clan_note_id_ = std::max(next_clan_note_id_, nid + 1);
+        found->notes.push_back({nid, found->message});
+    }
+    return 0;
+}
+
+std::pair<std::int32_t, std::uint32_t> SocialStore::add_clan_note(std::uint32_t account, std::string message) {
+    auto* found = const_cast<Clan*>(clan_for(account));
+    if (!found) return {-947, 0};
+    if (found->leader != account) return {-990, 0};
+    if (message.empty() || message.size() > 200 || message.find_first_of("\t\r\n") != std::string::npos)
+        return {-968, 0};
+    if (found->notes.size() >= 32) found->notes.erase(found->notes.begin());
+    const std::uint32_t nid = next_clan_note_id_++;
+    found->message = message;
+    found->notes.push_back({nid, std::move(message)});
+    return {0, nid};
+}
+
+std::int32_t SocialStore::modify_clan_note(std::uint32_t account, std::uint32_t note_id, std::string message) {
+    auto* found = const_cast<Clan*>(clan_for(account));
+    if (!found) return -947;
+    if (found->leader != account) return -990;
+    if (message.size() > 200 || message.find_first_of("\t\r\n") != std::string::npos) return -968;
+    auto it = std::find_if(found->notes.begin(), found->notes.end(),
+                           [=](const ClanNote& n) { return n.id == note_id; });
+    if (it == found->notes.end()) {
+        if (found->notes.size() == 1 && note_id == found->id) it = found->notes.begin();
+        else return -957;
+    }
+    it->text = std::move(message);
+    found->message = found->notes.back().text;
+    return 0;
+}
+
+std::int32_t SocialStore::delete_clan_note(std::uint32_t account, std::uint32_t note_id) {
+    auto* found = const_cast<Clan*>(clan_for(account));
+    if (!found) return -947;
+    if (found->leader != account) return -990;
+    auto it = std::find_if(found->notes.begin(), found->notes.end(),
+                           [=](const ClanNote& n) { return n.id == note_id; });
+    if (it == found->notes.end()) {
+        if (found->notes.size() == 1 && note_id == found->id) it = found->notes.begin();
+        else return -957;
+    }
+    found->notes.erase(it);
+    found->message = found->notes.empty() ? std::string{} : found->notes.back().text;
+    return 0;
+}
+
+std::int32_t SocialStore::add_clan_member(std::uint32_t leader, std::uint32_t account) {
+    auto* found = const_cast<Clan*>(clan_for(leader));
+    if (!found) return -947;
+    if (found->leader != leader) return -990;
+    if (!account || account == leader || clan_for(account)) return -958;
+    found->members.insert(account);
+    clan_invitations_.erase(
+        std::remove_if(clan_invitations_.begin(), clan_invitations_.end(),
+                       [=](const ClanInvitation& inv) { return inv.account == account; }),
+        clan_invitations_.end());
     return 0;
 }
 
