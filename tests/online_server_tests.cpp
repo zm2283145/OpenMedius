@@ -2822,6 +2822,134 @@ void test_original_security() {
     }
 }
 
+void test_combat_ops_lobby() {
+    using namespace sec_test;
+    const auto server_key = std::make_shared<rtcrypto::RsaKey>(rtcrypto::parse_rsa_key(kServerKeyText));
+    const auto client = rtcrypto::parse_rsa_key(kClientKeyText);
+    rtcrypto::Block rc{};
+    rc.fill(0x43);
+    const auto public_frame = encrypted_message(0x12, {client.n.begin(), client.n.end()}, 7, rc, &server_key->n);
+    const auto hello = rt_message(0x24, ExtWriter().u16(1).u16(113).u16(3).u16(0x600).u16(0x400).u16(1).u16(0).u32(0).bytes());
+    RtSession invalid(1);
+    invalid.set_security(server_key);
+    auto bad = hello;
+    bad[13] = 2;
+    require(invalid.feed(bad).close, "Combat Ops refuses a hello without level one");
+    RtSession plain(1);
+    plain.set_security(server_key);
+    plain.feed(hello);
+    require(plain.feed(rt_message(0x12, client.n)).close, "Combat Ops refuses an unencrypted key exchange");
+
+    ServerConfig cfg;
+    cfg.original_port = 10071;
+    cfg.usage_policy = "Test usage";
+    Harness h(cfg);
+    for (const int app : {21064, 21074}) {
+        const std::uint32_t mas = app, mls = mas + 1;
+        const auto connect = [&](RtSession& rt, std::uint32_t conn, const std::string& key) {
+            rt.set_security(server_key, true, [&] { return rc; });
+            const auto greeting = rt.feed(hello);
+            require(greeting.to_client == std::vector<std::uint8_t>{0x25, 4, 0, 113, 0, 1, 0}, "RT 1.13 hello");
+            require(!rt.feed(public_frame).close && rt.secure(), "Combat Ops uses the normal encrypted key exchange");
+            std::vector<std::uint8_t> body(key.empty() ? 72 : 106);
+            put_i32(body, 4, app);
+            if (!key.empty()) put_str(body, 72, 17, key);
+            const auto out = rt.feed(encrypted_message(0, body, 3, rc));
+            const auto replies = open_messages(out.to_client, rc);
+            require(out.connected && out.app_id == app && out.connect_session_key == key &&
+                        replies.size() == 1 && replies[0].encrypted && replies[0].type == 7 &&
+                        replies[0].data.size() == 24 && get_str(replies[0].data, 8, 16) == "127.0.0.1",
+                    "Combat Ops connect accepts the application and waits for ready");
+            h.connect_original(conn);
+            require(h.server.accept_original_client(conn, app, rt.client_info(), out.connect_session_key), "SFCO route");
+            const auto ready = open_messages(rt.feed(encrypted_message(0x21, {0, 0}, 3, rc)).to_client, rc);
+            require(ready.size() == 1 && ready[0].type == 0x1a && ready[0].encrypted, "Combat Ops ready completes");
+        };
+        RtSession auth(1, 0x7f000001), lobby(2, 0x7f000001);
+        connect(auth, mas, "");
+        const auto request_frame = [&](std::uint32_t conn, std::uint8_t channel, std::uint8_t id,
+                                       std::size_t size, const std::string& key = "", int value = 0) {
+            std::vector<std::uint8_t> body(size);
+            put_str(body, 0, 21, "test");
+            if (!key.empty()) put_str(body, 0x15, 17, key);
+            if (size == 0x1a) put_i32(body, 0x16, 0x000a0001);
+            if (id == 0xc8) put_i32(body, 0x18, 0x37c);
+            if (id == 0x58) put_i32(body, 0x26, 4);
+            if (value) put_i32(body, 0x28, value);
+            body.insert(body.begin(), {channel, id});
+            auto& rt = conn == mas ? auth : lobby;
+            const auto out = rt.feed(encrypted_message(0x0b, body, 3, rc));
+            require(!out.close && out.medius.size() == 1, "SFCO request decoded");
+            h.server.on_frame(conn, out.medius.front());
+        };
+        request_frame(mas, 1, 0xc8, 0x24);
+        require(h.inbox[mas].size() == 2 && h.inbox[mas][0].type == 0x41e && h.inbox[mas][1].type == 0x411,
+                "web-disabled universe includes the page first");
+        const auto page = h.take_one(mas, 0x41e).body;
+        const auto universe = h.take_one(mas, 0x411);
+        const auto wire = RtSession::from_server_frame(universe);
+        require(page.size() == 23 && page[21] == 1 && page[22] == 0 && wire.size() == 695 && wire[3] == 4 &&
+                    wire[4] == 0x11 && get_i32(universe.body, 0x19) == 0x37c && get_str(universe.body, 0xa1, 128) == "127.0.0.1" &&
+                    get_i32(universe.body, 0x121) == 10071 && universe.body.back() == 1, "SFCO universe matches listener");
+        request_frame(mas, 4, 0x27, 0x28);
+        const auto key = get_str(h.take_one(mas, 4).body, 0x1c, 17);
+        require(key.size() == 16, "SFCO issued session key");
+        request_frame(mas, 4, 0x7b, 0x38, key);
+        require(get_i32(h.take_one(mas, 0xa4).body, 0x18) == 0, "SFCO localization");
+        h.send(mas, mid::GetPolicy, request::policy(key, false));
+        require(get_str(h.take_one(mas, 0x48).body, 0x1c, 256) == cfg.usage_policy, "SFCO policy");
+        request_frame(mas, 4, 0x58, 0x2e, key);
+        const auto denial = h.take_one(mas, 0x459).body;
+        require(denial.size() == 0xe1 && get_i32(denial, 0x15) < 0 && get_i32(denial, 0x35) < 0 &&
+                    get_str(denial, 0x1d, 21) == "test", "unverified tickets fail closed");
+        request_frame(mas, 4, 0x1f, 0x1a);
+        require(get_i32(h.take_one(mas, 0xed).body, 0x18) < 0, "a ticket alone grants no lobby access");
+
+        const auto name = "Player" + std::to_string(app);
+        h.accounts.create(name, "pw", h.now);
+        h.accounts.set_game_id(name, "sfco");
+        h.send(mas, mid::AccountLogin, request::login(key, name, "wrong"));
+        require(get_i32(h.take_one(mas, 8).body, 0x18) == status::InvalidPassword, "SFCO requires account credentials");
+        h.send(mas, mid::AccountLogin, request::login(key, name, "pw"));
+        const auto login = h.take_one(mas, 8).body;
+        require(get_i32(login, 0x18) == 0 && get_i32(login, 0x40) == 10071 && get_str(login, 0xa0, 17) == key,
+                "existing account login returns the MLS address and session");
+        h.server.on_disconnect(mas);
+        h.connect_original(mas + 2);
+        require(!h.server.accept_original_client(mas + 2, app == 21064 ? 21074 : 21064, "", key),
+                "a different application cannot claim the session");
+        h.server.on_disconnect(mas + 2);
+        connect(lobby, mls, key);
+        require(h.inbox[mls].empty(), "no PS2 hardware probes during PSP resume");
+        request_frame(mls, 4, 0x1f, 0x1a);
+        const auto channel = h.take_one(mls, 0xed).body;
+        const auto world = get_i32(channel, 0x1c);
+        require(channel.size() == 0x84 && world > 0 && get_str(channel, 0x40, 64) == "Combat Ops" && channel[0x80],
+                "one discoverable Combat Ops channel");
+        request_frame(mls, 1, 0x25, 0x4c, key, world);
+        const auto joined = h.take_one(mls, 0x26).body;
+        require(get_i32(joined, 0x18) == 0 && get_i32(joined, 0x34) == 10071 && get_i32(joined, 0x50) == world,
+                "Combat Ops channel join");
+        request_frame(mls, 1, 0x2d, 0x2c, key, world);
+        const auto roster = h.take_one(mls, 0x2e).body;
+        require(roster.size() == 0x14c && get_str(roster, 0x24, 32) == name && roster[0x148], "authenticated roster");
+        const auto check_empty = [&](std::uint8_t channel_id, std::uint8_t id, std::size_t size,
+                                     std::uint16_t answer, std::size_t length, std::size_t end) {
+            request_frame(mls, channel_id, id, size, size >= 0x26 ? key : "");
+            const auto row = h.take_one(mls, answer).body;
+            require(row.size() == length && get_i32(row, answer == 0x477 ? 0x15 : 0x18) == 1 && row[end] == 1,
+                    "empty SFCO list terminates");
+        };
+        check_empty(4, 0x37, 0x1a, 0x438, 0x1a4, 0x1a0);
+        check_empty(1, 0xd6, 0x15, 0xd7, 0xd0, 0xcc);
+        check_empty(4, 8, 0x15, mid::GetBuddyInvitationsResponse, 0x48, 0x44);
+        check_empty(1, 0xc0, 0x26, 0xc1, 0x48, 0x44);
+        check_empty(1, 0x7c, 0x30, 0x7d, 0x170, 0x16c);
+        check_empty(1, 0x64, 0x30, 0x65, 0x118, 0x114);
+        check_empty(1, 0x6c, 0x34, 0x477, 0xea, 0xe9);
+    }
+}
+
 void test_uya_transport_probe() {
     using namespace sec_test;
     const auto server = std::make_shared<rtcrypto::RsaKey>(rtcrypto::parse_rsa_key(kServerKeyText));
@@ -5573,6 +5701,7 @@ void test_online_server() {
     test_protocol_fuzz();
     test_original_wire();
     test_original_security();
+    test_combat_ops_lobby();
     test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();

@@ -1751,13 +1751,15 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 while (auto f = r.next()) {
                     std::string note;
                     auto bytes = RtSession::from_server_frame(*f, &note);
-                    if (auto rs = rt_sessions.find(conn & ~kOriginalConn); rs != rt_sessions.end() && !bytes.empty())
+                    const auto rs = rt_sessions.find(conn & ~kOriginalConn);
+                    if (rs != rt_sessions.end() && !bytes.empty())
                         bytes = rs->second.seal(bytes);  // 134on5: encrypted after the key exchange
                     if (!note.empty()) log("rt conn " + std::to_string(conn & ~kOriginalConn) + ": " + note);
                     if (!bytes.empty()) {
                         if (!(f->type == rt::MemoryPoke && f->body.size() >= 512)) {
                             log("rt conn " + std::to_string(conn & ~kOriginalConn) + " <- Medius " + std::to_string(f->type) +
-                                " (" + std::to_string(f->body.size()) + " bytes): " + hex_preview(f->body, 32));
+                                " (" + std::to_string(f->body.size()) + " bytes)" +
+                                (rs != rt_sessions.end() && rs->second.combat_ops() ? "" : ": " + hex_preview(f->body, 32)));
                         }
                         original.send(conn & ~kOriginalConn, std::move(bytes));
                     }
@@ -2078,7 +2080,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             for (const auto& f : out.medius) {
                 ++frames_this_tick;
                 log("rt conn " + std::to_string(conn) + " -> Medius " + std::to_string(f.type) + " (" +
-                    std::to_string(f.body.size()) + " bytes): " + hex_preview(f.body, 32));
+                    std::to_string(f.body.size()) + " bytes)" + (it->second.combat_ops() ? "" : ": " + hex_preview(f.body, 32)));
                 update_player_data([&] { server.on_frame(conn | kOriginalConn, f); });
             }
             if (out.close) original.close(conn);

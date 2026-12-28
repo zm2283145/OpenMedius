@@ -873,6 +873,7 @@ private:
     void on_session_begin(Conn& c, std::span<const std::uint8_t> req);
     // 134on4 (ONLINE.md §8.5): the original wire's connect and region list.
     void on_medius_session_begin(Conn& c, std::span<const std::uint8_t> req);
+    void on_sfco_frame(Conn& c, const Frame& frame);
     void on_get_my_ip(Conn& c, std::span<const std::uint8_t> req);
     void on_session_end(Conn& c, std::span<const std::uint8_t> req);
     void on_update_user_state(Conn& c, std::span<const std::uint8_t> req);

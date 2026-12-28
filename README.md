@@ -70,6 +70,12 @@ Our goal is to support every PlayStation 2 and PSP Medius title natively inside 
 - *ATV Offroad Fury 2 / 3 / 4*
 - *Syphon Filter: Dark Mirror* & *Logan's Shadow*
 
+**Combat Ops (PSP) is experimental.** The `sfco` module recognizes US 21064 and EU 21074.
+Offline tests use the original TCP listener setting `original_port=10071`, encrypted replies
+and synthetic OpenMedius accounts. Keep `SVO_DISABLED=1` confined to isolated test settings.
+The server can return a universe, a lobby roster and empty game and social lists. It rejects
+unverified tickets, so retail sign-in and in-game lobby access are not established.
+
 ---
 
 ## Building OpenMedius

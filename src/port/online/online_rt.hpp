@@ -72,6 +72,7 @@ constexpr std::uint8_t ServerSystemMessage = 0x1c;
 constexpr std::uint8_t ServerCheatQuery = 0x1d;
 constexpr std::uint8_t ServerMemoryPoke = 0x1e;
 constexpr std::uint8_t ClientConnectReadyTcp = 0x21;
+constexpr std::uint8_t ClientHello = 0x24, ServerHello = 0x25;
 constexpr std::uint8_t kEncrypted = 0x80;
 constexpr std::uint8_t kMediusChannel = 1;
 constexpr std::uint8_t kMediusClass4Channel = 4;  // 134on4: RegisterPackets' class-4 entries (mid::kClass4Base)
@@ -114,6 +115,7 @@ public:
     Output feed(std::span<const std::uint8_t> bytes);
     bool connected() const { return connected_; }
     bool secure() const { return secure_; }
+    bool combat_ops() const { return sfco_hello_; }
     // PORT-ONLY (134web1): what the client's RT connect (0x002fea88) said: "RT client 1.8.132, target 1, software id
     // 10411" (empty before it). The disc's own library constants: a real PS2 and PCSX2 send the same (ONLINE.md §7.1).
     const std::string& client_info() const { return client_info_; }
@@ -136,6 +138,7 @@ private:
     KeySource keys_;
     bool secure_ = false;  // the RC key was sent
     bool rsa_key_exchange_ = false;
+    bool sfco_hello_ = false, sfco_ready_ = false;
     rtcrypto::Block rc_key_{};
     std::vector<std::uint8_t> buffer_;
     std::uint16_t index_ = 0;

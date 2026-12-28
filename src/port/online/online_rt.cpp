@@ -4,6 +4,7 @@
 #include "online_hash.hpp"
 #include "rcuya/rcuya_module.hpp"
 #include "sfos/sfos_module.hpp"
+#include "sfco/sfco_module.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -332,8 +333,66 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             return;
         }
     }
+    if (base == rtmsg::ClientHello) {
+        ExtReader hello(p);
+        const auto format = hello.u16();
+        const auto version = hello.u16();
+        const auto count = hello.u16();
+        bool level_one = false;
+        for (unsigned i = 0; i < count && hello.ok(); ++i)
+            if (hello.u16() == 1) level_one = true;
+        const auto certificate_size = hello.u16();
+        for (unsigned i = 0; i < certificate_size && hello.ok(); ++i) hello.u8();
+        const auto previous = hello.u32();
+        if (previous) {
+            for (int i = 0; i < 16; ++i) hello.u8();
+        }
+        if (type != base || sfco_hello_ || secure_ || connected_ || uya_only_ || !server_key_ || !encrypt_replies_ ||
+            format != 1 || version != 113 || !level_one || !hello.ok() || !hello.at_end()) {
+            out.log.push_back("rt: invalid or unsupported hello, closing");
+            out.close = true;
+            return;
+        }
+        sfco_hello_ = true;
+        reply(out.to_client, rtmsg::ServerHello, ExtWriter().u16(113).u16(1).bytes());
+        return;
+    }
+    if (sfco_hello_ && base != rtmsg::ClientDisconnect) {
+        bool valid = false;
+        if (!secure_) {
+            valid = base == rtmsg::ClientCryptKeyPublic && encryption_context == rtcrypto::kCtxRsa;
+        } else if (encryption_context == rtcrypto::kCtxClientSession) {
+            if (!connected_) valid = base == rtmsg::ClientConnectTcp;
+            else if (!sfco_ready_) valid = base == rtmsg::ClientConnectReadyTcp && p.size() == 2;
+            else valid = base == rtmsg::ClientAppToServer || base == rtmsg::ClientEcho;
+        }
+        if (!valid) {
+            out.log.push_back("rt: unexpected Combat Ops handshake or message, closing");
+            out.close = true;
+            return;
+        }
+    }
     switch (base) {
     case rtmsg::ClientConnectTcp: {
+        if (sfco_hello_) {
+            if ((p.size() != 72 && p.size() != 89 && p.size() != 106) || !games::is_sfco(get_i32(p, 4))) {
+                out.log.push_back("rt: invalid Combat Ops connect, closing");
+                out.close = true;
+                return;
+            }
+            out.app_id = app_id_ = get_i32(p, 4);
+            if (p.size() >= 89) out.connect_session_key = get_str(p, 72, 17);
+            client_info_ = "RT 1.13, software id " + std::to_string(app_id_);
+            std::vector<std::uint8_t> accept = ExtWriter().u16(index_).u32(0).u16(1).bytes();
+            accept.resize(24);
+            char address[16];
+            std::snprintf(address, sizeof address, "%u.%u.%u.%u", peer_ip_ >> 24, (peer_ip_ >> 16) & 255,
+                          (peer_ip_ >> 8) & 255, peer_ip_ & 255);
+            put_str(accept, 8, 16, address);
+            reply(out.to_client, rtmsg::ServerConnectAccept, accept);
+            out.connected = connected_ = true;
+            return;
+        }
         if (connected_ || p.size() < 9 + rtcrypto::kBlock) {
             out.log.push_back(std::string(head) + (connected_ ? ": duplicate TCP connect, closing"
                                                              : ": incomplete TCP connect, closing"));
@@ -341,6 +400,11 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
             return;
         }
         const auto app_id = get_i32(p, 5);
+        if (games::is_sfco(app_id)) {
+            out.log.push_back("rt: Combat Ops requires a secure hello, closing");
+            out.close = true;
+            return;
+        }
         if (uya_handoff_ && (app_id == games::kRcuyaNtscAppId || app_id == games::kRcuyaPalAppId)) {
             if (!rsa_key_exchange_ || encryption_context != rtcrypto::kCtxClientSession) {
                 out.log.push_back("rt: UYA handoff requires the negotiated session cipher");
@@ -374,6 +438,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         out.log.push_back(std::string(head) + ": connect (UDP kind) on the TCP stream; ignored");
         return;
     case rtmsg::ClientConnectReadyTcp: {
+        if (sfco_hello_) sfco_ready_ = true;
         const std::uint8_t done[2] = {1, 0};
         reply(out.to_client, rtmsg::ServerConnectComplete, done);
         out.log.push_back(std::string(head) + ": connect ready (TCP), answered with ServerConnectComplete");
@@ -424,7 +489,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         } else if (body[0] == rtmsg::kMediusClass4Channel && body[1] < mid::kClass4Count) {
             f.type = static_cast<std::uint16_t>(mid::kClass4Base + body[1]);  // 134on4: class-4 entry -> its id
         } else if (body[0] == rtmsg::kMediusClass4Channel &&
-                   (app_id_ == games::kRcuyaNtscAppId || app_id_ == games::kRcuyaPalAppId) && body[1] <= 38) {
+                   (sfco_hello_ || ((app_id_ == games::kRcuyaNtscAppId || app_id_ == games::kRcuyaPalAppId) && body[1] <= 38))) {
             f.type = static_cast<std::uint16_t>(mid::kClass4ExtBase + body[1]);
         } else if (body[0] == rtmsg::kMgclChannel && body[1] < mid::kMgclCount) {
             f.type = static_cast<std::uint16_t>(mid::kMgclBase + body[1]);  // 134on4 batch 3: MGCL (class 3)

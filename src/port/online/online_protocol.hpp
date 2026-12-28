@@ -157,6 +157,18 @@ constexpr std::uint16_t SetGameListFilterResponse = 79;  // handler 0x0046d188 (
 constexpr std::uint16_t kClass4Base = 253;               // RegisterPackets' first class-4 entry (CreateChannelRequestHandler)
 constexpr std::uint16_t kClass4Count = 17;
 constexpr std::uint16_t kClass4ExtBase = 0x0400;         // class-4 sub-types >= 17 (0x0411..0x04ff)
+namespace sfco {
+constexpr std::uint16_t Universe = 0xc8;
+constexpr std::uint16_t UniverseResponse = kClass4ExtBase + 0x11;
+constexpr std::uint16_t UniversePage = kClass4ExtBase + 0x1e;
+constexpr std::uint16_t SessionBegin = kClass4ExtBase + 0x27;
+constexpr std::uint16_t Games = kClass4ExtBase + 0x37;
+constexpr std::uint16_t GamesResponse = kClass4ExtBase + 0x38;
+constexpr std::uint16_t TicketLogin = kClass4ExtBase + 0x58;
+constexpr std::uint16_t TicketLoginResponse = kClass4ExtBase + 0x59;
+constexpr std::uint16_t ClanMessagesResponse = kClass4ExtBase + 0x77;
+constexpr std::uint16_t Localization = kClass4ExtBase + 0x7b;
+}  // namespace sfco
 
 // UYA (10684 / 10683) Medius 1.50 class-1 and class-4 message IDs (from I5BOOTN.ELF & RT.Common):
 constexpr std::uint16_t EndGameReport = 2;

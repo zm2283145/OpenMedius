@@ -1646,6 +1646,10 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     if (it == conns_.end()) return;
     Conn& c = it->second;
     if (c.closing || !within_rate(c)) return;
+    if (c.kind == ClientKind::Original && c.game_id == "sfco") {
+        on_sfco_frame(c, frame);
+        return;
+    }
     const std::span<const std::uint8_t> b(frame.body);
     if (frame.type >= 0xF000) {
         if (c.kind == ClientKind::Port) on_ext(c, frame);  // an original session never speaks the extensions
@@ -1831,6 +1835,156 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     }
 }
 
+void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
+    const std::span<const std::uint8_t> b(frame.body);
+    const auto valid_key = [&](std::size_t offset = kSessionKeyOffset) {
+        return !c.session_key.empty() && b.size() >= offset + kSessionKeyLength &&
+               get_str(b, offset, kSessionKeyLength) == c.session_key;
+    };
+    const auto empty_list = [&](std::uint16_t type, std::size_t size, std::size_t end,
+                                std::size_t status_offset = kStatusOffset) {
+        auto r = response(b, size);
+        put_i32(r, status_offset, c.account_id ? kMediusNoResult : status::RequestDenied);
+        r[end] = 1;
+        send(c.id, type, r);
+    };
+    switch (frame.type) {
+    case mid::sfco::Universe: {
+        if (b.size() != 0x24) break;
+        // The web-disabled client still expects a length-prefixed, NUL-terminated page before the universe.
+        auto page = response(b, 0x17);
+        page[0x15] = 1;
+        send(c.id, mid::sfco::UniversePage, page);
+        auto r = response(b, 0x2b2);
+        put_i32(r, 0x15, status::Success);
+        put_i32(r, 0x19, 0x37c);
+        put_i32(r, 0x1d, 1);
+        put_str(r, 0x21, 128, config_.server_name);
+        put_str(r, 0xa1, 128, config_.public_ip);
+        put_i32(r, 0x121, config_.original_port);
+        put_str(r, 0x125, 256, config_.server_name);
+        put_i32(r, 0x225, 1);
+        put_i32(r, 0x229, static_cast<std::int32_t>(std::count_if(conns_.begin(), conns_.end(), [&](const auto& entry) {
+            return entry.second.app_id == c.app_id && entry.second.account_id && !entry.second.closing;
+        })));
+        put_i32(r, 0x22d, config_.max_players);
+        r.back() = 1;
+        send(c.id, mid::sfco::UniverseResponse, r);
+        return;
+    }
+    case mid::sfco::SessionBegin:
+    case mid::MediusSessionBegin:
+        if (c.account_id || c.hashing || b.size() != (frame.type == mid::sfco::SessionBegin ? 0x28 : msize::MediusSessionBegin)) break;
+        c.policy_seen = 0;
+        on_medius_session_begin(c, b);
+        return;
+    case mid::sfco::Localization:
+        if (b.size() != 0x38 || !valid_key()) break;
+        on_set_localization(c, b);
+        return;
+    case mid::GetPolicy:
+        if (b.size() != msize::GetPolicy || !valid_key()) break;
+        on_policy(c, b);
+        return;
+    case mid::sfco::TicketLogin: {
+        if (b.size() < kMessageIdLength) break;
+        // There is no trusted ticket verifier. Never treat ticket content as a player identity.
+        auto r = response(b, 0xe1);
+        put_i32(r, 0x15, status::RequestDenied);
+        std::copy_n(r.begin(), kMessageIdLength, r.begin() + 0x1d);
+        put_i32(r, 0x35, status::RequestDenied);
+        send(c.id, mid::sfco::TicketLoginResponse, r);
+        return;
+    }
+    case mid::AccountLogin:
+        if (b.size() != msize::AccountLogin || !valid_key() || c.account_id || !c.medius_session) break;
+        on_login(c, b);
+        return;
+    case mid::AccountLogout:
+        if (b.size() != msize::AccountLogout || !valid_key() || !c.account_id) break;
+        on_logout(c, b);
+        return;
+    case mid::SessionEnd:
+        if (b.size() != msize::SessionEnd || !valid_key() || c.hashing) break;
+        if (c.account_id) account_channel_.erase(c.account_id);
+        log_out(c, "session ended");
+        c.session_key.clear();
+        on_session_end(c, b);
+        return;
+    case mid::UpdateUserState:
+        if (b.size() != msize::UpdateUserState || !valid_key(0) || !c.account_id) break;
+        on_update_user_state(c, b);
+        return;
+    case mid::ChannelListExtraInfo: {
+        if (b.size() != 0x1a) break;
+        ExtReader page(b.subspan(0x16));
+        if (!c.account_id || page.u16() > 1) {
+            empty_list(mid::ChannelListExtraInfoResponse, 0x84, 0x80);
+            return;
+        }
+        auto it = std::find_if(channels_.begin(), channels_.end(), [&](const auto& item) {
+            return item.second.app_id == c.app_id;
+        });
+        if (it == channels_.end()) {
+            ServerChannel ch;
+            ch.id = next_channel_++;
+            ch.app_id = c.app_id;
+            ch.name = "Combat Ops";
+            ch.max_players = config_.max_players;
+            it = channels_.emplace(ch.id, ch).first;
+        }
+        const auto& ch = it->second;
+        auto r = response(b, 0x84);
+        put_i32(r, 0x1c, ch.id);
+        ExtWriter counts;
+        counts.u16(static_cast<std::uint16_t>(channel_member_count(ch.id))).u16(static_cast<std::uint16_t>(ch.max_players));
+        std::copy(counts.bytes().begin(), counts.bytes().end(), r.begin() + 0x20);
+        put_str(r, 0x40, 64, ch.name);
+        r[0x80] = 1;
+        send(c.id, mid::ChannelListExtraInfoResponse, r);
+        return;
+    }
+    case mid::JoinChannel:
+        if (b.size() != msize::JoinChannel || !valid_key()) break;
+        on_join_channel(c, b);
+        return;
+    case mid::LobbyWorldPlayerList:
+        if (b.size() != 0x2c || !valid_key() || !c.account_id || !channel_of(c) ||
+            static_cast<std::uint32_t>(get_i32(b, 0x28)) != channel_of(c)) break;
+        on_lobby_world_player_list(c, b);
+        return;
+    case mid::sfco::Games:
+        if (b.size() != 0x1a) break;
+        empty_list(mid::sfco::GamesResponse, 0x1a4, 0x1a0);
+        return;
+    case mid::GetBuddyListExtraInfo:
+        if (b.size() != msize::GetBuddyListExtraInfo) break;
+        empty_list(mid::GetBuddyListExtraInfoResponse, msize::GetBuddyListExtraInfoResponse, 0xcc);
+        return;
+    case mid::GetBuddyInvitations:
+        if (b.size() != kMessageIdLength) break;
+        empty_list(mid::GetBuddyInvitationsResponse, 0x48, 0x44);
+        return;
+    case mid::CheckMyClanInvitations:
+        if (b.size() != 0x30 || !valid_key()) break;
+        empty_list(mid::CheckMyClanInvitationsResponse, 0x118, 0x114);
+        return;
+    case mid::GetIgnoreList:
+        if (b.size() != 0x26 || !valid_key()) break;
+        empty_list(mid::GetIgnoreListResponse, 0x48, 0x44);
+        return;
+    case mid::GetMyClans:
+        if (b.size() != msize::GetMyClans || !valid_key()) break;
+        empty_list(mid::GetMyClansResponse, msize::GetMyClansResponse, 0x16c);
+        return;
+    case mid::GetMyClanMessages:
+        if (b.size() != msize::GetMyClanMessages || !valid_key()) break;
+        empty_list(mid::sfco::ClanMessagesResponse, 0xea, 0xe9, 0x15);
+        return;
+    }
+    log("Combat Ops: invalid or unsupported request " + std::to_string(frame.type) + " on conn " + std::to_string(c.id));
+}
+
 bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, std::size_t key_offset) {
     if (body.size() < key_offset + kSessionKeyLength) return false;
     const std::string key = get_str(body, key_offset, kSessionKeyLength);
@@ -1839,6 +1993,7 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     // its login moves over by the same SessionKey.
     for (auto& [id, other] : conns_) {
         if (id == c.id || !other.retail_flow() || other.kind != c.kind || !other.account_id || other.session_key != key) continue;
+        if ((games::is_sfco(c.app_id) || games::is_sfco(other.app_id)) && c.app_id != other.app_id) return false;
         c.account_id = other.account_id;
         c.name = other.name;
         c.admin = other.admin;
@@ -1879,6 +2034,7 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     const auto it = resumable_.find(key);
     if (it == resumable_.end() || it->second.until <= now || it->second.kind != c.kind) return false;
     const Resumable res = it->second;
+    if ((games::is_sfco(c.app_id) || games::is_sfco(res.app_id)) && c.app_id != res.app_id) return false;
     const Account* a = accounts_.find(res.account);
     resumable_.erase(it);
     consumed_handoffs_.insert(key);
@@ -2736,7 +2892,7 @@ void OmegaServer::on_pick_location(Conn& c, std::span<const std::uint8_t> req) {
 }
 
 void OmegaServer::send_ps2_hardware_probe(Conn& c) {
-    if (c.kind != ClientKind::Original || c.helloed) return;
+    if (c.kind != ClientKind::Original || c.helloed || c.game_id == "sfco") return;
     c.hw_probed = true;
     // 1. Write 0x50430000 ("PC\0\0") to VIF0_MARK (0x10003830, mapped uncached/writable in user-mode TLB[3] Lo1).
     //    On real PS2 silicon, VIF0_MARK is a 16-bit register (bits 0..15 stay 0x0000; bits 16..31 are hardwired 0).
@@ -2804,6 +2960,11 @@ void OmegaServer::on_create_channel(Conn& c, std::span<const std::uint8_t> req) 
     auto r = response(req, msize::CreateGameResponse);
     const std::string name = get_str(req, 0x30, 64);
     const std::int32_t app_id = get_i32(req, 0x28);
+    if (games::is_sfco(app_id)) {
+        put_i32(r, kStatusOffset, status::RequestDenied);
+        send(c.id, mid::CreateGameResponse, r);
+        return;
+    }
     if (app_id != 0) {
         c.app_id = app_id;
         c.game_id = game_id_for_app(app_id);
@@ -2913,6 +3074,8 @@ void OmegaServer::on_join_channel(Conn& c, std::span<const std::uint8_t> req) {
     std::int32_t code = status::Success;
     if (!c.account_id) code = status::WMError;
     else if (it == channels_.end()) code = status::GameNotFound;
+    else if ((games::is_sfco(c.app_id) || games::is_sfco(it->second.app_id)) && c.app_id != it->second.app_id)
+        code = status::GameNotFound;
     else if (!it->second.password.empty() && get_str(req, 0x2c, 0x20) != it->second.password) code = status::InvalidPassword;
     else if (it->second.max_players > 0 && channel_of(c) != id &&
              channel_members(id) >= static_cast<std::size_t>(it->second.max_players))
@@ -3409,7 +3572,7 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     } else if (account && gm && gm->status == "disabled" && !account->can_moderate_game(conn_gid)) {
         send_notice(c, notice::Info, gm->name + " is currently offline for maintenance.");
         code = status::PlayerNotPrivileged;
-    } else if (check == CheckResult::Banned && c.kind != ClientKind::Original) {
+    } else if (check == CheckResult::Banned && (c.kind != ClientKind::Original || conn_gid == "sfco")) {
         // PORT-ONLY reason text first, then the refusal through a status the client's own login callback handles.
         const std::string why = format_ban_message(ban_source ? ban_source->ban_until : kBanForever, now,
                                                    ban_source ? ban_source->ban_reason : std::string_view{});
@@ -3478,6 +3641,7 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     put_i32(r, 0x1c, static_cast<std::int32_t>(account->id));  // 0x004475e0: account id -> lobby+0x2480
     put_i32(r, 0x20, 1);
     std::uint32_t login_world = 0;
+    if (conn_gid == "sfco") account_channel_.erase(c.account_id);
     if (conn_gid == "rcuya") {
         ensure_default_uya_channels();
         for (const auto& [cid, ch] : channels_) {
@@ -5637,6 +5801,20 @@ bool OmegaServer::accept_original_client(std::uint32_t conn, std::int32_t app_id
     c.note = std::move(note);
     c.app_id = app_id;
     c.game_id = app_id == games::kRcuyaNtscAppId || app_id == games::kRcuyaPalAppId ? "rcuya" : game_id_for_app(app_id);
+    if (games::is_sfco(app_id) || c.game_id == "sfco") {
+        const auto* module = find_game_module("sfco");
+        if (games::is_sfco(app_id) && c.game_id == "sfco" && module && module->status != "disabled") {
+            if (connect_session_key.empty()) return true;
+            if (connect_session_key.size() == kSessionKeyLength - 1) {
+                std::vector<std::uint8_t> key(kSessionKeyLength);
+                put_str(key, 0, key.size(), connect_session_key);
+                if (resume_original(c, key, 0)) return true;
+            }
+        }
+        log("Combat Ops: refused application or session on conn " + std::to_string(conn));
+        c.closing = true;
+        return false;
+    }
     if (c.game_id == "sfos" || c.game_id == "rcuya") {
         if (c.game_id == "sfos" && !connect_session_key.empty() && c.mgcl_key.empty()) {
             const std::string key(connect_session_key);
@@ -9047,6 +9225,7 @@ void OmegaServer::on_lobby_world_player_list(Conn& c, std::span<const std::uint8
     const auto room = static_cast<std::uint32_t>(get_i32(req, 0x28));
     std::vector<const Conn*> list;
     for (const auto& [id, other] : conns_) {
+        if ((games::is_sfco(c.app_id) || games::is_sfco(other.app_id)) && c.app_id != other.app_id) continue;
         if (!other.closing && other.account_id && (room == 0 || channel_of(other) == room))
             list.push_back(&other);
     }
