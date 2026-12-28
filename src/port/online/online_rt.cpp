@@ -415,8 +415,8 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
         };
         const auto is_sfco_post_ready = [](std::uint8_t b) {
             return b == rtmsg::ClientAppToServer || b == rtmsg::ClientAppList || b == rtmsg::ClientAppSingle ||
-                   b == 0x04 || b == rtmsg::ClientEcho || (b >= 0x0d && b <= 0x10) || b == 0x1f ||
-                   (b >= 0x27 && b <= 0x3b);
+                   b == 0x04 || b == rtmsg::ClientEcho || (b >= 0x0d && b <= 0x10) ||
+                   b == rtmsg::ServerCheatQuery || b == 0x1f || (b >= 0x27 && b <= 0x3b);
         };
         bool valid = false;
         if (!secure_) {
@@ -432,17 +432,19 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
                 else valid = is_sfco_post_ready(base);
             }
         } else {
-            const bool enc_ok =
+            // In PSP Medius 3.02 (0x523740), requests without a SessionKey (e.g. ChannelList_ExtraInfo 4:0x1F,
+            // GetGames_ExtraInfo 4:0x37, GetBuddyList_ExtraInfo 1:0xD6) are registered with encrypt=0, so the client
+            // sends them as plain 0x0B ((type & kEncrypted) == 0) even after the session cipher is negotiated.
+            const bool session_enc =
                 (encryption_context == rtcrypto::kCtxClientSession ||
-                 encryption_context == rtcrypto::kCtxServerSession || encryption_context == 2) ||
-                p.empty() ||
-                (connected_ && !encryption_context &&
-                 (base == rtmsg::ClientEcho || (base >= 0x0d && base <= 0x10) || base == 0x1f ||
-                  base == 0x2b || base == 0x2d || base == 0x35));
-            if (enc_ok) {
-                if (!connected_) valid = is_sfco_connect(base);
-                else if (!sfco_ready_) valid = is_sfco_ready(base);
-                else valid = is_sfco_post_ready(base);
+                 encryption_context == rtcrypto::kCtxServerSession || encryption_context == 2);
+            const bool plain_frame = !encryption_context && (type & rtmsg::kEncrypted) == 0;
+            if (!connected_) {
+                valid = session_enc && is_sfco_connect(base);
+            } else if (!sfco_ready_) {
+                valid = (session_enc || p.empty()) && is_sfco_ready(base);
+            } else {
+                valid = (session_enc || p.empty() || plain_frame) && is_sfco_post_ready(base);
             }
         }
         if (!valid) {

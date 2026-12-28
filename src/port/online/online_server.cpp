@@ -1172,6 +1172,55 @@ std::optional<std::string> parse_sfco_np_ticket_online_id(std::span<const std::u
     return online_id;
 }
 
+// PPSSPP Core/HLE/sceOpenPSID.cpp always populates OpenPSID[6..15] with these exact 10 bytes.
+constexpr std::array<std::uint8_t, 10> kPpssppOpenPsidTail = {
+    0x93, 0xb0, 0xcc, 0x6e, 0xd1, 0x32, 0x27, 0x85, 0x0f, 0x9d};
+
+bool is_ppsspp_open_psid(const std::array<std::uint8_t, 16>& psid) {
+    return std::equal(kPpssppOpenPsidTail.begin(), kPpssppOpenPsidTail.end(), psid.begin() + 6);
+}
+
+std::string detect_passive_psp_platform(std::span<const std::uint8_t> ticket,
+                                        const std::optional<std::array<std::uint8_t, 16>>& open_psid) {
+    if (open_psid && is_ppsspp_open_psid(*open_psid)) return "ppsspp";
+    if (ticket.size() >= 12 && ticket.size() <= 4096) {
+        auto u16_be = [&](std::size_t off) -> std::uint16_t {
+            return static_cast<std::uint16_t>((static_cast<std::uint16_t>(ticket[off]) << 8) | ticket[off + 1]);
+        };
+        auto u32_be = [&](std::size_t off) -> std::uint32_t {
+            return (static_cast<std::uint32_t>(ticket[off]) << 24) |
+                   (static_cast<std::uint32_t>(ticket[off + 1]) << 16) |
+                   (static_cast<std::uint32_t>(ticket[off + 2]) << 8) |
+                   static_cast<std::uint32_t>(ticket[off + 3]);
+        };
+        const std::uint32_t total_body = u32_be(4);
+        const std::size_t limit = (total_body >= 4 && 8u + total_body <= ticket.size()) ? (8u + total_body) : ticket.size();
+        bool has_sig_section = false;
+        std::size_t off = 8;
+        while (off + 4 <= limit && ticket[off] != 0) {
+            const std::uint16_t sec_type = u16_be(off);
+            const std::uint16_t sec_size = u16_be(off + 2);
+            if ((sec_type & 0xF000u) != 0x3000u || off + 4 + sec_size > limit) break;
+            if (sec_type == 0x3002u) {
+                has_sig_section = true;
+                for (std::size_t k = off + 4; k + 4 <= off + 4 + sec_size; ++k) {
+                    if (std::memcmp(ticket.data() + k, "PSPC", 4) == 0 ||
+                        std::memcmp(ticket.data() + k, "PSPL", 4) == 0) {
+                        return "pspc";
+                    }
+                }
+            }
+            off += 4 + sec_size;
+        }
+        // PPSSPP sceNpAuth builds a 248-byte dummy ticket with no 0x3002 signature section and 36 trailing zeros.
+        if (!open_psid && !has_sig_section && ticket.size() == 248 &&
+            std::all_of(ticket.end() - 36, ticket.end(), [](std::uint8_t v) { return v == 0; })) {
+            return "ppsspp";
+        }
+    }
+    return {};
+}
+
 void parse_policy_file(std::string_view text, ServerConfig& cfg) {
     std::istringstream in{std::string(text)};
     std::string line;
@@ -1785,7 +1834,15 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     case mid::DnasSignature:
         // 134on4: SFOLobby_Authenticate 0x0044d510 posts it (class 4 entry 10) and waits for nothing. PORT-ONLY:
         // nothing checks it (DNAS is bypassed, ONLINE.md §6.6).
-        if (sized(msize::DnasSignature))
+        if (c.game_id == "sfls" && b.size() == 0x4d) {
+            std::copy_n(b.begin() + 0x2d, 16, c.sfco_open_psid.begin());
+            c.has_sfco_open_psid = std::any_of(c.sfco_open_psid.begin(), c.sfco_open_psid.end(),
+                                               [](std::uint8_t v) { return v != 0; });
+            if (c.has_sfco_open_psid && is_ppsspp_open_psid(c.sfco_open_psid)) {
+                c.hello.os = "ppsspp";
+                c.hw_probed = true;
+            }
+        } else if (sized(msize::DnasSignature))
             log("conn " + std::to_string(conn) + ": DNAS signature post (not checked, PORT-ONLY; no answer, as the client expects)");
         break;
     case mid::GetLocations: if (sized(msize::GetLocations)) on_get_locations(c, b); break;
@@ -1928,6 +1985,10 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
 
 void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
     const std::span<const std::uint8_t> b(frame.body);
+    if (frame.type == rt::CheatQuery) {
+        on_cheat_query(c, b);
+        return;
+    }
     const auto valid_key = [&](std::size_t offset = kSessionKeyOffset) {
         return !c.session_key.empty() && b.size() >= offset + kSessionKeyLength &&
                get_str(b, offset, kSessionKeyLength) == c.session_key;
@@ -2034,6 +2095,16 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         c.in_channel = true;
         account_channel_.erase(c.account_id);
         c.sfco_profile.clear();
+        account_hw_os_.erase(c.account_id);
+        c.hello.os.clear();
+        c.hw_probed = false;
+        if (const std::string passive_os = detect_passive_psp_platform(b.subspan(0x2a, ticket_len), psid);
+            !passive_os.empty()) {
+            c.hello.os = passive_os;
+            c.hw_probed = true;
+            account_hw_os_[c.account_id] = passive_os;
+            log("hw probe: conn " + std::to_string(c.id) + " (" + c.name + ") detected passively as " + passive_os);
+        }
         const std::uint16_t sfco_port = sfco_listen_port(config_);
         const std::uint16_t mls_port = sfco_port ? sfco_port : config_.port;
         put_i32(r, 0x15, status::Success);
@@ -2128,6 +2199,7 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
     }
     case mid::JoinChannel:
         if (b.size() != msize::JoinChannel || !valid_key()) break;
+        send_psp_hardware_probe(c);
         on_join_channel(c, b);
         return;
     case mid::LobbyWorldPlayerList: {
@@ -2146,6 +2218,7 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
     case mid::AccountUpdateStats: {
         if (b.size() != msize::AccountUpdateStats) break;
         if (!valid_key() || !c.account_id) return deny(mid::AccountUpdateStatsResponse, msize::AccountUpdateStatsResponse);
+        send_psp_hardware_probe(c);
         // The PSP profile is opaque, not an Omega Strain score record.
         c.sfco_profile.assign(b.begin() + 0x26, b.end());
         send(c.id, mid::AccountUpdateStatsResponse, response(b, msize::AccountUpdateStatsResponse));
@@ -2891,7 +2964,8 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
         c.hello.os = hw->second;
         c.hw_probed = true;
     } else if (c.hello.os.empty() && !c.hw_probed) {
-        send_ps2_hardware_probe(c);
+        if (c.game_id == "sfls") send_psp_hardware_probe(c);
+        else send_ps2_hardware_probe(c);
     }
     c.banned_login = res.banned_login;
     c.ban_until = res.ban_until;
@@ -3722,7 +3796,7 @@ void OmegaServer::on_pick_location(Conn& c, std::span<const std::uint8_t> req) {
 }
 
 void OmegaServer::send_ps2_hardware_probe(Conn& c) {
-    if (c.kind != ClientKind::Original || c.helloed || c.game_id == "sfco") return;
+    if (c.kind != ClientKind::Original || c.helloed || c.game_id == "sfco" || c.game_id == "sfls") return;
     c.hw_probed = true;
     // 1. Write 0x50430000 ("PC\0\0") to VIF0_MARK (0x10003830, mapped uncached/writable in user-mode TLB[3] Lo1).
     //    On real PS2 silicon, VIF0_MARK is a 16-bit register (bits 0..15 stay 0x0000; bits 16..31 are hardwired 0).
@@ -3752,6 +3826,45 @@ void OmegaServer::send_ps2_hardware_probe(Conn& c) {
         put_i32(q_dir, 5, static_cast<std::int32_t>(0x1FC02700u));
         put_i32(q_dir, 9, 256);
         send(c.id, rt::CheatQuery, q_dir);
+    }
+}
+
+void OmegaServer::send_psp_hardware_probe(Conn& c) {
+    if (c.kind != ClientKind::Original || c.helloed || (c.game_id != "sfco" && c.game_id != "sfls") ||
+        !c.hello.os.empty() || c.hw_probed)
+        return;
+    c.hw_probed = true;
+    // Read-only pre-checks in PSP user RAM (never kernel >= 0x80000000 or upper 32 MB >= 0x0A000000):
+    // 1. Read 192 bytes (three 64B Allegrex D-cache lines) at 0x08803F00 (unused tail of Partition 2's 16 KB
+    //    usersystemlib reservation below 0x08804000) to locate a confirmed all-zero cache line before any poke.
+    {
+        std::vector<std::uint8_t> q0(13, 0);
+        q0[0] = 0;
+        put_i32(q0, 1, static_cast<std::int32_t>(0x50535030u));
+        put_i32(q0, 5, static_cast<std::int32_t>(0x08803F00u));
+        put_i32(q0, 9, 192);
+        send(c.id, rt::CheatQuery, q0);
+    }
+    // 2. For Combat Ops, read .rodata.sceModuleInfo ("SpyWars\0") assuming stock load base 0x08804000 (US +0x60660c,
+    //    EU +0x60731c). Stock PSP OFW and PS Vita LiveArea load EBOOT.BIN at 0x08804000; PS Vita Adrenaline loads
+    //    stargate/CFW user modules into Partition 2 first, shifting EBOOT.BIN upward.
+    if (c.game_id == "sfco") {
+        const std::uint32_t modinfo_off = (c.app_id == 21074) ? 0x60731cu : 0x60660cu;
+        std::vector<std::uint8_t> q_mod(13, 0);
+        q_mod[0] = 0;
+        put_i32(q_mod, 1, static_cast<std::int32_t>(0x50535031u));
+        put_i32(q_mod, 5, static_cast<std::int32_t>(0x08804000u + modinfo_off));
+        put_i32(q_mod, 9, 32);
+        send(c.id, rt::CheatQuery, q_mod);
+    }
+    // 3. Read 128 bytes at 0x08804000 to detect Adrenaline user-module strings (stargate / adrenaline) if loaded first.
+    {
+        std::vector<std::uint8_t> q_base(13, 0);
+        q_base[0] = 0;
+        put_i32(q_base, 1, static_cast<std::int32_t>(0x50535033u));
+        put_i32(q_base, 5, static_cast<std::int32_t>(0x08804000u));
+        put_i32(q_base, 9, 128);
+        send(c.id, rt::CheatQuery, q_base);
     }
 }
 
@@ -4444,9 +4557,9 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     if (c.location_id != 0) account_location_[c.account_id] = c.location_id;
     else if (const auto loc = account_location_.find(c.account_id); loc != account_location_.end())
         c.location_id = loc->second;
-    // Only session handoffs should inherit the last SFOS device. A fresh login may switch consoles.
-    if (conn_gid == "sfos") {
-        if (c.kind == ClientKind::Original && c.hw_probed) account_hw_os_[c.account_id] = c.hello.os;
+    // Only session handoffs should inherit the last SFOS/PSP device. A fresh login may switch consoles.
+    if (conn_gid == "sfos" || conn_gid == "sfco" || conn_gid == "sfls") {
+        if (c.kind == ClientKind::Original && c.hw_probed && !c.hello.os.empty()) account_hw_os_[c.account_id] = c.hello.os;
         else account_hw_os_.erase(c.account_id);
     } else if (c.kind == ClientKind::Original && !c.hello.os.empty()) account_hw_os_[c.account_id] = c.hello.os;
     else if (const auto hw = account_hw_os_.find(c.account_id); hw != account_hw_os_.end() && c.hello.os.empty()) {
@@ -4804,6 +4917,97 @@ void OmegaServer::on_cheat_query(Conn& c, std::span<const std::uint8_t> req) {
         log("hw probe: conn " + std::to_string(c.id) + " (" + (c.name.empty() ? "unauth" : c.name) +
             ") detected as " + c.hello.os + " (ROMVER '" + romver + "', vif0_mark_32bit=" +
             (c.hw_dcache_coherent ? "1" : "0") + ")");
+        if (c.world_id != 0) {
+            if (const auto git = games_.find(c.world_id); git != games_.end())
+                notify_discord_game_updated(git->second);
+        }
+        return;
+    }
+    if (seq == 0x50535031u && len >= 12) {
+        c.psp_stock_load_addr = (std::memcmp(req.data() + 13 + 4, "SpyWars\0", 8) == 0);
+        c.psp_modinfo_checked = true;
+        if (c.hello.os == "vita_livearea" && !c.psp_stock_load_addr) {
+            c.hello.os = "vita_adrenaline";
+            if (c.account_id != 0) account_hw_os_[c.account_id] = c.hello.os;
+        }
+        return;
+    }
+    if (seq == 0x50535033u && len >= 16) {
+        std::string ascii;
+        ascii.reserve(len);
+        for (std::size_t i = 0; i < len; ++i) {
+            const unsigned char ch = req[13 + i];
+            ascii.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A'))
+                                                     : static_cast<char>(ch ? ch : ' '));
+        }
+        if (ascii.find("stargate") != std::string::npos || ascii.find("adrenaline") != std::string::npos ||
+            ascii.find("systemcontrol") != std::string::npos) {
+            c.psp_adrenaline_hint = true;
+            if (c.hello.os == "vita_livearea") {
+                c.hello.os = "vita_adrenaline";
+                if (c.account_id != 0) account_hw_os_[c.account_id] = c.hello.os;
+            }
+        }
+        return;
+    }
+    if (seq == 0x50535030u && len >= 64) {
+        const auto base_addr = static_cast<std::uint32_t>(get_i32(req, 5));
+        if (base_addr < 0x08803F00u || base_addr > 0x08803FC0u) return;
+        const std::span<const std::uint8_t> buf = req.subspan(13, len);
+        std::optional<std::uint32_t> probe_addr;
+        for (std::size_t line = 0; line + 64 <= buf.size(); line += 64) {
+            if (std::all_of(buf.begin() + static_cast<std::ptrdiff_t>(line),
+                            buf.begin() + static_cast<std::ptrdiff_t>(line + 64),
+                            [](std::uint8_t v) { return v == 0; })) {
+                probe_addr = base_addr + static_cast<std::uint32_t>(line + 32u);
+                break;
+            }
+        }
+        if (!probe_addr) {
+            log("hw probe: conn " + std::to_string(c.id) + " skipped PSP D-cache poke (no zeroed 64B line at 0x08803F00)");
+            return;
+        }
+        const std::uint32_t cached = *probe_addr;
+        const std::uint32_t uncached = cached | 0x40000000u;
+        auto poke_word = [&](std::uint32_t addr, std::uint32_t word) {
+            std::vector<std::uint8_t> p(12, 0);
+            put_i32(p, 0, static_cast<std::int32_t>(addr));
+            put_i32(p, 4, 4);
+            put_i32(p, 8, static_cast<std::int32_t>(word));
+            send(c.id, rt::MemoryPoke, p);
+        };
+        // Write "PSP1" to cached 0x08803Fxx, then "VITA" to uncached alias 0x48803Fxx, read cached 0x08803Fxx, and
+        // immediately restore zero to both aliases:
+        //  - Physical PSP Allegrex (write-back 16 KB D-cache): cached read returns dirty line 0x50535031 ("PSP1").
+        //  - PS Vita ScePspemu (unified ARM host RAM, addr & 0x0FFFFFFF): cached read returns 0x56495441 ("VITA").
+        poke_word(cached, 0x50535031u);
+        poke_word(uncached, 0x56495441u);
+        std::vector<std::uint8_t> q(13, 0);
+        q[0] = 0;
+        put_i32(q, 1, static_cast<std::int32_t>(0x50535032u));
+        put_i32(q, 5, static_cast<std::int32_t>(cached));
+        put_i32(q, 9, 4);
+        send(c.id, rt::CheatQuery, q);
+        poke_word(cached, 0u);
+        poke_word(uncached, 0u);
+        return;
+    }
+    if (seq == 0x50535032u && len == 4) {
+        const auto val = static_cast<std::uint32_t>(get_i32(req, 13));
+        if (val == 0x50535031u) {
+            c.hello.os = "psp";
+        } else if (val == 0x56495441u) {
+            c.hello.os = (c.psp_adrenaline_hint || (c.psp_modinfo_checked && !c.psp_stock_load_addr))
+                             ? "vita_adrenaline"
+                             : "vita_livearea";
+        } else {
+            return;
+        }
+        if (c.account_id != 0) account_hw_os_[c.account_id] = c.hello.os;
+        log("hw probe: conn " + std::to_string(c.id) + " (" + (c.name.empty() ? "unauth" : c.name) +
+            ") detected as " + c.hello.os + " (dcache_probe=0x" +
+            to_hex(std::span<const std::uint8_t>(req.data() + 13, 4)) + ", stock_base=" +
+            (c.psp_stock_load_addr ? "1" : "0") + ", adr_hint=" + (c.psp_adrenaline_hint ? "1" : "0") + ")");
         if (c.world_id != 0) {
             if (const auto git = games_.find(c.world_id); git != games_.end())
                 notify_discord_game_updated(git->second);
@@ -7640,6 +7844,13 @@ std::string OmegaServer::build_discord_game_payload(const ServerGame& g, bool en
             }
             if (os_slug == "pcsx2") return normalize_platform_icon(card.icon_pcsx2, card.icon_img_pcsx2, "pcsx2", "[PCSX2]");
             if (os_slug == "ps3") return normalize_platform_icon(card.icon_ps3, card.icon_img_ps3, "ps3", "[PS3]");
+            if (os_slug == "vita_livearea" || os_slug == "vita")
+                return normalize_platform_icon(card.icon_vita, card.icon_img_vita, "vita", "[VITA]");
+            if (os_slug == "vita_adrenaline")
+                return normalize_platform_icon(card.icon_vita, card.icon_img_vita, "vita", "[VITA-ADR]");
+            if (os_slug == "psp") return normalize_platform_icon("", "", "psp", "[PSP]");
+            if (os_slug == "ppsspp") return normalize_platform_icon("", "", "ppsspp", "[PPSSPP]");
+            if (os_slug == "pspc") return normalize_platform_icon("", "", "pspc", "[PSPC]");
             if (os_slug == "linux") return normalize_platform_icon(card.icon_linux, card.icon_img_linux, "linux", "[LINUX]");
             if (os_slug == "macos" || os_slug == "mac") return normalize_platform_icon(card.icon_macos, card.icon_img_macos, "macos", "[MAC]");
             if (os_slug == "switch2" || os_slug == "nsw2") return normalize_platform_icon(card.icon_switch2, card.icon_img_switch2, "switch2", "[NSW2]");

@@ -198,7 +198,12 @@ void test_hello_platform_field() {
     require(platform_label(ClientKind::Original, false, Platform::Ps2, "") == "Original disc (platform unknown)" &&
                 platform_label(ClientKind::Original, false, Platform::Ps2, "pcsx2") == "PCSX2" &&
                 platform_label(ClientKind::Original, false, Platform::Ps2, "ps2") == "PS2 (hardware)" &&
-                platform_label(ClientKind::Original, false, Platform::Ps2, "ps3") == "PS3 (BC)",
+                platform_label(ClientKind::Original, false, Platform::Ps2, "ps3") == "PS3 (BC)" &&
+                platform_label(ClientKind::Original, false, Platform::Ps2, "psp") == "PSP (hardware)" &&
+                platform_label(ClientKind::Original, false, Platform::Ps2, "vita_livearea") == "PS Vita (LiveArea)" &&
+                platform_label(ClientKind::Original, false, Platform::Ps2, "vita_adrenaline") == "PS Vita (Adrenaline)" &&
+                platform_label(ClientKind::Original, false, Platform::Ps2, "ppsspp") == "PPSSPP" &&
+                platform_label(ClientKind::Original, false, Platform::Ps2, "pspc") == "PSPC",
             "connected player platform uses hardware detection, not a PS2 guess");
     require(platform_label(ClientKind::Port, true, Platform::Pc, "") == "port (unknown)", "an older port client");
     require(platform_label(ClientKind::Port, false, Platform::Unknown, "") == "port (unknown)", "no hello");
@@ -1562,8 +1567,10 @@ void test_sfco_mission_moderation() {
                                "&mission_name=Agency+HQ&author=&owner_account=10&theme=4&combat_type=2&terrain=1&featured=1&hidden=0");
     require(imp_raw.status == 200 && has(imp_raw.body, "\"ok\":true") &&
                 has(svo_body({"GET", "/SPYWARSGPS_SVML/MissionListGet", "TransactionID=7&AccountID=10&MissionListType=3", "", {}}),
+                    "<MissionName>Agency HQ</MissionName><Author>SCE</Author>") &&
+                has(svo_body({"GET", "/SPYWARSGPS_SVML/MissionListGet", "TransactionID=8&AccountID=80&MissionListType=3", "", {}}),
                     "<MissionName>Agency HQ</MissionName><Author>SCE</Author>"),
-            "raw ENCB import to Account 10 curates featured SCE mission");
+            "raw ENCB import to Account 10 curates featured SCE mission and serves MissionListType=3 regardless of caller AccountID");
 
     // Verify disk persistence across reload + scoped moderator RBAC (mod:sfco allowed, mod:sfos forbidden).
     SfcoMissionStore reloaded(mission_file);

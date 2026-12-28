@@ -105,6 +105,7 @@ private:
     static constexpr std::uint8_t kRtServerInfoAuxUdp = 0x18;
     static constexpr std::uint8_t kRtServerConnectAcceptAuxUdp = 0x19;
     static constexpr std::uint8_t kRtServerConnectComplete = 0x1a;
+    static constexpr std::uint8_t kRtClientCryptKeyPeer = 0x1b;
     static constexpr std::uint8_t kRtServerEchoQuery = 0x1f;
     static constexpr std::uint8_t kRtClientDisconnectWithReason = 0x20;
     static constexpr std::uint8_t kRtClientConnectReadyTcp = 0x21;
@@ -281,6 +282,9 @@ private:
             if (c.secure && !allow_plain && (type & rtmsg::kEncrypted) == 0 && !raw.empty() &&
                 base != kRtClientDisconnect0 && base != kRtClientDisconnect &&
                 base != kRtClientDisconnectWithReason &&
+                !(c.ready && (base == kRtClientAppBroadcast || base == kRtClientAppSingle ||
+                              base == kRtClientAppList || base == 0x0b || base == kRtClientCryptKeyPeer ||
+                              (base >= 0x27 && base <= kRtClientMultiApp))) &&
                 !(c.connected && (base == kRtClientEcho || base == kRtServerEchoQuery ||
                                   (base >= kRtClientSetRecvFlag && base <= kRtClientFlushSingle) ||
                                   base == kRtClientWallclockQuery || base == kRtClientTimebaseQuery ||
@@ -358,19 +362,50 @@ private:
             std::vector<std::uint8_t> raw(c.tcp_buf.begin() + 3,
                                           c.tcp_buf.begin() + static_cast<std::ptrdiff_t>(3 + wire_len));
             c.tcp_buf.erase(c.tcp_buf.begin(), c.tcp_buf.begin() + static_cast<std::ptrdiff_t>(3 + wire_len));
+            const std::uint8_t base = static_cast<std::uint8_t>(type & 0x7f);
+            if (base == kRtClientCryptKeyPeer) {
+                // Peer-to-peer game key exchange (0x1B / 0x9B): encrypted to the target peer's RSA public key, not the
+                // server's. Rewrite the plain 2-byte target PID to sender PID and forward verbatim.
+                const std::size_t hdr_skip = ((type & rtmsg::kEncrypted) && len != 0) ? 4u : 0u;
+                if (c.ready && c.world_id != 0 && raw.size() >= hdr_skip + 2) {
+                    const std::uint16_t dst_pid = get_u16_le(raw, hdr_skip);
+                    std::vector<std::uint8_t> fwd;
+                    fwd.reserve(3 + raw.size());
+                    fwd.push_back(type);
+                    fwd.push_back(static_cast<std::uint8_t>(len & 0xffu));
+                    fwd.push_back(static_cast<std::uint8_t>((len >> 8) & 0xffu));
+                    fwd.insert(fwd.end(), raw.begin(), raw.end());
+                    put_u16_le(fwd, 3 + hdr_skip, c.dme_player_id);
+                    for (const auto& [tid, target] : clients_) {
+                        if (tid != c.conn && target.connected && target.world_id == c.world_id &&
+                            (dst_pid == 0xFFFFu || dst_pid == target.dme_player_id)) {
+                            tcp_.send(target.conn, fwd);
+                        }
+                    }
+                }
+                continue;
+            }
             std::vector<std::uint8_t> plain;
             if (!decrypt_rt(c, type, raw, plain)) {
+                // If an already-ready client sends an app packet encrypted under a peer/game key (ctx 2/4), relay the
+                // opaque frame rather than dropping the DME TCP connection.
+                if (c.ready && (type & rtmsg::kEncrypted) != 0 && raw.size() >= 4 &&
+                    (base == kRtClientAppBroadcast || base == kRtClientAppSingle || base == kRtClientAppList ||
+                     base == kRtClientAppBroadcastQos || base == kRtClientAppSingleQos || base == kRtClientAppListQos)) {
+                    forward_opaque_encrypted_app(c, base, len, raw, false);
+                    continue;
+                }
                 char diag[160];
                 std::snprintf(diag, sizeof diag,
                               "sfco dme: decrypt/frame rejected on conn %u (type=0x%02x base=0x%02x secure=%d "
                               "connected=%d ready=%d len=%zu), closing",
-                              c.conn, static_cast<unsigned>(type), static_cast<unsigned>(type & 0x7f),
+                              c.conn, static_cast<unsigned>(type), static_cast<unsigned>(base),
                               c.secure ? 1 : 0, c.connected ? 1 : 0, c.ready ? 1 : 0, raw.size());
                 log(diag);
                 tcp_.close(conn);
                 return;
             }
-            handle_tcp_message(c, type, static_cast<std::uint8_t>(type & 0x7f), plain);
+            handle_tcp_message(c, type, base, plain);
             if (!clients_.count(conn)) return;
         }
     }
@@ -588,9 +623,18 @@ private:
             if (off + 3 + wire_len > bytes.size()) break;
             std::span<const std::uint8_t> raw = bytes.subspan(off + 3, wire_len);
             off += 3 + wire_len;
-            std::vector<std::uint8_t> plain;
-            if (!decrypt_rt(c, type, raw, plain, true)) continue;
             const std::uint8_t base = static_cast<std::uint8_t>(type & 0x7f);
+            std::vector<std::uint8_t> plain;
+            if (!decrypt_rt(c, type, raw, plain, true)) {
+                if (c.ready && (type & rtmsg::kEncrypted) != 0 && raw.size() >= 4 &&
+                    (base == kRtClientAppBroadcast || base == kRtClientAppSingle || base == kRtClientAppList ||
+                     base == kRtClientAppBroadcastQos || base == kRtClientAppSingleQos || base == kRtClientAppListQos)) {
+                    c.udp_peer_ip = ip;
+                    c.udp_peer_port = port;
+                    forward_opaque_encrypted_app(c, base, static_cast<std::uint16_t>(wire_len), raw, true);
+                }
+                continue;
+            }
             if (base == kRtClientConnectAuxUdp) {
                 c.udp_peer_ip = ip;
                 c.udp_peer_port = port;
@@ -651,6 +695,40 @@ private:
                 target.udp->send_to(target.udp_peer_ip, target.udp_peer_port, wire);
             } else {
                 tcp_.send(target.conn, std::move(wire));
+            }
+        }
+    }
+
+    void forward_opaque_encrypted_app(const Client& sender, std::uint8_t base, std::uint16_t orig_len,
+                                      std::span<const std::uint8_t> raw, bool via_udp) {
+        if (sender.world_id == 0 || raw.size() < 4) return;
+        const bool is_single = (base == kRtClientAppSingle || base == kRtClientAppSingleQos);
+        const bool is_list = (base == kRtClientAppList || base == kRtClientAppListQos);
+        std::int16_t single_target = -1;
+        std::uint16_t list_mask = 0xFFFFu;
+        std::span<const std::uint8_t> cipher_app = raw.subspan(4);
+        if ((is_single || is_list) && raw.size() >= 6) {
+            if (is_single) single_target = static_cast<std::int16_t>(get_u16_le(raw, 4));
+            else list_mask = get_u16_le(raw, 4);
+            cipher_app = raw.subspan(6);
+        }
+        const std::uint16_t out_len = static_cast<std::uint16_t>(2 + cipher_app.size());
+        (void)orig_len;
+        std::vector<std::uint8_t> wire(3 + 4 + out_len);
+        wire[0] = static_cast<std::uint8_t>(kRtClientAppSingle | rtmsg::kEncrypted);
+        put_u16_le(wire, 1, out_len);
+        std::copy_n(raw.begin(), 4, wire.begin() + 3);
+        put_u16_le(wire, 7, sender.dme_player_id);
+        std::copy(cipher_app.begin(), cipher_app.end(), wire.begin() + 9);
+        for (const auto& [id, target] : clients_) {
+            if (id == sender.conn || !target.connected || target.world_id != sender.world_id) continue;
+            if (is_single && single_target != -1 && static_cast<std::uint16_t>(single_target) != target.dme_player_id)
+                continue;
+            if (is_list && ((list_mask >> target.dme_player_id) & 1u) == 0) continue;
+            if (via_udp && target.udp && target.udp->is_open() && target.udp_peer_port != 0) {
+                target.udp->send_to(target.udp_peer_ip, target.udp_peer_port, wire);
+            } else {
+                tcp_.send(target.conn, wire);
             }
         }
     }

@@ -870,6 +870,9 @@ private:
         std::uint8_t hud_slot = 0;                      // rotating cInfoBar slot 0..7
         bool hw_probed = false;
         bool hw_dcache_coherent = false;
+        bool psp_modinfo_checked = false;
+        bool psp_stock_load_addr = true;
+        bool psp_adrenaline_hint = false;
         std::uint32_t applied_fixes_mask = 0;
         std::uint32_t loaded_caves_mask = 0;
         std::uint32_t chat_kbd_init_world = 0;
@@ -901,6 +904,7 @@ private:
     void push_ps2_chat_overlay(Conn& c, std::int32_t app_id,
                                const std::vector<ServerGame::OverlayLine>& lines);
     void send_ps2_hardware_probe(Conn& c);
+    void send_psp_hardware_probe(Conn& c);
     void send_memory_poke_u32(std::uint32_t conn_id, std::uint32_t addr, std::uint32_t val, bool also_uncached = false);
     void send_memory_poke_words(std::uint32_t conn_id, std::uint32_t base_addr, std::span<const std::uint32_t> words);
     void send_memory_poke_bytes(std::uint32_t conn_id, std::uint32_t base_addr, std::span<const std::uint8_t> bytes);

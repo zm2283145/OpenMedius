@@ -6912,9 +6912,16 @@ void test_combat_ops_vita_signin_svo_and_dme() {
                 "Deleted file returns -963 FILE_DOES_NOT_EXIST again");
         inbox[203].clear();
 
+        // Live Vita test #4 regression: Medius 3.02 sends session-key-less requests (ChannelList_ExtraInfo 4:0x1F,
+        // GetGames_ExtraInfo 4:0x37) as PLAIN 0x0B ((type & 0x80) == 0, ctx=-1) even when secure_ == true!
         auto ch_req = original_request(0x1a, "mch", "");
         put_i32(ch_req, 0x16, 0x000a0001);
-        auto ch_out = mls_rt.feed(encrypted_message(0x0b, wrap_med(mid::ChannelListExtraInfo, ch_req), 3, mls_rc));
+        const auto plain_ch_wire = rt_message(0x0b, wrap_med(mid::ChannelListExtraInfo, ch_req));
+        require((plain_ch_wire[0] & 0x80) == 0 && plain_ch_wire.size() == 3 + 28,
+                "plain 0x0B ChannelList_ExtraInfo is 28 payload bytes");
+        auto ch_out = mls_rt.feed(plain_ch_wire);
+        require(!ch_out.close && ch_out.medius.size() == 1,
+                "RtSession accepts plain 0x0B ChannelList_ExtraInfo when secure_ && sfco_ready_");
         srv.on_frame(203, ch_out.medius.at(0));
         const std::int32_t mls_ch = get_i32(inbox[203].back().body, 0x1c);
         require((mls_rt.seal(RtSession::from_server_frame(inbox[203].back()))[0] & 0x80) != 0,
@@ -6933,6 +6940,18 @@ void test_combat_ops_vita_signin_svo_and_dme() {
         put_i32(cg_req, 0xe0, 4);
         srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(mid::sfco::CreateGame, cg_req), 3, mls_rc)).medius.at(0));
         const std::int32_t eu_game = get_i32(inbox[203].back().body, 0x1c);
+
+        // Plain 0x0B GetGames_ExtraInfo (4:0x37) on secure_ == true MLS session:
+        auto gl_req = original_request(0x1a, "mgl", "");
+        put_i32(gl_req, 0x16, 0x000a0001);
+        auto gl_out = mls_rt.feed(rt_message(0x0b, wrap_med(mid::sfco::Games, gl_req)));
+        require(!gl_out.close && gl_out.medius.size() == 1,
+                "RtSession accepts plain 0x0B GetGames_ExtraInfo when secure_ && sfco_ready_");
+        srv.on_frame(203, gl_out.medius.at(0));
+        require(inbox[203].back().type == mid::sfco::GamesResponse &&
+                    get_i32(inbox[203].back().body, 0x1c) == eu_game,
+                "Plain 0x0B GetGames_ExtraInfo returns created Combat Ops game");
+
         auto jg_req = request::join_game(eu_mls_skey, static_cast<std::uint32_t>(eu_game), "");
         put_i32(jg_req, 0x50, 4);
         srv.on_frame(203, mls_rt.feed(encrypted_message(0x0b, wrap_med(mid::JoinGameRequest, jg_req), 3, mls_rc)).medius.at(0));
@@ -6942,6 +6961,214 @@ void test_combat_ops_vita_signin_svo_and_dme() {
         require(get_i32(eu_jgr, 0x18) == 0 && dme_pub == key_eu.n,
                 "Encrypted MLS JoinGameResponse supplies EU 64-byte RSA public key for DME");
         srv.on_disconnect(203);
+
+        // 7d. PSP / PS Vita (LiveArea vs Adrenaline) / PPSSPP / PSPC client detection:
+        auto find_plat = [&](std::string_view uname) -> std::string {
+            for (const auto& ps : srv.admin_sessions()) {
+                if (ps.name == uname) return ps.platform_label;
+            }
+            return {};
+        };
+
+        auto login_and_open_mls = [&](std::uint32_t mas_cid, std::uint32_t mls_cid, std::int32_t app_id,
+                                      const std::vector<std::uint8_t>& ticket,
+                                      std::optional<std::array<std::uint8_t, 16>> psid) {
+            srv.on_connect(mas_cid, 0x0a010170u + mas_cid, ClientKind::Original);
+            srv.set_conn_sfco_rsa_public_key(mas_cid, key_us.n);
+            require(srv.accept_original_client(mas_cid, app_id, "RT 1.13, software id " + std::to_string(app_id)),
+                    "MAS accept");
+            srv.on_frame(mas_cid, Frame{mid::sfco::SessionBegin, original_request(0x28, "sb", "")});
+            const std::string sk = get_str(inbox[mas_cid].back().body, 0x1c, 17);
+            inbox[mas_cid].clear();
+            if (psid) {
+                auto sig = original_request(0x4d, "sig", sk);
+                put_i32(sig, 0x28, 32);
+                std::copy(psid->begin(), psid->end(), sig.begin() + 0x2d);
+                srv.on_frame(mas_cid, Frame{mid::DnasSignature, sig});
+            }
+            auto tl = original_request(0x2a + ticket.size(), "tl", sk);
+            put_i32(tl, 0x26, static_cast<std::int32_t>(ticket.size()));
+            std::copy(ticket.begin(), ticket.end(), tl.begin() + 0x2a);
+            srv.on_frame(mas_cid, Frame{mid::sfco::TicketLogin, tl});
+            require(get_i32(inbox[mas_cid].back().body, 0x15) == 0, "TicketLogin status 0");
+            srv.on_disconnect(mas_cid);
+
+            srv.on_connect(mls_cid, 0x0a010170u + mls_cid, ClientKind::Original);
+            srv.set_conn_sfco_rsa_public_key(mls_cid, key_us.n);
+            require(srv.accept_original_client(mls_cid, app_id, "RT 1.13, software id " + std::to_string(app_id), sk),
+                    "MLS accept");
+            inbox[mls_cid].clear();
+            auto stats = original_request(msize::AccountUpdateStats, "st", sk);
+            srv.on_frame(mls_cid, Frame{mid::AccountUpdateStats, stats});
+            return sk;
+        };
+
+        auto make_custom_ticket = [&](std::string_view online_id, std::string_view sig_tag) {
+            std::vector<std::uint8_t> sec0;
+            auto be16 = [&](std::vector<std::uint8_t>& v, std::uint16_t x) {
+                v.push_back(static_cast<std::uint8_t>((x >> 8) & 0xff));
+                v.push_back(static_cast<std::uint8_t>(x & 0xff));
+            };
+            auto be32 = [&](std::vector<std::uint8_t>& v, std::uint32_t x) {
+                v.push_back(static_cast<std::uint8_t>((x >> 24) & 0xff));
+                v.push_back(static_cast<std::uint8_t>((x >> 16) & 0xff));
+                v.push_back(static_cast<std::uint8_t>((x >> 8) & 0xff));
+                v.push_back(static_cast<std::uint8_t>(x & 0xff));
+            };
+            be16(sec0, 4);
+            be16(sec0, 32);
+            const std::size_t s0 = sec0.size();
+            sec0.resize(s0 + 32, 0);
+            std::copy_n(online_id.data(), std::min<std::size_t>(31, online_id.size()), sec0.begin() + s0);
+
+            std::vector<std::uint8_t> body;
+            be16(body, 0x3000);
+            be16(body, static_cast<std::uint16_t>(sec0.size()));
+            body.insert(body.end(), sec0.begin(), sec0.end());
+            be16(body, 0x3002);
+            be16(body, 16);
+            for (std::size_t i = 0; i < 16; ++i)
+                body.push_back(i < sig_tag.size() ? static_cast<std::uint8_t>(sig_tag[i]) : 0x55u);
+
+            std::vector<std::uint8_t> t;
+            be32(t, 0x21010000u);
+            be32(t, static_cast<std::uint32_t>(body.size()));
+            t.insert(t.end(), body.begin(), body.end());
+            return t;
+        };
+
+        // Case 1: PPSSPP via OpenPSID[6..15] signature (passive, zero CheatQuery frames!)
+        std::array<std::uint8_t, 16> ppsspp_psid = {
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x93, 0xb0, 0xcc, 0x6e, 0xd1, 0x32, 0x27, 0x85, 0x0f, 0x9d};
+        login_and_open_mls(301, 302, 21064, make_custom_ticket("Emu_PPSSPP", "SCERT"), ppsspp_psid);
+        require(inbox[302].size() == 1 && inbox[302][0].type == mid::AccountUpdateStatsResponse &&
+                    find_plat("Emu_PPSSPP") == "PPSSPP",
+                "PPSSPP OpenPSID detected passively with zero CheatQuery probes");
+        srv.on_disconnect(302);
+
+        // Case 2: PSPC via TicketLogin 0x3002 cipher tag "PSPC" (passive, zero CheatQuery frames!)
+        std::array<std::uint8_t, 16> pspc_psid{};
+        pspc_psid.fill(0x42);
+        login_and_open_mls(303, 304, 21064, make_custom_ticket("Emu_PSPC", "PSPC"), pspc_psid);
+        require(inbox[304].size() == 1 && inbox[304][0].type == mid::AccountUpdateStatsResponse &&
+                    find_plat("Emu_PSPC") == "PSPC",
+                "PSPC 0x3002 ticket tag detected passively with zero CheatQuery probes");
+        srv.on_disconnect(304);
+
+        // Helper simulating client-side user RAM + D-cache / ScePspemu alias behavior over encrypted RtSession!
+        auto simulate_hw_client = [&](std::uint32_t mas_cid, std::uint32_t mls_cid, std::string_view uname,
+                                      std::uint8_t psid_seed, bool coherent_alias, bool stock_base, bool adr_string) {
+            std::array<std::uint8_t, 16> hw_psid{};
+            hw_psid.fill(psid_seed);
+            login_and_open_mls(mas_cid, mls_cid, 21064, make_custom_ticket(uname, "SCERT"), hw_psid);
+
+            // Verify AccountUpdateStats emitted the 3 read-only pre-check CheatQueries (0x50535030, 0x50535031, 0x50535033)
+            // BEFORE AccountUpdateStatsResponse!
+            require(inbox[mls_cid].size() == 4 &&
+                        inbox[mls_cid][0].type == rt::CheatQuery &&
+                        inbox[mls_cid][1].type == rt::CheatQuery &&
+                        inbox[mls_cid][2].type == rt::CheatQuery &&
+                        inbox[mls_cid][3].type == mid::AccountUpdateStatsResponse,
+                    "MLS AccountUpdateStats emits 3 read-only CheatQuery pre-checks before response");
+
+            // Also verify RtSession seals CheatQuery (0x9D) and accepts encrypted client 0x9D replies!
+            RtSession probe_rt(9, 0x0a010199u);
+            probe_rt.set_security(nullptr, true, [&] { return mls_rc; });
+            probe_rt.set_sfco_keys(rt_pool);
+            (void)probe_rt.feed(make_cert_hello(cert_us));
+            (void)probe_rt.feed(encrypted_message(rtmsg::ClientCryptKeyPublic, {key_us.n.begin(), key_us.n.end()},
+                                                  rtcrypto::kCtxRsa, mls_rc, &key_us.n));
+            std::vector<std::uint8_t> c72(72, 0);
+            put_i32(c72, 4, 21064);
+            (void)probe_rt.feed(encrypted_message(rtmsg::ClientConnectTcp, c72, 3, mls_rc));
+            (void)probe_rt.feed(encrypted_message(rtmsg::ClientConnectReadyTcp, {1, 0}, 3, mls_rc));
+
+            auto make_cq_reply = [&](const Frame& q, const std::vector<std::uint8_t>& mem) {
+                std::vector<std::uint8_t> rep(13 + mem.size(), 0);
+                std::copy_n(q.body.begin(), 13, rep.begin());
+                std::copy(mem.begin(), mem.end(), rep.begin() + 13);
+                const auto out = probe_rt.feed(encrypted_message(rtmsg::ServerCheatQuery, rep, 3, mls_rc));
+                require(!out.close && out.medius.size() == 1 && out.medius[0].type == rt::CheatQuery,
+                        "RtSession decodes encrypted 0x9D ServerCheatQuery reply");
+                return out.medius[0];
+            };
+
+            const Frame q_line = inbox[mls_cid][0];
+            const Frame q_mod = inbox[mls_cid][1];
+            const Frame q_base = inbox[mls_cid][2];
+            inbox[mls_cid].clear();
+
+            // Answer modinfo (0x50535031) & base (0x50535033):
+            std::vector<std::uint8_t> mod_bytes(32, 0);
+            if (stock_base) std::memcpy(mod_bytes.data() + 4, "SpyWars\0", 8);
+            srv.on_frame(mls_cid, make_cq_reply(q_mod, mod_bytes));
+
+            std::vector<std::uint8_t> base_bytes(128, 0);
+            if (adr_string) std::memcpy(base_bytes.data() + 16, "stargate", 8);
+            srv.on_frame(mls_cid, make_cq_reply(q_base, base_bytes));
+
+            // Answer 0x08803F00 read (first 64B line dirty, second 64B line all-zero -> server must pick line 2 = 0x08803F60!):
+            std::vector<std::uint8_t> line_bytes(192, 0);
+            line_bytes[0] = 0xAA;  // non-zero byte in line 0 -> must NOT poke 0x08803F20!
+            srv.on_frame(mls_cid, make_cq_reply(q_line, line_bytes));
+
+            // Server must emit: Poke(0x08803F60, "PSP1"), Poke(0x48803F60, "VITA"), CheatQuery(0x08803F60),
+            // Poke(0x08803F60, 0), Poke(0x48803F60, 0)!
+            require(inbox[mls_cid].size() == 5 &&
+                        inbox[mls_cid][0].type == rt::MemoryPoke &&
+                        static_cast<std::uint32_t>(get_i32(inbox[mls_cid][0].body, 0)) == 0x08803F60u &&
+                        static_cast<std::uint32_t>(get_i32(inbox[mls_cid][0].body, 8)) == 0x50535031u &&
+                        inbox[mls_cid][1].type == rt::MemoryPoke &&
+                        static_cast<std::uint32_t>(get_i32(inbox[mls_cid][1].body, 0)) == 0x48803F60u &&
+                        static_cast<std::uint32_t>(get_i32(inbox[mls_cid][1].body, 8)) == 0x56495441u &&
+                        inbox[mls_cid][2].type == rt::CheatQuery &&
+                        static_cast<std::uint32_t>(get_i32(inbox[mls_cid][2].body, 5)) == 0x08803F60u &&
+                        inbox[mls_cid][3].type == rt::MemoryPoke &&
+                        static_cast<std::uint32_t>(get_i32(inbox[mls_cid][3].body, 0)) == 0x08803F60u &&
+                        get_i32(inbox[mls_cid][3].body, 8) == 0 &&
+                        inbox[mls_cid][4].type == rt::MemoryPoke &&
+                        static_cast<std::uint32_t>(get_i32(inbox[mls_cid][4].body, 0)) == 0x48803F60u &&
+                        get_i32(inbox[mls_cid][4].body, 8) == 0,
+                    "D-cache vs ScePspemu probe selects confirmed zeroed cache line 0x08803F60 and restores 0 to both aliases");
+
+            // Simulate Allegrex D-cache vs ScePspemu unified ARM host RAM!
+            std::uint32_t cached_word = 0;
+            std::uint32_t ram_word = 0;
+            std::vector<std::uint8_t> read_word(4, 0);
+            for (const Frame& step : inbox[mls_cid]) {
+                // Verify every server MemoryPoke/CheatQuery seals cleanly on encrypted RtSession!
+                require((probe_rt.seal(RtSession::from_server_frame(step))[0] & 0x80) != 0,
+                        "RtSession encrypts server MemoryPoke/CheatQuery on MLS");
+                if (step.type == rt::MemoryPoke) {
+                    const auto addr = static_cast<std::uint32_t>(get_i32(step.body, 0));
+                    const auto val = static_cast<std::uint32_t>(get_i32(step.body, 8));
+                    if (coherent_alias) {
+                        ram_word = cached_word = val;
+                    } else if ((addr & 0x40000000u) != 0) {
+                        ram_word = val;
+                    } else {
+                        cached_word = val;
+                    }
+                } else if (step.type == rt::CheatQuery) {
+                    put_i32(read_word, 0, static_cast<std::int32_t>(cached_word));
+                }
+            }
+            require(cached_word == 0 && ram_word == 0, "both cached and uncached words restored to 0");
+            const Frame q_res = inbox[mls_cid][2];
+            inbox[mls_cid].clear();
+            srv.on_frame(mls_cid, make_cq_reply(q_res, read_word));
+            const std::string detected = find_plat(uname);
+            srv.on_disconnect(mls_cid);
+            return detected;
+        };
+
+        require(simulate_hw_client(305, 306, "Real_PSP", 0x51, false, true, false) == "PSP (hardware)",
+                "Physical PSP Allegrex write-back D-cache detected as PSP (hardware)");
+        require(simulate_hw_client(307, 308, "Real_Vita_LA", 0x52, true, true, false) == "PS Vita (LiveArea)",
+                "PS Vita LiveArea (ScePspemu alias + stock 0x08804000 SpyWars base) detected as PS Vita (LiveArea)");
+        require(simulate_hw_client(309, 310, "Real_Vita_Adr", 0x53, true, false, true) == "PS Vita (Adrenaline)",
+                "PS Vita Adrenaline (ScePspemu alias + shifted base / stargate) detected as PS Vita (Adrenaline)");
     }
     std::filesystem::remove(acct_file);
 }

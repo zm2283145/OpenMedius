@@ -1603,8 +1603,9 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
         const auto acct = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(q, "AccountID", 0)));
         const std::int32_t ltype = to_i32_or(q, "MissionListType", 0);
-        auto list = missions().get_list(acct, ltype);
-        if (acct == 10 && ltype == 3 && list.empty()) list = missions().get_popular(25);
+        const std::uint32_t list_acct = (ltype == 3) ? 10u : acct;
+        auto list = missions().get_list(list_acct, ltype);
+        if (ltype == 3 && list.empty()) list = missions().get_popular(25);
         std::ostringstream xml;
         xml << "<XML><SpyWars type=\"MissionListGet\"><TransactionID>" << tx << "</TransactionID>";
         for (const auto* m : list) xml << format_mission_xml(*m);
