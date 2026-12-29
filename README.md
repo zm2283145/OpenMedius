@@ -1,133 +1,70 @@
 # OpenMedius
 
-**OpenMedius** is a free, open-source C++20 online multiplayer server suite for PlayStation 2 Medius games and cross-platform native ports.
-
-It is built as a fast, self-hostable, fully open-source alternative to closed-source revival servers.
+**OpenMedius** (`omega_server`) is an open-source C++20 online multiplayer server for PlayStation 2 and PlayStation Portable games. It serves unmodified retail discs and digital releases on original consoles, PS Vita, backwards-compatible PS3, PCSX2, and PPSSPP, alongside native PC and console ports.
 
 ---
 
-## Supported Games & Features
+## Supported Games
 
-### 1. *Syphon Filter: The Omega Strain*
-- **All Retail Regions Supported**: Works with unmodified **NTSC-U/C**, **PAL**, and **NTSC-J / Korea** PlayStation 2 discs.
-- **Cross-Play Ready**: Connects original PS2 consoles, emulators, backwards-compatible PS3s, and native PC/console ports in the same lobbies, Agency Cells, and co-op missions.
-- **Automatic Platform Detection**: Automatically identifies whether a player is connecting from real **PS2 hardware**, **PCSX2**, **PS3**, or a **native port**.
-- **In-Game & Loadout HUD Chat**: Sends live server notices, admin broadcasts, and player chat messages directly onto the PS2 screen during both equipment loadout and active missions.
-- **Full Social & Stats Support**: Complete support for accounts, rankings, mission statistics, leaderboards, friend/contact lists, and Agency Cells.
+Every supported game has its own isolated player accounts, cells or clans, rankings, and moderation workspace. Registering a username in one game never claims or shares that name in another game.
 
-### 2. *Ratchet & Clank: Up Your Arsenal*
-- **100% Native C++ Implementation (No External Horizon Server Required)**: Runs completely inside `omega_server` (native Medius authentication, lobby, clans, leaderboards, and native DME TCP + Aux UDP match relay), making it ready for both original PS2 consoles and future native PC/console ports.
-- **NTSC-U/C & PAL Support**: Hosts both North American (`10684`) and European (`10683`) releases on the same public server address alongside *The Omega Strain*.
-- **Full Lobby, City & Match Support**: Supports city selection (**Aquatos**, **Metropolis**, **Marcadia**, **Tyhrranosis**, **Veldin**), custom and clan rooms, buddy/ignore lists, clans, leaderboards, and all multiplayer modes (**Siege**, **Capture the Flag**, **Deathmatch**, **Team Deathmatch**) across all 10 maps.
-- **Automatic Platform Detection**: Uses the same hardware detection as *The Omega Strain* to show whether players are on **PS2**, **PCSX2**, **PS3**, or a **native port**.
-- **Accurate Match Status**: Tracks lobbies from **Open to join (Staging)** to **Full (Staging)**, **In Progress**, and **Ended**.
+| Game | Module ID | Platforms | Regions & App IDs | What Works |
+|---|---|---|---|---|
+| *Syphon Filter: The Omega Strain* | `sfos` | PS2, PCSX2, PS3, Native Port | NTSC-U/C (`10411`), PAL (`10414`), NTSC-J / Korea | Lobbies, co-op matchmaking, UDP P2P/relay, Agency Cells, contacts, rankings, leaderboards, in-game & loadout HUD chat |
+| *Syphon Filter: Dark Mirror* | `sfdm` | PSP, PS Vita, PPSSPP | NTSC-U/C (`20214`, `UCUS-98641`) | Lobbies, DME TCP + Aux UDP match relay, Agency Cells, buddy/ignore lists, career ladder stats, cloud saves, SVML Community & Leaderboards |
+| *Syphon Filter: Logan's Shadow* | `sfls` | PSP, PS Vita, PPSSPP | NTSC-U/C (`21514`, `UCUS-98606`) | Lobbies, DME TCP + Aux UDP match relay, official maps, Agency Cells, buddy/ignore lists, SVML Community & post-match leaderboards |
+| *Syphon Filter: Combat Ops* | `sfco` | PSP, PS Vita, PPSSPP | US (`21064`, `NPUG-80114`) & EU (`21074`, `NPEG-00004`) | Cross-region US/EU lobbies & DME match relay, custom mission sharing/voting & moderation, Agency Cells, buddy/ignore lists, SVML Community & Leaderboards |
+| *Ratchet & Clank: Up Your Arsenal* | `rcuya` | PS2, PCSX2, PS3 | NTSC-U/C (`10684`) & PAL (`10683`) | All 5 cities, custom & clan rooms, native DME TCP + Aux UDP match relay across all modes and maps, clans, buddy/ignore lists, leaderboards |
+| *Resident Evil Outbreak* & *Outbreak File #2* | `reobf1`, `reobf2` | PS2, PCSX2, PS3 | NTSC-U/C, PAL, NTSC-J *(with `UmbrellaNet`)* | SNAP & HTTP authentication, regional lobbies, scenario rooms, player rankings |
 
 ---
 
-## Web Portals & Discord Integration
+## Key Capabilities
 
-### Player Portal (`:10082`)
-- **Game Selection Hub**: Browse supported games, check live player and room counts, and open each game's dedicated portal.
-- **Separate Accounts Per Game**: Each game maintains its own independent account and profile. Sign in or create an account using a single clean tabbed interface.
-- **Live Game Dashboard**: Once signed in, view your account status, active matches and rules, lobby rooms/cities, online players, and game announcements.
+### Process-Isolated Game Modules (`worker_isolation=1`)
+When `worker_isolation=1` (or `--supervisor`) is enabled, one front-door supervisor process holds the shared public ports and routes each incoming connection to a dedicated OS worker process per game while preserving the player's real IPv4 address:
+
+- **Zero-disruption maintenance**: Start, restart, stop, or switch a single game module into maintenance mode from the Web Admin dashboard or CLI (`omega_server admin "gamemodule restart sfdm"`) without dropping active matches in any other game.
+- **Single-game binary hot-swaps**: Place an updated executable at `<bin_dir>/modules/<game_id>/omega_server` and restart only that module. All other running game workers keep their existing binary and open connections.
+- **Add modules live**: Register and launch new Medius game modules at runtime with `gamemodule add <id> <app_ids> <title>`.
+
+### Player Web Portal (`:10082`)
+- **Game hub & live status**: Check online player counts, active rooms, and match rules per game.
+- **Per-game accounts & leaderboards**: Create an account for a specific game, manage your profile, and browse per-game player and cell/clan rankings (`/api/leaderboard?game=sfos|rcuya|sfco|sfls|sfdm`).
 
 ### Admin Control Room (`:10081`)
-- **Per-Game Workspaces**: Manage each game independently with tabs for **Connected players**, **Matches & rooms**, **Configuration**, **Policies & announcements**, and **Discord**.
-- **Live Moderation**: View each player's platform (`PS2`, `PCSX2`, `PS3`, or native port), IP address, and current lobby or match; send in-game messages, kick or ban players, close rooms, and edit game EULAs and login announcements without restarting the server.
-- **Scoped Moderators**: Assign moderators to a single game so they can manage that game's players and rooms without global server access.
-- **Multi-Webhook Discord Match Cards & Layout Studio**:
-  - **Independent Per-Game Webhooks**: Each game module has its own separate Discord configuration and never shares webhooks with other games.
-  - **Multiple Discord Servers**: Add as many Discord webhook URLs as you want per game—every hosted match automatically posts and live-updates across all configured Discord servers simultaneously.
-  - **Visual Card Layout Studio**: Customize your Discord match cards in the browser with a full-width live preview, checkboxes for every supported game field, drag-and-drop field ordering, resizable cover art and logos, and custom platform icons—no server rebuild required.
+- **Live moderation**: View connected players, detected hardware (`PS2`, `PCSX2`, `PS3`, `PSP`, `PS Vita`, `PPSSPP`, or native port), IP addresses, and active rooms. Send in-game notices, kick or ban players, drain or close rooms, and edit EULAs and login announcements live.
+- **Module worker controls**: Monitor each module's OS process state, PID, restarts, and binary path, with one-click **Start**, **Restart**, **Shutdown**, **Maintenance**, **Online**, and **Drain rooms** controls.
+- **Scoped moderators**: Grant moderators access to one game module without giving them global server privileges.
+- **Discord Match Card Studio**: Configure independent Discord webhook lists per game and customize match cards visually in the browser (live preview, selectable fields, drag-and-drop ordering, artwork sizing, and platform icons).
+
+### Flexible Storage & Runtime Keys
+- **Atomic files or PostgreSQL**: Run out of the box with atomic text stores, or build with `-DOPENMEDIUS_POSTGRES=ON` (`postgres_shared=1`) to store accounts, stats, and social data in [PostgreSQL](docs/POSTGRESQL.md).
+- **Operator-supplied runtime keys**: Console RSA keys and SSL 3.0 certificates are loaded at runtime from local files outside the repository (`original_rt_key`, `sfco_rt_key` / `sfco_rt_elf`, `sfls_rt_key` / `sfls_rt_elf`, `sfdm_rt_key`). No proprietary keys, certificates, or game assets are stored in source control.
 
 ---
 
-## Architecture Overview
-
-OpenMedius runs as a single lightweight server binary (`omega_server`) with separate listeners for game traffic, the public player portal, and the operator admin dashboard.
+## Architecture & Default Ports
 
 ![OpenMedius architecture: one host can serve all traffic, or separate hosts can serve the public and admin sites and forward API requests over private tunnels while game clients connect directly.](docs/architecture.svg)
 
-| Component | Purpose |
-|---|---|
-| **Game Server** | Handles player sign-in, lobbies, cities/channels, match hosting, stats, and optional UDP NAT/relay services. Player data can be stored in local files or [PostgreSQL](docs/POSTGRESQL.md). |
-| **Game Modules** | Each game module (`sfos`, `rcuya`, etc.) has its own status (`Online`, `Maintenance`, `Disabled`), separate player accounts, policies/announcements, and its own multi-webhook Discord Card Studio. |
-| **Player Portal (`:10082`)** | Self-service web portal for creating per-game accounts, viewing active matches and lobbies, and checking online players. |
-| **Admin Dashboard (`:10081`)** | Operator control room for live player moderation, room management, policy editing, and the Discord Card Layout Studio. |
-
----
-
-## Future Roadmap
-
-Our goal is to support every PlayStation 2 and PSP Medius title natively inside `omega_server` (so each game can also support native PC/console ports and cross-play), including:
-
-- *SOCOM: U.S. Navy SEALs* (`I`, `II`, `III`, *Combined Assault*)
-- *Ratchet: Deadlocked*
-- *Jak X: Combat Racing*
-- *Killzone*
-- *Hardware: Online Arena*
-- *Twisted Metal: Black ONLINE* & *Twisted Metal: Head-On*
-- *ATV Offroad Fury 2 / 3 / 4*
-- *Syphon Filter: Dark Mirror* & *Logan's Shadow*
-
-**Dark Mirror (PSP / PS Vita / PPSSPP).** The `sfdm` module serves retail *Syphon Filter: Dark Mirror* (`20214`, `UCUS-98641`) with strict per-game account isolation (`separate_users=true`), SCE-RT 2.11 / Medius 2.11 lobby + DME 2.11.70 TCP (`0x15`) + Aux UDP (`0x16`/`0x19`) match relay, Agency Cells, Buddy/Ignore lists, Career Ladder stats, Cloud Saves, and its own SVML Community & Leaderboard portal (`/SFO2PSP_SVML/` on TCP `10070`):
-- **DNS hostnames:** `syphonfilterdm-prod.pdonline.scea.com` (`10075` MAS -> `10071` MLS), `syphonfilterdm-prod.svo.pdonline.scea.com` (`10070` SVO HTTP), and `blob114.scea.com`.
-- **Operator-generated 512-bit RSA key (`--sfdm-rt-key` / `sfdm_rt_key=`):** Because Dark Mirror's MAS runs unencrypted (`HasServerKey == 0`) and dynamically hands out the server's 64-byte RSA modulus in `ConnectInfo`, no proprietary disc key is required. Generate `/var/lib/omega_server/omega_sfdm_key.txt` on the server with any 512-bit RSA key pair (`e = 17`):
-  ```bash
-  python3 -c 'import secrets,math; e=17
-  def pr(b):
-   while True:
-    p=secrets.randbits(b)|(1<<(b-1))|1
-    if math.gcd(p-1,e)==1 and all(pow(a,p-1,p)==1 for a in (2,3,5,7,11,13,17,19,23)): return p
-  p,q=pr(256),pr(256); n=p*q; d=pow(e,-1,(p-1)*(q-1))
-  print(f"app_id=20214\nn=0x{n:0128x}\nd=0x{d:0128x}")' > /var/lib/omega_server/omega_sfdm_key.txt
-  chmod 600 /var/lib/omega_server/omega_sfdm_key.txt
-  ```
-
-**Logan's Shadow (PSP / PS Vita / PPSSPP).** The `sfls` module serves US (`21514`, `UCUS-98606`) and QA (`21513`) with isolated per-game accounts, Medius 3.02 / SCE-RT 3.02 (`--sfls-rt-key` / `--sfls-rt-elf`), DME TCP + Aux UDP match relay, SVO Community & Official Maps (`/SPYWARSGPS_SVML/`), and post-match ScorePost leaderboards.
-
-**Combat Ops (PSP / PS Vita).** The `sfco` module serves US (`21064`, `NPUG-80114`) and EU (`21074`, `NPEG-00004`) on a shared Medius channel, roster, chat, and match list (coexisting alongside PS2 *Omega Strain* on `original_port=10075` via `--sfco-port 10071` / `sfco_port=10071`):
-- **Runtime SCE-RT & SSL 3.0 keys (`--sfco-rt-elf` / `--sfco-rt-key`):** Extracts the 512-bit RSA `(n, d)` key pairs and X.509 DER certificates at runtime from local decrypted `EBOOT.elf` binaries or compact operator key files (`n=0x...`, `d=0x...`, optional `cert=0x...`, `app_id=...`) without storing game keys in the repository, selecting the matching region key from `ClientHello` (`0x24`).
-- **NP Ticket v2.1 `TicketLogin` (`0x58`) & `OpenPSID` (`0x0A`):** Auto-provisions OpenMedius accounts (reserving IDs `10`–`12`) for both PSN and PPSSPP v2.1 tickets and binds each account to its console `OpenPSID` digest.
-- **SVO & Custom Missions (`--sfco-http-port 10070`, `--sfco-https-port 10072`):** Serves the SVML start page (with non-fatal `SVO_STATE` fallback), RFC 6101 SSL 3.0 (`RC4-MD5`) `TicketLoginURI`, and `Mission*URI` custom mission upload, download, browse, vote, and report endpoints backed by `SfcoMissionStore`.
-- **DME Match Relay (`--sfco-dme-port 10073`):** Relays RT 3.02 TCP (`0x15`) + Aux UDP (`0x16`/`0x19`) match traffic across US and EU clients.
-- **Mission Moderation:** Operators can `list`, `hide`/`unhide`, `feature`, `delete`, `export`, and `import` Combat Ops missions via the Web Admin portal (`/api/sfco/missions`) and `omega_server admin "sfco_missions ..."`.
-
-### Combat Ops: isolated Windows pre-login test
-
-In PowerShell, from the directory containing `omega_server.exe`, replace the example
-address with the PC's private LAN IPv4 address from `ipconfig`:
-
-```powershell
-.\omega_server.exe sfco-prelogin --bind 192.168.1.23 --run-seconds 600
-```
-
-This mode uses only TCP 10071 (Medius) and 10070 (HTTP) on that address. It ignores
-deployment files, opens no DNS or admin service, and prints stages without packet contents
-or identifiers. Ctrl+C stops it early. To check HTTP independently, use a second window:
-
-```powershell
-curl.exe --noproxy "*" -i "http://192.168.1.23:10070/SPYWARSGPS_SVML/?"
-```
-
-Expect `text/svml`, `BROWSER_INIT` and `SVML sent`. The advertised `homeURI` returns
-an empty SVML document without restarting the browser. This checks the page, not the Vita.
-Stock **Infrastructure** play may require platform sign-in and a ticket before any TCP
-connection. The game's regional lobby hostname must already resolve to the PC and both
-ports must be reachable. Sharing Wi-Fi alone is not enough. No client settings are changed.
-
-Without a matching trusted RT key, expect at most `TCP connected`, `hello started` and
-`stopped: transport key not configured`. The game gets its page URL only after secure
-transport and universe discovery. Stop at policy; this mode cannot authenticate accounts
-or serve HTTPS login. To test the later stages with synthetic fixtures only, stop the
-listener and run `python tests\sfco_prelogin_test.py <path-to-omega_server.exe>` from
-the repository root with both loopback ports free.
+| Port | Protocol | Service |
+|---|---|---|
+| `10075` | TCP | Shared SCE-RT authentication (MAS) & PS2 lobby (MLS) |
+| `10075` | UDP | SCE-RT NAT address resolution service (`nat_port=0` shares `original_port`) |
+| `10071` | TCP | PSP Medius lobby (MLS) for *Dark Mirror*, *Logan's Shadow*, and *Combat Ops* |
+| `10070` / `10072` | TCP | PSP SVO HTTP (`10070`) & SSL 3.0 HTTPS (`10072`) community, stats, and mission portals |
+| `10073` / `50000+` | TCP / UDP | *Ratchet & Clank: Up Your Arsenal* DME TCP (`10073`) & Aux UDP (`50000+`) |
+| `10074` / `50100+` | TCP / UDP | PSP DME TCP (`10074`) & per-module Aux UDP slices (`50100–50299`) |
+| `10076` / `40000+` | UDP | *The Omega Strain* port relay (`10076`) & retail P2P UDP relay (`40000+`) |
+| `10080` | TCP | Native port framing & local `omega_server admin` CLI |
+| `10081` / `10082` | TCP | Loopback Admin Control Room (`10081`) & Player Web Portal (`10082`) |
 
 ---
 
 ## Building OpenMedius
 
-**OpenMedius** uses standard C++20. The default build requires only system sockets and threads (`ws2_32`/`iphlpapi` on Windows, `-pthread` on Linux/macOS). The optional [PostgreSQL build](docs/POSTGRESQL.md) requires `libpq`.
+OpenMedius uses standard C++20 and requires only system sockets and threads (`ws2_32` / `iphlpapi` on Windows, `-pthread` on Linux and macOS). PostgreSQL support (`-DOPENMEDIUS_POSTGRES=ON`) requires `libpq`. If a sibling `../UmbrellaNet` checkout is present at configure time, CMake automatically links *Resident Evil Outbreak* (`OPENMEDIUS_UMBRELLANET=1`) support.
 
 ### Linux / macOS / WSL
 ```bash
@@ -143,74 +80,56 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-This produces:
-- `build/omega_server` (and `build/openmedius`) — the standalone server executable.
-- `build/openmedius_tests` — the self-contained unit and integration test suite.
+Build outputs:
+- `omega_server` (and `openmedius`) — server, admin CLI, configuration checker, and static web exporter.
+- `openmedius_tests` — self-contained unit and integration test suite.
 
 ---
 
-## Running & Configuring the Server
+## Quick Start & Configuration
 
-OpenMedius does not require Azure or any other cloud provider. Run it on a LAN machine, bare metal, a VM, or a container on a supported platform. You supply the addresses, firewall rules, DNS, and TLS certificates your deployment needs. The Azure scripts in `tools/deploy/azure/` are optional examples, not runtime dependencies.
+OpenMedius runs on a LAN machine, bare metal, a VM, or a container. You supply the network addresses, firewall rules, DNS records, and TLS certificates your setup needs.
 
-### Quick Start (Local Development)
+### Local Development
 ```bash
 ./build/omega_server --role all --web-admin --player-web
 ```
-
-Open the player portal at `http://127.0.0.1:10082/` and the admin dashboard at `http://127.0.0.1:10081/`. Configure an admin account or a local `admin_token` before signing in. The defaults are for local use; use the production example below to add retail-client listeners and accept remote game connections.
-
-### Deployment Layouts
-
-| Layout | Where the services run |
-|---|---|
-| **One server** | One `omega_server` process (`server_role=all`, `player_web=1`, `web_admin=1`) runs the game backend and both web listeners. For remote access, terminate HTTPS with a reverse proxy on the same host, or use an SSH tunnel for the admin dashboard. |
-| **Two servers: web and games** | Host both exported sites on one HTTPS web host. Each site forwards its `/api/` requests to its matching listener on the game backend. |
-| **Separate public, admin, and game hosts** | Host the exported sites on separate HTTPS hosts, with the admin site restricted to operators. Only the game backend runs `omega_server`. Game clients connect directly to the game host, not through the web hosts. |
-| **Multiple Omega Strain servers** | Run instances with separate data directories and endpoints. Give each backend its own player/admin URLs if needed. Optionally [share a PostgreSQL database](docs/POSTGRESQL.md#share-player-data-across-omega-strain-servers) for accounts, roles, stats, and social data. Live matches and settings remain local to each instance. |
-
-### Set Up Separate Web Hosts
-
-1. On the game host, use the configuration below. The game backend still owns login sessions, live matches, and admin actions. Each `*_api_only` setting disables the corresponding embedded page without disabling its API. Leave that setting at `0` (the default) for any site you want to keep embedded.
-
-   ```ini
-   server_role=all
-   web_admin=1
-   web_bind=127.0.0.1
-   web_api_only=1
-   player_web=1
-   player_web_bind=127.0.0.1
-   player_web_api_only=1
-   ```
-
-2. From the same OpenMedius release as the backend, export the sites you want to host separately. Run these commands from the build machine with new or empty output directories:
-
-   ```bash
-   ./build/omega_server export-web player build/web-release/player
-   ./build/omega_server export-web admin build/web-release/admin
-   ```
-
-3. Copy each site's `index.html`, `site.css`, and `site.js` together into its own read-only web root. No game data, credentials, or OpenMedius process belongs on the web hosts. Use the [player](tools/deploy/nginx/openmedius-player.conf) and [admin](tools/deploy/nginx/openmedius-admin.conf) nginx templates (nginx 1.19.3 or later). Replace the example hostname everywhere in each template, set your TLS certificate and web root, and add your operator IP addresses or private VPN CIDRs to the admin allowlist. Check with `nginx -t` before reloading. The templates use IPv4 listeners because the backend validates forwarded IPv4 addresses.
-4. Forward each API over a private encrypted connection. For example, on the player host run `ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:10082:127.0.0.1:10082 forward-user@game-host`; use `10081` on the admin host. Supervise these forwards in production and restrict each forwarding account to its assigned backend port. Do not expose the backend HTTP listeners to the internet.
-
-Both sites use same-origin `/api/` URLs. The HTTPS proxies validate the browser-facing Host and Origin before rewriting them for the loopback listeners and retain the backend's CSRF and session checks. The regular proxy-only setup is also supported if you prefer the game backend to serve both pages; see the [admin](tools/deploy/azure/WEB_ADMIN_AZURE.md) and [player](tools/deploy/azure/install-web-players.sh) examples.
-
-**Current limits:** Use `export-web`, not `--role web`, for standalone web hosts. `--role web` runs its own local backend without game listeners, and `--role game` disables the player listener. The module **Server Pool** setting records an endpoint for display; it does not route connections or balance traffic. Do not point multiple processes at the same writable data directory. Shared live state, a unified cross-node dashboard, and automatic pooling are not implemented.
+Open the Player Portal at `http://127.0.0.1:10082/` and the Admin Control Room at `http://127.0.0.1:10081/`. Set an admin account or `admin_token` before signing in.
 
 ### Production Configuration (`omega_server.cfg`)
-Save the configuration as `omega_server.cfg` in the server's data directory and replace `YOUR_PUBLIC_IPV4`. See [`tools/deploy/omega_server.example.cfg`](tools/deploy/omega_server.example.cfg) for the full template. This example enables retail PS2 and native-port clients:
+Save `omega_server.cfg` in your server data directory and replace `YOUR_PUBLIC_IPV4`. See [`tools/deploy/omega_server.example.cfg`](tools/deploy/omega_server.example.cfg) for all options:
+
 ```ini
 server_name=OpenMedius Server
 server_role=all
+worker_isolation=1
 public_ip=YOUR_PUBLIC_IPV4
 bind=0.0.0.0
+
+# Core PS2 & Native Port listeners
 port=10080
-relay_port=10076
 original_port=10075
-nat_port=10077
+nat_port=0
+relay_port=10076
 uya_dme_port=10073
 uya_dme_udp_base=50000
+
+# PSP Syphon Filter listeners (Dark Mirror, Logan's Shadow, Combat Ops)
+sfco_port=10071
+sfco_http_port=10070
+sfdm_http_port=10070
+sfco_https_port=10072
+sfco_dme_port=10074
+sfco_dme_udp_base=50100
+
+# Operator-supplied runtime keys (never committed to git)
 original_rt_key=omega_rt_key.txt
+sfco_rt_key=omega_sfco_us_key.txt
+sfco_rt_key=omega_sfco_eu_key.txt
+sfls_rt_key=omega_sfls_us_key.txt
+sfdm_rt_key=omega_sfdm_key.txt
+
+# Loopback Web Admin & Player Portal (expose publicly through an HTTPS reverse proxy)
 web_admin=1
 web_bind=127.0.0.1
 web_port=10081
@@ -219,22 +138,95 @@ player_web_bind=127.0.0.1
 player_web_port=10082
 ```
 
-In this example, allow TCP `10075` (retail) and `10080` (native port), and UDP `10077` (NAT) and `10076` (relay), only as needed. If the game host is behind a router, forward the applicable game ports and set `public_ip` to an address players can reach. DNS and DNAS, if used, have separate setup instructions in the [deployment guide](docs/ONLINE_DEPLOY.md).
-
-Validate your configuration and data files before starting:
+Validate your configuration before starting:
 ```bash
 ./build/omega_server check --data-dir /var/lib/omega_server --config omega_server.cfg
 ./build/omega_server --data-dir /var/lib/omega_server --config omega_server.cfg
 ```
 
-### Docker & Cloud Deployment
-- **Docker**: `docker build -f tools/deploy/Dockerfile -t openmedius .`
-- **Systemd Service**: [`tools/deploy/omega_server.service`](tools/deploy/omega_server.service)
-- **DNAS Emulation**: [`tools/deploy/dnas/`](tools/deploy/dnas/) and [`tools/deploy/dnas-go/`](tools/deploy/dnas-go/)
-- **Full Deployment & Protocol Documentation**:
-  - [`docs/ONLINE.md`](docs/ONLINE.md) — Complete Medius / SCE-RT protocol specification and packet layouts.
-  - [`docs/ONLINE_DEPLOY.md`](docs/ONLINE_DEPLOY.md) — Production Linux, TLS reverse-proxy, DNAS, and systemd deployment guide.
-  - [`docs/ORIGINAL_P2P_WIRE.md`](docs/ORIGINAL_P2P_WIRE.md) — In-level DME / P2P wire format specification.
+### Managing Game Module Workers
+From the server host, manage individual game workers without interrupting other games:
+```bash
+./build/omega_server admin --data-dir /var/lib/omega_server "gamemodule list"
+./build/omega_server admin --data-dir /var/lib/omega_server "gamemodule restart sfdm"
+./build/omega_server admin --data-dir /var/lib/omega_server "gamemodule status sfls maintenance"
+./build/omega_server admin --data-dir /var/lib/omega_server "gamemodule stop rcuya"
+./build/omega_server admin --data-dir /var/lib/omega_server "gamemodule start rcuya"
+```
+
+---
+
+## PSP *Syphon Filter* Setup Notes
+
+### *Syphon Filter: Dark Mirror* (`sfdm`)
+- **DNS hostnames**: Point `syphonfilterdm-prod.pdonline.scea.com`, `syphonfilterdm-prod.svo.pdonline.scea.com`, and `blob114.scea.com` to your server's public IPv4 address.
+- **Runtime RSA key (`sfdm_rt_key`)**: Dark Mirror's initial authentication connection runs unencrypted and receives the server's 64-byte RSA public modulus on login, so no disc-extracted key is needed. Generate a fresh 512-bit RSA key pair (`e = 17`) on the server:
+  ```bash
+  python3 -c 'import secrets,math; e=17
+  def pr(b):
+   while True:
+    p=secrets.randbits(b)|(1<<(b-1))|1
+    if math.gcd(p-1,e)==1 and all(pow(a,p-1,p)==1 for a in (2,3,5,7,11,13,17,19,23)): return p
+  p,q=pr(256),pr(256); n=p*q; d=pow(e,-1,(p-1)*(q-1))
+  print(f"app_id=20214\nn=0x{n:0128x}\nd=0x{d:0128x}")' > /var/lib/omega_server/omega_sfdm_key.txt
+  chmod 600 /var/lib/omega_server/omega_sfdm_key.txt
+  ```
+
+### *Syphon Filter: Logan's Shadow* (`sfls`) & *Combat Ops* (`sfco`)
+- **Runtime keys & certificates**: Supply local runtime key files (`sfco_rt_key`, `sfls_rt_key`) or local decrypted binaries (`sfco_rt_elf`, `sfls_rt_elf`) on the server host so `omega_server` can load the required regional transport keys and certificates at startup.
+- **Missions & moderation**: *Logan's Shadow* serves official multiplayer map packages through `sfls_missions_file`, while *Combat Ops* stores player-created missions in `sfco_missions_file` with live moderation (`list`, `hide`/`unhide`, `feature`, `delete`, `export`, `import`) in Web Admin and via `omega_server admin "sfco_missions ..."`.
+- **Isolated LAN pre-login check (*Combat Ops*)**: To verify local DNS and HTTP SVML connectivity from Windows before full deployment, run:
+  ```powershell
+  .\omega_server.exe sfco-prelogin --bind 192.168.1.23 --run-seconds 600
+  curl.exe --noproxy "*" -i "http://192.168.1.23:10070/SPYWARSGPS_SVML/?"
+  ```
+  Expect `text/svml` and `BROWSER_INIT`. This diagnostic mode checks only pre-login connectivity and opens no database or admin listeners.
+
+---
+
+## Separate Web Host Deployment
+
+You can host the Player Portal and Admin Control Room on separate HTTPS web servers while keeping `omega_server` and all player data on the game host:
+
+1. Keep the backend HTTP listeners on loopback in `omega_server.cfg`:
+   ```ini
+   web_admin=1
+   web_bind=127.0.0.1
+   web_api_only=1
+   player_web=1
+   player_web_bind=127.0.0.1
+   player_web_api_only=1
+   ```
+2. Export the static web bundles from the matching `omega_server` build:
+   ```bash
+   ./build/omega_server export-web player build/web-release/player
+   ./build/omega_server export-web admin build/web-release/admin
+   ```
+3. Serve each bundle (`index.html`, `site.css`, `site.js`) with the nginx templates in [`tools/deploy/nginx/openmedius-player.conf`](tools/deploy/nginx/openmedius-player.conf) and [`tools/deploy/nginx/openmedius-admin.conf`](tools/deploy/nginx/openmedius-admin.conf), and forward `/api/` over an encrypted tunnel (`ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:10082:127.0.0.1:10082 forward-user@game-host`, and `10081` for admin). Do not expose the backend loopback HTTP ports directly to the internet.
+
+---
+
+## Documentation & Deployment Tools
+
+- [`docs/ONLINE.md`](docs/ONLINE.md) — Medius and SCE-RT protocol reference.
+- [`docs/ONLINE_DEPLOY.md`](docs/ONLINE_DEPLOY.md) — Linux production setup, TLS reverse-proxy configuration, DNAS setup, and systemd guide.
+- [`docs/POSTGRESQL.md`](docs/POSTGRESQL.md) — Shared PostgreSQL schema, configuration, and migration guide.
+- [`docs/ORIGINAL_P2P_WIRE.md`](docs/ORIGINAL_P2P_WIRE.md) — In-level DME and P2P wire format reference.
+- [`tools/deploy/Dockerfile`](tools/deploy/Dockerfile) & [`tools/deploy/omega_server.service`](tools/deploy/omega_server.service) — Container and systemd service definitions.
+- [`tools/deploy/dnas/`](tools/deploy/dnas/) & [`tools/deploy/dnas-go/`](tools/deploy/dnas-go/) — Optional PS2 DNAS helpers.
+
+---
+
+## Planned Titles
+
+Additional PlayStation 2 and PSP Medius titles planned for native `omega_server` modules:
+- *SOCOM: U.S. Navy SEALs* (`I`, `II`, `III`, *Combined Assault*)
+- *Ratchet: Deadlocked*
+- *Jak X: Combat Racing*
+- *Killzone*
+- *Hardware: Online Arena*
+- *Twisted Metal: Black ONLINE* & *Twisted Metal: Head-On*
+- *ATV Offroad Fury 2 / 3 / 4*
 
 ---
 

@@ -801,6 +801,7 @@ struct CommandLine {
     std::optional<std::string> module_worker;
     std::uint32_t worker_index = 0;
     std::optional<modular::AdvertisedPorts> advertised_ports;
+    int advertised_nat_port_override = -1;
 };
 
 Settings load_settings(const CommandLine& cl, bool write_policy = true) {
@@ -1803,6 +1804,11 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             if (!decoded) return usage();
             cl.advertised_ports = *decoded;
         }
+        else if (a == "--advertised-nat-port") {
+            const int p = std::atoi(next().c_str());
+            if (p < 0 || p > 65535) return usage();
+            cl.advertised_nat_port_override = p;
+        }
         else if (a == "--data-dir") data_dir = next();
         else if (a == "--empty" && mode == ServerMode::Import) import_empty = true;
         else if (a == "--export-dir" && mode == ServerMode::Export) export_dir = next();
@@ -2455,6 +2461,10 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         adv.svo_http_port = sup_svo_router ? sup_svo_router->http_port() : 0;
         adv.svo_https_port = sup_svo_router ? sup_svo_router->https_port() : 0;
         adv.sfdm_http_port = sup_svo_router ? sup_svo_router->sfdm_http_port() : 0;
+        adv.nat_port = nat_socket.is_open()
+                           ? nat_socket.port()
+                           : (s.nat_port > 0 ? static_cast<std::uint16_t>(s.nat_port)
+                                             : (s.nat_port != -1 ? adv.original_port : 0));
 
         std::vector<std::string> worker_args;
         if (!cl.config_path.empty()) { worker_args.push_back("--config"); worker_args.push_back(cl.config_path); }
@@ -2490,6 +2500,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             self_exe, std::filesystem::current_path(), std::move(worker_args), adv, log, unix_now);
         log("modular worker supervisor active (front-door TCP :" + std::to_string(adv.port) +
             (adv.original_port ? (", MAS :" + std::to_string(adv.original_port)) : "") +
+            (adv.nat_port ? (", NAT UDP :" + std::to_string(adv.nat_port)) : "") +
             (adv.sfco_port && adv.sfco_port != adv.original_port ? (", PSP MLS :" + std::to_string(adv.sfco_port)) : "") +
             (adv.uya_dme_port ? (", UYA DME :" + std::to_string(adv.uya_dme_port)) : "") +
             (adv.sfco_dme_port ? (", PSP DME :" + std::to_string(adv.sfco_dme_port)) : "") +
@@ -2519,6 +2530,10 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 cfg.advertised_sfco_port = cl.advertised_ports->sfco_port;
                 cfg.advertised_sfco_dme_port = cl.advertised_ports->sfco_dme_port;
                 cfg.advertised_uya_dme_port = cl.advertised_ports->uya_dme_port;
+                cfg.advertised_nat_port = cl.advertised_ports->nat_port;
+            }
+            if (cl.advertised_nat_port_override >= 0) {
+                cfg.advertised_nat_port = static_cast<std::uint16_t>(cl.advertised_nat_port_override);
             }
         }
         cfg.port = s.role == "web" ? s.cfg.port : (sup_port_router ? sup_port_router->port() : tcp.port());
@@ -2618,17 +2633,25 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             }
             std::string svo_err;
             if (sfco_svo->start(&svo_err)) {
-                cfg.sfco_start_port = sfco_svo->http_port();
-                cfg.sfdm_start_port = sfco_svo->sfdm_http_port();
-                cfg.sfco_https_port = sfco_svo->https_port();
+                const std::uint16_t bound_http = sfco_svo->http_port();
+                if (is_worker && cl.advertised_ports) {
+                    cfg.sfco_start_port = cl.advertised_ports->svo_http_port;
+                    cfg.sfdm_start_port = cl.advertised_ports->sfdm_http_port;
+                    cfg.sfco_https_port = cl.advertised_ports->svo_https_port;
+                } else {
+                    cfg.sfco_start_port = bound_http;
+                    cfg.sfdm_start_port = sfco_svo->sfdm_http_port();
+                    cfg.sfco_https_port = sfco_svo->https_port();
+                }
                 log("Combat Ops SVO: HTTP " + (is_worker ? std::string("127.0.0.1") : first_bind) + ":" +
-                    std::to_string(cfg.sfco_start_port) +
-                    (cfg.sfdm_start_port && cfg.sfdm_start_port != cfg.sfco_start_port
+                    std::to_string(bound_http) +
+                    (!is_worker && cfg.sfdm_start_port && cfg.sfdm_start_port != cfg.sfco_start_port
                          ? (" + Dark Mirror SVO :" + std::to_string(cfg.sfdm_start_port))
                          : "") +
-                    (cfg.sfco_https_port
+                    (!is_worker && cfg.sfco_https_port
                          ? (" + SSL 3.0 HTTPS :" + std::to_string(cfg.sfco_https_port))
-                         : (is_worker ? " (behind supervisor)" : " (SVO_STATE fallback mode)")));
+                         : (is_worker ? (" (behind supervisor :" + std::to_string(cfg.sfco_start_port) + ")")
+                                      : " (SVO_STATE fallback mode)")));
             } else {
                 sfco_svo.reset();
                 cfg.sfco_start_port = 0;

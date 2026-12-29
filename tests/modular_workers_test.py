@@ -298,13 +298,16 @@ def main(binary_str):
                 assert len(set(pids0.values())) == 5, f"workers do not have 5 distinct OS PIDs: {pids0}"
                 assert proc.pid not in pids0.values(), "a worker reported the supervisor's PID"
 
-                # Discover ephemeral MAS & PSP MLS ports from supervisor log.
+                # Discover ephemeral MAS, NAT UDP, & PSP MLS ports from supervisor log.
                 log_txt = (data_dir / "omega_server.log").read_text(encoding="utf-8", errors="replace")
                 mas_m = re.search(r"MAS :(\d+)", log_txt)
+                nat_m = re.search(r"NAT UDP :(\d+)", log_txt)
                 mls_m = re.search(r"PSP MLS :(\d+)", log_txt)
-                assert mas_m and mls_m, f"missing MAS/MLS ports in log:\n{log_txt}"
+                assert mas_m and nat_m and mls_m, f"missing MAS/NAT/MLS ports in log:\n{log_txt}"
                 mas_port = int(mas_m.group(1))
+                nat_port = int(nat_m.group(1))
                 mls_port = int(mls_m.group(1))
+                assert nat_port > 0, f"expected supervisor NAT UDP port > 0, got {nat_port}"
 
                 # 2. Connect an encrypted retail PS2 Omega Strain (10411) player AND create a live match!
                 sfos_mas = socket.create_connection(("127.0.0.1", mas_port), timeout=5)
@@ -343,6 +346,14 @@ def main(binary_str):
                     lg_resp = w_mas.expect(0x0A, b"\x01\x08")
                     assert struct.unpack_from("<i", lg_resp, 0x18)[0] == 0
                     sfos_acct_id = struct.unpack_from("<i", lg_resp, 0x1C)[0]
+                    # Verify AccountLoginResponse (8) advertises public MAS port + kNetAddressTypeNatService (3) with nat_port!
+                    assert struct.unpack_from("<i", lg_resp, 0x40)[0] == mas_port, (
+                        f"AccountLoginResponse MLS port mismatch: {struct.unpack_from('<i', lg_resp, 0x40)[0]} != {mas_port}"
+                    )
+                    assert struct.unpack_from("<i", lg_resp, 0x44)[0] == 3, "AccountLoginResponse missing kNetAddressTypeNatService (3)"
+                    assert struct.unpack_from("<i", lg_resp, 0x58)[0] == nat_port, (
+                        f"AccountLoginResponse nat_port mismatch: {struct.unpack_from('<i', lg_resp, 0x58)[0]} != {nat_port}"
+                    )
 
                     # Move to MLS on the same public port and host an active MGCL match!
                     sfos_mls = socket.create_connection(("127.0.0.1", mas_port), timeout=5)
@@ -364,6 +375,21 @@ def main(binary_str):
                         struct.pack_into("<iii", msb, 0x18, 1, 10411, 2)
                         w_mg0.send(0x0B, b"\x03\x03" + bytes(msb))
                         msb_r = w_mg0.expect(0x0A, b"\x03\x04")
+                        # Verify MgclSessionBeginResponse (772) advertises kNetAddressTypeNatService (3) + nat_port!
+                        assert struct.unpack_from("<i", msb_r, 0x1C)[0] == 3, (
+                            f"MgclSessionBeginResponse missing kNetAddressTypeNatService (3): {struct.unpack_from('<i', msb_r, 0x1C)[0]}"
+                        )
+                        assert struct.unpack_from("<i", msb_r, 0x30)[0] == nat_port, (
+                            f"MgclSessionBeginResponse nat_port mismatch: {struct.unpack_from('<i', msb_r, 0x30)[0]} != {nat_port}"
+                        )
+                        # Verify supervisor's UDP NAT echo socket actually answers MGCL NAT probe on nat_port!
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as nat_probe:
+                            nat_probe.settimeout(2.0)
+                            nat_probe.sendto(b"\x00\x00\xe4\x00", ("127.0.0.1", nat_port))
+                            nat_ans, _ = nat_probe.recvfrom(64)
+                            assert len(nat_ans) == 6 and nat_ans[:4] == b"\x7f\x00\x00\x01", (
+                                f"unexpected NAT echo reply: {nat_ans!r}"
+                            )
                         mgcl_key = msb_r[0x90:0xA1].split(b"\0", 1)[0]
 
                         mauth = bytearray(0x4C)
@@ -415,6 +441,34 @@ def main(binary_str):
                     svo_body = svo_r.read().decode("ascii", errors="replace")
                     hc.close()
                     assert svo_r.status == 200 and "DARK MIRROR //" in svo_body, f"unexpected sfdm SVO: {svo_r.status}"
+
+                    # 3a. Verify sfls (21514) UniversePage advertises supervisor svo_port + /SFLS_SVML/ (not worker loopback port!).
+                    with socket.create_connection(("127.0.0.1", mas_port), timeout=5) as sfls_muis:
+                        hello_body = struct.pack("<HHHHHI", 1, 113, 1, 1, 0, 0)
+                        sfls_muis.sendall(bytes([0x24]) + struct.pack("<H", len(hello_body)) + hello_body)
+                        sh = sfls_muis.recv(16)
+                        assert len(sh) >= 7 and sh[0] == 0x25, f"expected ServerHello 0x25, got {sh!r}"
+                        c72 = bytearray(72)
+                        struct.pack_into("<ii", c72, 0, 1, 21514)
+                        sfls_muis.sendall(bytes([0x00, 72, 0]) + bytes(c72) + bytes([0x21, 2, 0, 0, 0]))
+                        ureq = bytearray(0x24)
+                        ureq[0:5] = b"lsuni"
+                        struct.pack_into("<i", ureq, 0x18, 0x37C)
+                        uapp = b"\x01\xc8" + bytes(ureq)
+                        sfls_muis.sendall(bytes([0x0B]) + struct.pack("<H", len(uapp)) + uapp)
+                        sfls_muis.settimeout(1.0)
+                        rx_u = bytearray()
+                        dl_u = time.time() + 5.0
+                        expected_svo_url = f"http://127.0.0.1:{svo_port}/SFLS_SVML/".encode("ascii")
+                        while expected_svo_url not in rx_u and time.time() < dl_u:
+                            try:
+                                chunk = sfls_muis.recv(4096)
+                            except TimeoutError:
+                                break
+                            if not chunk:
+                                break
+                            rx_u.extend(chunk)
+                        assert expected_svo_url in rx_u, f"sfls UniversePage missing {expected_svo_url!r}: got {bytes(rx_u)!r}"
 
                     # 3b. When built with OPENMEDIUS_UMBRELLANET=1, verify Outbreak File 1 & File 2 worker isolation!
                     if mods0.get("reobf1", {}).get("worker_supervised"):

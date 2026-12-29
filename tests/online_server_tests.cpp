@@ -7431,9 +7431,10 @@ void test_logans_shadow_online() {
         put_i32(u_req, 0x18, 0x37c);
         srv.on_frame(301, muis_rt.feed(rt_message(0x0b, wrap_med(mid::sfco::Universe, u_req))).medius.at(0));
         require(inbox[301].size() == 2 && inbox[301][0].type == mid::sfco::UniversePage &&
+                    get_str(inbox[301][0].body, 0x16, 64) == "http://10.1.1.146:10070/SFLS_SVML/" &&
                     inbox[301][1].type == mid::sfco::UniverseResponse &&
                     get_i32(inbox[301][1].body, 0x121) == 10071,
-                "SFLS UniversePage + UniverseResponse advertise sfco_port 10071");
+                "SFLS UniversePage + UniverseResponse advertise /SFLS_SVML/ and sfco_port 10071");
         srv.on_disconnect(301);
     }
 
@@ -10153,6 +10154,26 @@ void test_dark_mirror_online() {
         send_mls1(mid::SendClanMessage, scm);
         require(get_i32(inbox[711].back().body, 0x18) == 0, "SFDM SendClanMessage succeeds");
 
+        auto gmc1 = original_request(msize::GetMyClans, "gmc1", sk1);
+        put_i32(gmc1, 0x28, 1);
+        put_i32(gmc1, 0x2c, 20);
+        inbox[711].clear();
+        send_mls1(mid::GetMyClans, gmc1);
+        require(inbox[711].size() == 1 && inbox[711][0].type == mid::GetMyClansResponse &&
+                    get_i32(inbox[711][0].body, 0x18) == 0 &&
+                    static_cast<std::uint32_t>(get_i32(inbox[711][0].body, 0x1c)) == dm_cell_id &&
+                    inbox[711][0].body[0x16c] == 1,
+                "GetMyClans page 1 (Start=1, PageSize=20) returns the player's Cell");
+
+        auto gmc2 = original_request(msize::GetMyClans, "gmc2", sk1);
+        put_i32(gmc2, 0x28, 2);
+        put_i32(gmc2, 0x2c, 20);
+        inbox[711].clear();
+        send_mls1(mid::GetMyClans, gmc2);
+        require(inbox[711].size() == 1 && inbox[711][0].type == mid::GetMyClansResponse &&
+                    get_i32(inbox[711][0].body, 0x18) == 1 && inbox[711][0].body[0x16c] == 1,
+                "GetMyClans page 2 (Start=2, PageSize=20) returns MediusNoResult (1) so cGetMyClansJob finishes");
+
         auto gmm = original_request(0x34, "gmm", sk1);
         put_i32(gmm, 0x28, static_cast<std::int32_t>(dm_cell_id));
         put_i32(gmm, 0x2c, 1);
@@ -10165,6 +10186,12 @@ void test_dark_mirror_online() {
                     get_str(inbox[711][0].body, 0x20, 200) == "Dark Mirror Cell MOTD" &&
                     inbox[711][0].body[0xe8] == 1,
                 "SFDM GetMyClanMessages returns Medius 2.11 1:109 (0xECB) instead of 3.02 4:0x77");
+
+        put_i32(gmm, 0x2c, 2);
+        inbox[711].clear();
+        send_mls1(mid::GetMyClanMessages, gmm);
+        require(inbox[711].size() == 1 && get_i32(inbox[711][0].body, 0x18) == 1 && inbox[711][0].body[0xe8] == 1,
+                "GetMyClanMessages page 2 (Start=2) returns MediusNoResult (1)");
 
         auto gam = original_request(0x30, "gam", sk1);
         put_i32(gam, 0x28, 1);
@@ -10202,12 +10229,46 @@ void test_dark_mirror_online() {
                 "LianXing sees Shanty Town TDM via GameList_ExtraInfo0");
 
         inbox[713].clear();
-        send_mls2(mid::GameList, original_request(msize::GameList, "gl41", sk2));
-        require(inbox[713].size() == 1 && inbox[713][0].type == mid::GameListResponse &&
+        auto gl41 = original_request(msize::GameList, "gl41", sk2);
+        put_i32(gl41, 0x28, 1);
+        put_i32(gl41, 0x2c, 20);
+        send_mls2(mid::GameList, gl41);
+        require(inbox[713].size() == 2 &&
+                    inbox[713][0].type == mid::GameListResponse &&
+                    get_i32(inbox[713][0].body, 0x18) == 0 &&
                     static_cast<std::uint32_t>(get_i32(inbox[713][0].body, 0x1c)) == dm_world &&
                     get_str(inbox[713][0].body, 0x20, 64) == "Shanty Town TDM" &&
-                    get_i32(inbox[713][0].body, 0x64) == 4,
-                "LianXing also sees Shanty Town TDM via classic Medius GameList (1:41 -> 1:42)");
+                    get_i32(inbox[713][0].body, 0x64) == 4 &&
+                    get_i32(inbox[713][0].body, 0x68) == 1 &&
+                    inbox[713][0].body[0x6c] == 0 &&
+                    inbox[713][1].type == mid::GameListResponse &&
+                    get_i32(inbox[713][1].body, 0x18) == 0 &&
+                    get_i32(inbox[713][1].body, 0x68) == 0 &&
+                    inbox[713][1].body[0x6c] == 1,
+                "SFDM GameList (1:41 -> 1:42) emits EndOfList=0 game row + trailing PlayerCount=0 EndOfList=1 sentinel");
+
+        inbox[713].clear();
+        put_i32(gl41, 0x28, 2);
+        send_mls2(mid::GameList, gl41);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::GameListResponse &&
+                    get_i32(inbox[713][0].body, 0x18) == 1 && inbox[713][0].body[0x6c] == 1,
+                "SFDM GameList page 2 (Start=2) returns MediusNoResult (1)");
+
+        auto gi = original_request(msize::GameInfo, "gi", sk2);
+        put_i32(gi, 0x28, static_cast<std::int32_t>(dm_world));
+        inbox[713].clear();
+        send_mls2(mid::GameInfo, gi);
+        send_mls2(mid::sfco::GameInfo, gi);
+        require(inbox[713].size() == 2 &&
+                    inbox[713][0].type == mid::GameInfoResponse &&
+                    inbox[713][0].body.size() == msize::GameInfoResponse &&
+                    get_i32(inbox[713][0].body, 0x18) == 0 &&
+                    get_str(inbox[713][0].body, 0x134, 64) == "Shanty Town TDM" &&
+                    inbox[713][1].type == mid::sfco::GameInfoResponse &&
+                    inbox[713][1].body.size() == 0x1a0 &&
+                    get_i32(inbox[713][1].body, 0x18) == 0 &&
+                    get_str(inbox[713][1].body, 0x134, 64) == "Shanty Town TDM",
+                "SFDM handles both class-1 GameInfo (51->52) and class-4 GameInfo (1077->1078)");
 
         auto jg1 = original_request(msize::JoinGame, "jg1", sk1);
         put_i32(jg1, 0x28, static_cast<std::int32_t>(dm_world));
@@ -10287,28 +10348,103 @@ void test_dark_mirror_online() {
             return c106;
         };
         require(dme_c1.queue(encrypted_message(0x15, make_dme_c15(sk1), 3, dme_rc1), 65536) &&
-                    dme_c1.queue(rt_message(0x97, {}), 65536) &&
-                    dme_c2.queue(encrypted_message(0x15, make_dme_c15(sk2), 3, dme_rc2), 65536) &&
-                    dme_c2.queue(rt_message(0x97, {}), 65536),
-                "SFDM DME encrypted ClientConnectTcpAuxUdp + Ready queued");
-        while ((rx1.size() < 65 || rx2.size() < 65) && std::chrono::steady_clock::now() < dl) {
+                    dme_c2.queue(encrypted_message(0x15, make_dme_c15(sk2), 3, dme_rc2), 65536),
+                "SFDM DME encrypted ClientConnectTcpAuxUdp queued");
+        while ((rx1.size() < 56 || rx2.size() < 56) && std::chrono::steady_clock::now() < dl) {
             dme.poll(1);
             dme_c1.poll(rx1);
             dme_c2.poll(rx2);
         }
+        const auto pre_ready_1 = open_messages(rx1, dme_rc1);
+        const auto pre_ready_2 = open_messages(rx2, dme_rc2);
+        require(pre_ready_1.size() == 2 && pre_ready_1[0].type == 0x07 && pre_ready_1[0].data.size() == 24 &&
+                    pre_ready_1[1].type == 0x18 && pre_ready_1[1].data.size() == 18 &&
+                    pre_ready_2.size() == 2 && pre_ready_2[0].type == 0x07 && pre_ready_2[0].data.size() == 24 &&
+                    pre_ready_2[1].type == 0x18 && pre_ready_2[1].data.size() == 18,
+                "SFDM DME TCP handshake emits 24B ServerConnectAcceptTcp (0x07) + 18B ServerInfoAuxUdp (0x18)");
+        const std::uint16_t dm_pid1 =
+            static_cast<std::uint16_t>(pre_ready_1[0].data[0] | (static_cast<std::uint16_t>(pre_ready_1[0].data[1]) << 8));
+        const std::uint16_t dm_srv_udp1 =
+            static_cast<std::uint16_t>(pre_ready_1[1].data[16] | (static_cast<std::uint16_t>(pre_ready_1[1].data[17]) << 8));
+        const std::uint16_t dm_srv_udp2 =
+            static_cast<std::uint16_t>(pre_ready_2[1].data[16] | (static_cast<std::uint16_t>(pre_ready_2[1].data[17]) << 8));
         rx1.clear();
         rx2.clear();
 
-        // Relay an encrypted broadcast game packet from GabeLogan (dme_c1) to LianXing (dme_c2):
+        // Bind both players' Aux UDP sockets (0x16 -> 26B 0x19) and complete DME ready (0x97 -> 2B 0x1a + 86B 0x08):
+        UdpSocket dm_u1, dm_u2;
+        std::string uerr;
+        require(dm_u1.open(0x7f000001u, 0, &uerr) && dm_u2.open(0x7f000001u, 0, &uerr), "SFDM Aux UDP sockets open");
+        auto make_dme_c16 = [&](std::uint16_t pid) {
+            std::vector<std::uint8_t> c16(32, 0);
+            put_i32(c16, 0, static_cast<std::int32_t>(dm_world));
+            put_i32(c16, 4, 20214);
+            c16[26] = static_cast<std::uint8_t>(pid & 0xffu);
+            c16[27] = static_cast<std::uint8_t>((pid >> 8) & 0xffu);
+            return c16;
+        };
+        const std::uint16_t dm_pid2 =
+            static_cast<std::uint16_t>(pre_ready_2[0].data[0] | (static_cast<std::uint16_t>(pre_ready_2[0].data[1]) << 8));
+        dm_u1.send_to(0x7f000001u, dm_srv_udp1, encrypted_message(0x16, make_dme_c16(dm_pid1), 3, dme_rc1));
+        dm_u2.send_to(0x7f000001u, dm_srv_udp2, encrypted_message(0x16, make_dme_c16(dm_pid2), 3, dme_rc2));
+        std::optional<UdpSocket::Datagram> u19_1, u19_2;
+        while ((!u19_1 || !u19_2) && std::chrono::steady_clock::now() < dl) {
+            dme.poll(1);
+            if (!u19_1) u19_1 = dm_u1.receive();
+            if (!u19_2) u19_2 = dm_u2.receive();
+        }
+        require(u19_1.has_value() && u19_2.has_value(), "SFDM Aux UDP 0x19 accept received");
+        const auto m19_1 = open_messages(u19_1->bytes, dme_rc1);
+        require(m19_1.size() == 1 && m19_1[0].type == 0x19 && m19_1[0].data.size() == 26,
+                "SFDM Aux UDP ServerConnectAcceptAuxUdp (0x19) is 26 bytes");
+
+        require(dme_c1.queue(rt_message(0x97, {}), 65536) && dme_c2.queue(rt_message(0x97, {}), 65536),
+                "SFDM DME ClientConnectReadyAuxUdp queued");
+        while ((rx1.size() < 98 || rx2.size() < 98) && std::chrono::steady_clock::now() < dl) {
+            dme.poll(1);
+            dme_c1.poll(rx1);
+            dme_c2.poll(rx2);
+        }
+        const auto post_ready_1 = open_messages(rx1, dme_rc1);
+        const auto post_ready_2 = open_messages(rx2, dme_rc2);
+        require(post_ready_1.size() == 2 && post_ready_1[0].type == 0x1a && post_ready_1[0].data.size() == 2 &&
+                    post_ready_1[1].type == 0x08 && post_ready_1[1].data.size() == 86 &&
+                    post_ready_2.size() == 2 && post_ready_2[0].type == 0x1a && post_ready_2[0].data.size() == 2 &&
+                    post_ready_2[1].type == 0x08 && post_ready_2[1].data.size() == 86,
+                "SFDM DME ready emits 2B ServerConnectComplete (0x1a) + 86B ServerConnectNotify (0x08) to both peers");
+        rx1.clear();
+        rx2.clear();
+
+        // Relay an encrypted broadcast game packet over TCP AND an Aux UDP packet between GabeLogan and LianXing:
         const std::vector<std::uint8_t> game_pkt = {0x53, 0x46, 0x44, 0x4d, 0x01, 0x02};
-        require(dme_c1.queue(encrypted_message(0x02, game_pkt, 3, dme_rc1), 65536), "queue SFDM DME broadcast");
+        require(dme_c1.queue(encrypted_message(0x02, game_pkt, 3, dme_rc1), 65536), "queue SFDM DME TCP broadcast");
         while (rx2.size() < 15 && std::chrono::steady_clock::now() < dl) {
             dme.poll(1);
             dme_c1.poll(rx1);
             dme_c2.poll(rx2);
         }
         require(rx2.size() >= 15 && rx2.back() != 0xFF && (rx2[0] & 0x7f) == 0x03,
-                "SfcoDmeServer relays Dark Mirror match broadcast to peer over RT 2.11");
+                "SfcoDmeServer relays Dark Mirror match broadcast to peer over RT 2.11 TCP");
+
+        dm_u1.send_to(0x7f000001u, dm_srv_udp1, encrypted_message(0x02, game_pkt, 3, dme_rc1));
+        std::optional<UdpSocket::Datagram> u_relayed;
+        while (!u_relayed && std::chrono::steady_clock::now() < dl) {
+            dme.poll(1);
+            u_relayed = dm_u2.receive();
+        }
+        require(u_relayed.has_value() && u_relayed->bytes.size() == 3 + 4 + 2 + game_pkt.size() &&
+                    u_relayed->bytes[0] == 0x83,
+                "SfcoDmeServer relays Dark Mirror Aux UDP broadcast to peer");
+        const std::uint32_t uh = u_relayed->bytes[3] | (static_cast<std::uint32_t>(u_relayed->bytes[4]) << 8) |
+                                 (static_cast<std::uint32_t>(u_relayed->bytes[5]) << 16) |
+                                 (static_cast<std::uint32_t>(u_relayed->bytes[6]) << 24);
+        const std::uint16_t sender_pid =
+            static_cast<std::uint16_t>(u_relayed->bytes[7] | (static_cast<std::uint16_t>(u_relayed->bytes[8]) << 8));
+        std::vector<std::uint8_t> dec_app(u_relayed->bytes.begin() + 9, u_relayed->bytes.end());
+        rtcrypto::rc_decrypt(dme_rc2, uh, dec_app);
+        require(sender_pid == dm_pid1 && rtcrypto::rt_hash(dec_app, rtcrypto::kCtxClientSession) == uh &&
+                    dec_app == game_pkt,
+                "SFDM Aux UDP relayed 0x83 packet decrypts cleanly with plain sender_pid header");
     }
 
     // 4. Dark Mirror SVO (/SFO2PSP_SVML/*) + dedicated secondary HTTP port listener + 7-bit ASCII Community/Leaderboards:

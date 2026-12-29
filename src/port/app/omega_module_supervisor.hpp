@@ -148,11 +148,13 @@ struct AdvertisedPorts {
     std::uint16_t svo_http_port = 0;
     std::uint16_t svo_https_port = 0;
     std::uint16_t sfdm_http_port = 0;
+    std::uint16_t nat_port = 0;
 
     std::string encode() const {
         std::ostringstream o;
         o << port << ',' << original_port << ',' << sfco_port << ',' << sfco_dme_port << ','
-          << uya_dme_port << ',' << svo_http_port << ',' << svo_https_port << ',' << sfdm_http_port;
+          << uya_dme_port << ',' << svo_http_port << ',' << svo_https_port << ',' << sfdm_http_port << ','
+          << nat_port;
         return o.str();
     }
 
@@ -170,8 +172,9 @@ struct AdvertisedPorts {
             if (comma == std::string_view::npos) break;
             pos = comma + 1;
         }
-        if (vals.size() != 8) return std::nullopt;
-        return AdvertisedPorts{vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7]};
+        if (vals.size() != 8 && vals.size() != 9) return std::nullopt;
+        return AdvertisedPorts{vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7],
+                               vals.size() >= 9 ? vals[8] : static_cast<std::uint16_t>(0)};
     }
 };
 
@@ -2054,6 +2057,10 @@ private:
         args.push_back(w.module_id);
         args.push_back("--worker-index");
         args.push_back(std::to_string(w.dynamic_idx));
+        args.push_back("--nat-port");
+        args.push_back("off");
+        args.push_back("--advertised-nat-port");
+        args.push_back(std::to_string(adv_ports_.nat_port));
         args.push_back("--advertised-ports");
         args.push_back(adv_ports_.encode());
 

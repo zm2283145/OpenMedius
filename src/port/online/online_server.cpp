@@ -94,6 +94,10 @@ std::uint16_t sfco_listen_port(const ServerConfig& cfg) {
     return cfg.sfco_port ? cfg.sfco_port : (cfg.advertised_original_port ? cfg.advertised_original_port : cfg.original_port);
 }
 
+std::uint16_t nat_service_port(const ServerConfig& cfg) {
+    return cfg.advertised_nat_port != 0 ? cfg.advertised_nat_port : cfg.nat_port;
+}
+
 // NetConnectionInfo as the login (+0x28) and join (+0x20) responses carry it: Type, two 24-byte addresses
 // {AddressType, Address[16], Port} (the login callback copies the second one, 0x00467d18), WorldID, ServerKey[64],
 // SessionKey[17], AccessKey[17].
@@ -2051,12 +2055,26 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         r[end] = 1;
         send(c.id, type, r);
     };
+    const auto paged_bounds = [](std::int32_t req_start, std::int32_t req_page,
+                                 std::size_t total) -> std::pair<std::size_t, std::size_t> {
+        const std::size_t page_sz =
+            req_page > 0 ? static_cast<std::size_t>(req_page) : std::max<std::size_t>(1, total);
+        const std::size_t page_num = req_start <= 1 ? 0u : static_cast<std::size_t>(req_start - 1);
+        const std::size_t start_idx = page_num * page_sz;
+        if (start_idx >= total) return {total, total};
+        return {start_idx, std::min<std::size_t>(total, start_idx + page_sz)};
+    };
     switch (frame.type) {
     case mid::sfco::Universe: {
         if (b.size() != 0x24) break;
         // Even web-disabled tests expect the page message before the universe.
-        const std::string url = config_.sfco_start_port
-            ? "http://" + config_.public_ip + ":" + std::to_string(config_.sfco_start_port) + "/SPYWARSGPS_SVML/"
+        const char* svo_root = (c.game_id == "sfls")   ? "/SFLS_SVML/"
+                             : (c.game_id == "sfdm")   ? "/SFO2PSP_SVML/"
+                                                       : "/SPYWARSGPS_SVML/";
+        const std::uint16_t svo_port =
+            (c.game_id == "sfdm" && config_.sfdm_start_port) ? config_.sfdm_start_port : config_.sfco_start_port;
+        const std::string url = svo_port
+            ? "http://" + config_.public_ip + ":" + std::to_string(svo_port) + svo_root
             : "";
         if (url.size() >= 127) {
             log("Combat Ops: start URL too long");
@@ -2174,7 +2192,8 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             log("hw probe: conn " + std::to_string(c.id) + " (" + c.name + ") detected passively as " + passive_os);
         }
         const std::uint16_t sfco_port = sfco_listen_port(config_);
-        const std::uint16_t mls_port = sfco_port ? sfco_port : config_.port;
+        const std::uint16_t mls_port = sfco_port ? sfco_port : lobby_port(config_, c.kind);
+        const std::uint16_t nat_port = nat_service_port(config_);
         put_i32(r, 0x15, status::Success);
         put_i32(r, 0x19, 0);
         put_i32(r, 0x1d + kStatusOffset, status::Success);
@@ -2183,10 +2202,10 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         put_i32(r, 0x1d + 0x24, 0);
         put_connect_info(r, 0x1d + 0x28, config_.public_ip, mls_port, 1, c.session_key, to_hex(random_bytes(8)));
         std::copy(c.sfco_rsa_public_key.begin(), c.sfco_rsa_public_key.end(), r.begin() + 0x1d + 0x60);
-        if (config_.nat_port) {
+        if (nat_port) {
             put_i32(r, 0x1d + 0x44, kNetAddressTypeNatService);
             put_str(r, 0x1d + 0x48, 16, config_.public_ip);
-            put_i32(r, 0x1d + 0x58, config_.nat_port);
+            put_i32(r, 0x1d + 0x58, nat_port);
         }
         send(c.id, mid::sfco::TicketLoginResponse, r);
         log("login: " + c.name + " (id " + std::to_string(c.account_id) + ", Combat Ops) on conn " + std::to_string(c.id));
@@ -2681,11 +2700,16 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             send(c.id, mid::sfco::GamesResponse, r);
         } else on_game_list_extra_info(c, b);
         return;
-    case mid::sfco::GameInfo:
+    case mid::GameInfo:
+    case mid::sfco::GameInfo: {
+        const bool ext_info = (frame.type == mid::sfco::GameInfo);
         if (b.size() != msize::GameInfo) break;
-        if (!valid_key() || !channel_of(c)) return deny(mid::sfco::GameInfoResponse, 0x1a0);
-        on_game_info(c, b);
+        if (!valid_key() || !channel_of(c))
+            return deny(ext_info ? mid::sfco::GameInfoResponse : mid::GameInfoResponse,
+                        ext_info ? 0x1a0 : msize::GameInfoResponse);
+        on_game_info(c, b, ext_info);
         return;
+    }
     case mid::JoinGameRequest: {
         if (b.size() != msize::JoinGame) break;
         const auto* module = find_game_module(c.game_id);
@@ -3108,11 +3132,12 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             const auto* clan = social_.clan(inv.clan);
             if (clan && (clan->game_id.empty() || clan->game_id == c.game_id)) list.push_back(inv);
         }
-        if (list.empty()) {
+        const auto [start_idx, end_idx] = paged_bounds(get_i32(b, 0x28), get_i32(b, 0x2c), list.size());
+        if (start_idx >= end_idx) {
             empty_list(mid::CheckMyClanInvitationsResponse, 0x118, 0x114);
             return;
         }
-        for (std::size_t i = 0; i < list.size(); ++i) {
+        for (std::size_t i = start_idx; i < end_idx; ++i) {
             auto r = response(b, 0x118);
             const auto* clan = social_.clan(list[i].clan);
             put_i32(r, kStatusOffset, status::Success);
@@ -3124,7 +3149,7 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
                 put_i32(r, 0xf0, static_cast<std::int32_t>(clan->leader));
                 if (const Account* leader = accounts_.find(clan->leader)) put_str(r, 0xf4, 32, leader->name);
             }
-            r[0x114] = (i + 1 == list.size()) ? 1 : 0;
+            r[0x114] = (i + 1 == end_idx) ? 1 : 0;
             send(c.id, mid::CheckMyClanInvitationsResponse, r);
         }
         return;
@@ -3164,11 +3189,12 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         if (b.size() != 0x30) break;
         if (!valid_key() || !c.account_id) return deny(mid::GetClanInvitationsSentResponse, 0x114);
         const auto list = social_.clan_invitations_sent(c.account_id);
-        if (list.empty()) {
+        const auto [start_idx, end_idx] = paged_bounds(get_i32(b, 0x28), get_i32(b, 0x2c), list.size());
+        if (start_idx >= end_idx) {
             empty_list(mid::GetClanInvitationsSentResponse, 0x114, 0x110);
             return;
         }
-        for (std::size_t i = 0; i < list.size(); ++i) {
+        for (std::size_t i = start_idx; i < end_idx; ++i) {
             auto r = response(b, 0x114);
             put_i32(r, 0x18, status::Success);
             put_i32(r, 0x1c, static_cast<std::int32_t>(list[i].account));
@@ -3176,7 +3202,7 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             put_str(r, 0x40, 200, list[i].message);
             put_i32(r, 0x108, 0);
             put_i32(r, 0x10c, static_cast<std::int32_t>(list[i].id));
-            r[0x110] = (i + 1 == list.size()) ? 1 : 0;
+            r[0x110] = (i + 1 == end_idx) ? 1 : 0;
             send(c.id, mid::GetClanInvitationsSentResponse, r);
         }
         return;
@@ -3186,7 +3212,8 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         if (!valid_key() || !c.account_id) return deny(mid::GetMyClansResponse, msize::GetMyClansResponse);
         const auto* clan = social_.clan_for(c.account_id);
         if (clan && !clan->game_id.empty() && clan->game_id != c.game_id) clan = nullptr;
-        if (!clan) {
+        const auto [start_idx, end_idx] = paged_bounds(get_i32(b, 0x28), get_i32(b, 0x2c), clan ? 1u : 0u);
+        if (!clan || start_idx >= end_idx) {
             empty_list(mid::GetMyClansResponse, msize::GetMyClansResponse, 0x16c);
             return;
         }
@@ -3283,14 +3310,11 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             empty_list(resp_type, resp_sz, eol_off, st_off);
             return;
         }
-        const std::size_t start_idx = static_cast<std::size_t>(std::max<std::int32_t>(0, get_i32(b, 0x2c) - 1));
-        const std::int32_t req_page = get_i32(b, 0x30);
-        const std::size_t page_sz = req_page > 0 ? static_cast<std::size_t>(req_page) : clan->notes.size();
-        if (start_idx >= clan->notes.size()) {
+        const auto [start_idx, end_idx] = paged_bounds(get_i32(b, 0x2c), get_i32(b, 0x30), clan->notes.size());
+        if (start_idx >= end_idx) {
             empty_list(resp_type, resp_sz, eol_off, st_off);
             return;
         }
-        const std::size_t end_idx = std::min<std::size_t>(clan->notes.size(), start_idx + page_sz);
         for (std::size_t i = start_idx; i < end_idx; ++i) {
             auto r = response(b, resp_sz);
             put_i32(r, st_off, status::Success);
@@ -3322,14 +3346,11 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             empty_list(mid::GetAllClanMessagesResponse, msize::GetAllClanMessagesResponse, 0xec);
             return;
         }
-        const std::size_t start_idx = static_cast<std::size_t>(std::max<std::int32_t>(0, get_i32(b, 0x28) - 1));
-        const std::int32_t req_page = get_i32(b, 0x2c);
-        const std::size_t page_sz = req_page > 0 ? static_cast<std::size_t>(req_page) : clan->notes.size();
-        if (start_idx >= clan->notes.size()) {
+        const auto [start_idx, end_idx] = paged_bounds(get_i32(b, 0x28), get_i32(b, 0x2c), clan->notes.size());
+        if (start_idx >= end_idx) {
             empty_list(mid::GetAllClanMessagesResponse, msize::GetAllClanMessagesResponse, 0xec);
             return;
         }
-        const std::size_t end_idx = std::min<std::size_t>(clan->notes.size(), start_idx + page_sz);
         for (std::size_t i = start_idx; i < end_idx; ++i) {
             auto r = response(b, msize::GetAllClanMessagesResponse);
             put_i32(r, kStatusOffset, status::Success);
@@ -5098,7 +5119,9 @@ void OmegaServer::apply_sfos_region_fixes(Conn& c, bool force_hooks) {
 
 std::uint16_t OmegaServer::sfos_region_worker_port(std::int32_t location_id) const {
     const auto it = config_.sfos_region_ports.find(location_id);
-    if (it != config_.sfos_region_ports.end() && it->second != 0 && it->second != config_.original_port)
+    const std::uint16_t self_orig =
+        config_.advertised_original_port ? config_.advertised_original_port : config_.original_port;
+    if (it != config_.sfos_region_ports.end() && it->second != 0 && it->second != self_orig)
         return it->second;
     return 0;
 }
@@ -5106,7 +5129,8 @@ std::uint16_t OmegaServer::sfos_region_worker_port(std::int32_t location_id) con
 std::uint16_t OmegaServer::sfos_region_worker_port(std::int32_t location_id, ClientKind kind) const {
     if (kind == ClientKind::Original) return sfos_region_worker_port(location_id);
     const auto it = config_.sfos_region_port_ports.find(location_id);
-    const std::uint16_t self_port = config_.port_public ? config_.port_public : config_.port;
+    const std::uint16_t self_port =
+        config_.advertised_port ? config_.advertised_port : (config_.port_public ? config_.port_public : config_.port);
     if (it != config_.sfos_region_port_ports.end() && it->second != 0 && it->second != self_port)
         return it->second;
     return 0;
@@ -5771,10 +5795,11 @@ void OmegaServer::on_join_channel(Conn& c, std::span<const std::uint8_t> req) {
             std::copy(c.sfco_rsa_public_key.begin(), c.sfco_rsa_public_key.end(), r.begin() + 0x54);
         }
         if (c.game_id == "rcuya") {
-            if (config_.nat_port) {
+            const std::uint16_t nat_port = nat_service_port(config_);
+            if (nat_port) {
                 put_i32(r, 0x38, kNetAddressTypeNatService);
                 put_str(r, 0x3c, 16, config_.public_ip);
-                put_i32(r, 0x4c, config_.nat_port);
+                put_i32(r, 0x4c, nat_port);
             }
             std::copy(config_.uya_rsa_public_key.begin(), config_.uya_rsa_public_key.end(), r.begin() + 0x54);
         }
@@ -5855,17 +5880,18 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
         c.mgcl_key = key;
         auto r = response(b, msize::MgclSessionBeginResponse);
         r[0x15] = 0;
+        const std::uint16_t nat_port = nat_service_port(config_);
         put_connect_info(r, 0x18, config_.public_ip, port, 0, key, to_hex(random_bytes(8)));
-        if (config_.nat_port) {
+        if (nat_port) {
             put_i32(r, 0x1c, kNetAddressTypeNatService);
             put_str(r, 0x20, 16, config_.public_ip);
-            put_i32(r, 0x30, config_.nat_port);
+            put_i32(r, 0x30, nat_port);
         }
         send(c.id, mid::MgclSessionBeginResponse, r);
         log("mgcl: conn " + std::to_string(c.id) + " session begin (location " + std::to_string(s.location) +
             ", application " + std::to_string(s.app_id) + ", server type " + std::to_string(get_i32(b, 0x20)) + "); " +
-            (config_.nat_port ? "NAT service " + config_.public_ip + ":" + std::to_string(config_.nat_port) + " (UDP)"
-                              : "no NAT service (nat_port 0): the host's ServerAuthentication will not come"));
+            (nat_port ? "NAT service " + config_.public_ip + ":" + std::to_string(nat_port) + " (UDP)"
+                      : "no NAT service (nat_port 0): the host's ServerAuthentication will not come"));
         return;
     }
     case mid::MgclAuthenticationRequest: {
@@ -6394,10 +6420,11 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
     // a type-1 address MediusJoinGame returned -2 before any JoinGame was sent: SFOLobby_SetError(1) ->
     // GuiMenuScreen_JoinGame 0x0033e5b0's default text 0x68, "Could not connect to game (a)" (PCSX2 run, 2026-11-01).
     // So does a port that runs the original flow. The older port client reads this address as the server's own.
-    if (c.retail_flow() && config_.nat_port) {
+    const std::uint16_t login_nat_port = nat_service_port(config_);
+    if (c.retail_flow() && login_nat_port) {
         put_i32(r, 0x44, kNetAddressTypeNatService);
         put_str(r, 0x48, 16, config_.public_ip);
-        put_i32(r, 0x58, config_.nat_port);
+        put_i32(r, 0x58, login_nat_port);
     }
     send(c.id, mid::AccountLoginResponse, r);
     const std::string login_label =
@@ -7029,10 +7056,11 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
                              to_hex(random_bytes(8)));
             put_i32(r, 0x20, 3);  // NetConnectionTypeClientServerTCPAuxUDP
             put_i32(r, 0x24, kNetAddressTypeExternal);
-            if (config_.nat_port) {
+            const std::uint16_t nat_port = nat_service_port(config_);
+            if (nat_port) {
                 put_i32(r, 0x3c, kNetAddressTypeNatService);
                 put_str(r, 0x40, 16, config_.public_ip);
-                put_i32(r, 0x50, config_.nat_port);
+                put_i32(r, 0x50, nat_port);
             }
             std::copy(c.sfco_rsa_public_key.begin(), c.sfco_rsa_public_key.end(), r.begin() + 0x58);
         } else {
@@ -7141,10 +7169,11 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
         put_connect_info(r, 0x20, config_.public_ip, dme_port, g.world_id, c.session_key, c.session_key);
         put_i32(r, 0x20, 3);  // NetConnectionTypeClientServerTCPAuxUDP
         put_i32(r, 0x24, kNetAddressTypeExternal);
-        if (config_.nat_port) {
+        const std::uint16_t nat_port = nat_service_port(config_);
+        if (nat_port) {
             put_i32(r, 0x3c, kNetAddressTypeNatService);
             put_str(r, 0x40, 16, config_.public_ip);
-            put_i32(r, 0x50, config_.nat_port);
+            put_i32(r, 0x50, nat_port);
         }
         std::copy(config_.uya_rsa_public_key.begin(), config_.uya_rsa_public_key.end(), r.begin() + 0x58);
         send(c.id, mid::JoinGameResponse, r);
@@ -7241,8 +7270,17 @@ void OmegaServer::on_game_list(Conn& c, std::span<const std::uint8_t> req) {
         default: return true;
         }
     };
+    std::size_t skip = 0;
+    std::size_t limit = games_.size() + 1;
+    if (psp_syphon && req.size() >= msize::GameList) {
+        const std::int32_t req_start = get_i32(req, 0x28);
+        const std::int32_t req_page = get_i32(req, 0x2c);
+        limit = req_page > 0 ? static_cast<std::size_t>(req_page) : 50u;
+        if (req_start > 1) skip = static_cast<std::size_t>(req_start - 1) * limit;
+    }
     std::vector<const ServerGame*> open;
     for (const auto& [id, g] : games_) {
+        if (open.size() == limit) break;
         if (g.world_status == kWorldClosed || g.players.empty()) continue;
         if (psp_syphon) {
             if (game_id_for_app(g.app_id) != c.game_id) continue;
@@ -7259,6 +7297,10 @@ void OmegaServer::on_game_list(Conn& c, std::span<const std::uint8_t> req) {
                 ok = match_filter(g, c.sfco_game_filter);
             }
             if (!ok) continue;
+            if (skip) {
+                --skip;
+                continue;
+            }
             open.push_back(&g);
         } else if (!games::is_psp_syphon(g.app_id) && (!has_region || g.location_id == req_location)) {
             open.push_back(&g);
@@ -7271,6 +7313,7 @@ void OmegaServer::on_game_list(Conn& c, std::span<const std::uint8_t> req) {
         send(c.id, mid::GameListResponse, r);
         return;
     }
+    const bool sfdm_trailing_eol = (c.game_id == "sfdm");
     for (std::size_t i = 0; i < open.size(); ++i) {
         const ServerGame& g = *open[i];
         auto r = response(req, msize::GameListResponse);
@@ -7281,15 +7324,24 @@ void OmegaServer::on_game_list(Conn& c, std::span<const std::uint8_t> req) {
         put_i32(r, 0x60, g.world_status);
         put_i32(r, 0x64, psp_syphon ? (g.game_host_type ? g.game_host_type : 4) : kGameHostPeerToPeer);
         put_i32(r, 0x68, static_cast<std::int32_t>(g.players.size()));
-        r[0x6c] = i + 1 == open.size() ? 1 : 0;  // EndOfList (lb +0x6c)
+        r[0x6c] = (!sfdm_trailing_eol && i + 1 == open.size()) ? 1 : 0;  // EndOfList (lb +0x6c)
+        send(c.id, mid::GameListResponse, r);
+    }
+    if (sfdm_trailing_eol) {
+        // Dark Mirror swSessionMLS::onGetGameList (0x00492dfc..0x00492fa0) dispatches nLobbyEvent::GetGameList on
+        // EndOfList != 0 before inserting the current packet into its map, and skips insertion when PlayerCount <= 0.
+        auto r = response(req, msize::GameListResponse);
+        put_i32(r, kStatusOffset, status::Success);
+        r[0x6c] = 1;
         send(c.id, mid::GameListResponse, r);
     }
 }
 
-void OmegaServer::on_game_info(Conn& c, std::span<const std::uint8_t> req) {
+void OmegaServer::on_game_info(Conn& c, std::span<const std::uint8_t> req, bool ext_game_info) {
     const auto world = static_cast<std::uint32_t>(get_i32(req, 0x28));
     const bool psp_syphon = games::is_psp_syphon_game(c.game_id);
-    auto r = response(req, psp_syphon ? 0x1a0 : msize::GameInfoResponse);
+    const bool use_ext = psp_syphon && ext_game_info;
+    auto r = response(req, use_ext ? 0x1a0 : msize::GameInfoResponse);
     auto it = games_.find(world);
     if (it == games_.end() ||
         (psp_syphon ? (game_id_for_app(it->second.app_id) != c.game_id) : games::is_psp_syphon(it->second.app_id))) {
@@ -7306,7 +7358,7 @@ void OmegaServer::on_game_info(Conn& c, std::span<const std::uint8_t> req) {
         for (std::size_t i = 0; i < g.game_stats.size() && i < 0x100; ++i) r[0x34 + i] = g.game_stats[i];
         std::memcpy(r.data() + 0x134, g.game_name.data(), std::min<std::size_t>(64, g.game_name.size()));
         put_i32(r, 0x174, g.rules_set);
-        const std::size_t count = psp_syphon ? 8 : 3;
+        const std::size_t count = use_ext ? 8 : 3;
         for (std::size_t i = 0; i < count; ++i) put_i32(r, 0x178 + i * 4, g.generic_fields[i]);
         put_i32(r, 0x178 + count * 4, g.world_status);
         put_i32(r, 0x17c + count * 4, g.game_host_type ? g.game_host_type : 3);
@@ -7337,7 +7389,7 @@ void OmegaServer::on_game_info(Conn& c, std::span<const std::uint8_t> req) {
         put_i32(r, 0x184, g.world_status);                                // +0x184: the world status
         put_i32(r, 0x188, kGameHostPeerToPeer);
     }
-    send(c.id, psp_syphon ? mid::sfco::GameInfoResponse : mid::GameInfoResponse, r);
+    send(c.id, use_ext ? mid::sfco::GameInfoResponse : mid::GameInfoResponse, r);
 }
 
 // 0046cef8 / 00447c70 read ChatFwdMessage as +18 the sender's id, +1c its name [32], +3c the type (1 private) and

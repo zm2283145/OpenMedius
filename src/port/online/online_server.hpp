@@ -80,6 +80,7 @@ struct ServerConfig {
     std::uint16_t advertised_sfco_port = 0;
     std::uint16_t advertised_sfco_dme_port = 0;
     std::uint16_t advertised_uya_dme_port = 0;
+    std::uint16_t advertised_nat_port = 0;
     std::uint32_t world_id_base = 1;
     std::uint32_t world_id_max = 0;
     std::uint32_t channel_id_base = 1;
@@ -1095,7 +1096,7 @@ private:
     // PORT-ONLY (132md4): true when config_.mod_policy refuses this create / join; the refusal is already answered.
     bool refused_by_mod_policy(Conn& c, std::span<const std::uint8_t> req, bool create);
     void on_game_list(Conn& c, std::span<const std::uint8_t> req);
-    void on_game_info(Conn& c, std::span<const std::uint8_t> req);
+    void on_game_info(Conn& c, std::span<const std::uint8_t> req, bool ext_game_info = false);
     void on_chat(Conn& c, std::span<const std::uint8_t> req);
     void on_text_filter(Conn& c, std::span<const std::uint8_t> req);
     void on_player_list(Conn& c, std::span<const std::uint8_t> req);
