@@ -8313,10 +8313,10 @@ void test_psp_cells_buddies_and_ignore() {
     srv.on_frame(401, Frame{mid::sfco::BuddyGetPermission, bperm});
     require(inbox[401].back().type == mid::sfco::BuddyGetPermissionResponse &&
                 inbox[401].back().body.size() == 0x40 &&
-                static_cast<std::uint32_t>(get_i32(inbox[401].back().body, 0x18)) == co_other_id &&
-                get_i32(inbox[401].back().body, 0x1c) == 0 &&
+                get_i32(inbox[401].back().body, 0x18) == 0 &&
+                static_cast<std::uint32_t>(get_i32(inbox[401].back().body, 0x1c)) == co_other_id &&
                 get_str(inbox[401].back().body, 0x20, 32) == "CoOutsider",
-            "BuddyGetPermission (4:0x63 -> 4:0x64) writes AccountID@+0x18, StatusCode@+0x1c, AccountName@+0x20");
+            "BuddyGetPermission (4:0x63 -> 4:0x64) writes StatusCode=0@+0x18, AccountID@+0x1c, AccountName@+0x20");
     require(!inbox[403].empty() && inbox[403].back().type == mid::AddToBuddyListFwdConfirmation &&
                 inbox[403].back().body.size() == 0x40 &&
                 static_cast<std::uint32_t>(get_i32(inbox[403].back().body, 0x18)) == co_us_id &&
@@ -8324,10 +8324,11 @@ void test_psp_cells_buddies_and_ignore() {
                 get_i32(inbox[403].back().body, 0x3c) == 1,
             "BuddyGetPermission pushes unsolicited 4:0x06 AddToBuddyListFwdConfirmation to online invitee");
 
-    // Duplicate BuddyGetPermission returns -958 DataAlreadyExists at +0x1c:
+    // Duplicate BuddyGetPermission returns -958 DataAlreadyExists at +0x18:
     srv.on_frame(401, Frame{mid::sfco::BuddyGetPermission, bperm});
-    require(get_i32(inbox[401].back().body, 0x1c) == status::DataAlreadyExists,
-            "Duplicate BuddyGetPermission returns -958 DataAlreadyExists at +0x1c");
+    require(get_i32(inbox[401].back().body, 0x18) == status::DataAlreadyExists &&
+                static_cast<std::uint32_t>(get_i32(inbox[401].back().body, 0x1c)) == co_other_id,
+            "Duplicate BuddyGetPermission returns -958 DataAlreadyExists at +0x18");
 
     // CoOutsider polls GetBuddyInvitations (4:0x08 -> 4:0x09) and accepts via 4:0x07:
     srv.on_frame(403, Frame{mid::GetBuddyInvitations, original_request(0x15, "gbi", "")});
@@ -9185,10 +9186,10 @@ void test_psp_live_hardware_bugfixes() {
     put_i32(bp, 0x2c, 1);
     srv.on_frame(701, Frame{mid::sfco::BuddyGetPermission, bp});
     require(inbox[701].back().type == mid::sfco::BuddyGetPermissionResponse &&
-                static_cast<std::uint32_t>(get_i32(inbox[701].back().body, 0x18)) == legacy_id &&
-                get_i32(inbox[701].back().body, 0x1c) == status::Success &&
+                get_i32(inbox[701].back().body, 0x18) == status::Success &&
+                static_cast<std::uint32_t>(get_i32(inbox[701].back().body, 0x1c)) == legacy_id &&
                 get_str(inbox[701].back().body, 0x20, 32) == "zm1231",
-            "BuddyGetPermission succeeds for legacy 'all'-scoped account with StatusCode=0 at +0x1c");
+            "BuddyGetPermission succeeds for legacy 'all'-scoped account with StatusCode=0 at +0x18 and AccountID at +0x1c");
     require(!inbox[702].empty() && inbox[702].back().type == mid::AddToBuddyListFwdConfirmation,
             "Online legacy account receives live 4:0x06 AddToBuddyListFwdConfirmation");
 
@@ -9277,6 +9278,418 @@ void test_psp_live_hardware_bugfixes() {
     std::filesystem::remove(ls_mpath);
 }
 
+void test_psp_dme_match_launch_and_buddy_status() {
+    using namespace sec_test;
+    const auto key_srv = rtcrypto::parse_rsa_key(kServerKeyText);
+    const auto key_p0 = rtcrypto::parse_rsa_key(kClientKeyText);
+    const auto key_p1 = rtcrypto::parse_rsa_key(kServerKeyText);
+
+    auto make_synth_der_cert = [](const rtcrypto::Block& n_le, std::string_view label) {
+        std::vector<std::uint8_t> inner;
+        inner.insert(inner.end(), label.begin(), label.end());
+        inner.push_back(0x02);
+        inner.push_back(0x41);
+        inner.push_back(0x00);
+        for (std::size_t i = 0; i < rtcrypto::kBlock; ++i) inner.push_back(n_le[rtcrypto::kBlock - 1 - i]);
+        inner.insert(inner.end(), {0x02, 0x03, 0x00, 0x00, 0x11});
+        while (inner.size() < 260) inner.push_back(0x05);
+        std::vector<std::uint8_t> tbs = {0x30, 0x82, static_cast<std::uint8_t>(inner.size() >> 8),
+                                         static_cast<std::uint8_t>(inner.size() & 0xff)};
+        tbs.insert(tbs.end(), inner.begin(), inner.end());
+        std::vector<std::uint8_t> outer = {0x30, 0x82, static_cast<std::uint8_t>(tbs.size() >> 8),
+                                           static_cast<std::uint8_t>(tbs.size() & 0xff)};
+        outer.insert(outer.end(), tbs.begin(), tbs.end());
+        return outer;
+    };
+    const auto cert_sfls = make_synth_der_cert(key_srv.n, "Logan Shadow SCEA PSP 21514");
+
+    // 1. Verify non-JIP WorldReport(ws = kWorldClosed = 3) preserves active PSP match world while hiding it from
+    //    lobby browsers and blocking late joiners, then closes cleanly on EndGameReport.
+    {
+        AccountStore store;
+        ServerConfig cfg;
+        cfg.public_ip = "40.117.248.140";
+        cfg.sfco_port = 10071;
+        cfg.sfco_dme_port = 10074;
+        std::uint64_t now = 1713400000;
+        std::map<std::uint32_t, std::vector<Frame>> inbox;
+        OmegaServer srv(
+            store, cfg,
+            [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
+                FrameReader fr;
+                fr.feed(bytes);
+                while (auto f = fr.next()) inbox[c].push_back(std::move(*f));
+            },
+            [](std::uint32_t) {}, nullptr, [&] { return now; });
+
+        std::uint32_t ch_id = 0;
+        auto connect_ls = [&](std::uint32_t cid, std::uint32_t ip, const char* user) {
+            srv.on_connect(cid, ip, ClientKind::Original);
+            require(srv.accept_original_client(cid, 21514, "RT 1.13"), "accept SFLS player");
+            srv.on_frame(cid, Frame{mid::sfco::SessionBegin, original_request(0x28, "sb", "")});
+            const std::string sk = get_str(inbox[cid].back().body, 0x1c, 17);
+            auto reg = original_request(0x6c, "rg", sk);
+            put_i32(reg, 0x28, 0);
+            put_str(reg, 0x2c, 32, user);
+            put_str(reg, 0x4c, 32, "pw");
+            srv.on_frame(cid, Frame{mid::AccountRegistration, reg});
+            srv.on_frame(cid, Frame{mid::GetPolicy, request::policy(sk, false)});
+            srv.on_frame(cid, Frame{mid::AccountLogin, request::login(sk, user, "pw")});
+            if (ch_id == 0) {
+                auto cl = original_request(0x1a, "cl", "");
+                put_i32(cl, 0x16, 0x000a0001);
+                srv.on_frame(cid, Frame{mid::ChannelListExtraInfo, cl});
+                ch_id = static_cast<std::uint32_t>(get_i32(inbox[cid].back().body, 0x1c));
+            }
+            auto jc = original_request(0x4c, "jc", sk);
+            put_i32(jc, 0x28, static_cast<std::int32_t>(ch_id));
+            srv.on_frame(cid, Frame{mid::JoinChannel, jc});
+            return sk;
+        };
+
+        const std::string host_sk = connect_ls(801, 0x0a010101u, "HostVita");
+        const std::string join_sk = connect_ls(802, 0x0a010102u, "JoinPsp");
+        const std::string late_sk = connect_ls(803, 0x0a010103u, "LatePsp");
+
+        std::vector<std::uint8_t> cg(0xe8, 0);
+        put_str(cg, 0x00, 21, "cg");
+        put_str(cg, 0x15, 17, host_sk);
+        put_i32(cg, 0x28, 21514);
+        put_i32(cg, 0x2c, 2);
+        put_i32(cg, 0x30, 8);
+        put_i32(cg, 0x34, 1);
+        put_str(cg, 0x38, 64, "NonJipMatch");
+        put_i32(cg, 0xc4, (3 << 22) | 1);
+        put_i32(cg, 0xe0, 4);
+        srv.on_frame(801, Frame{mid::sfco::CreateGame, cg});
+        const auto world_id = static_cast<std::uint32_t>(get_i32(inbox[801].back().body, 0x1c));
+        require(world_id > 0 && srv.games().contains(world_id), "SFLS room created");
+
+        auto jg = request::join_game(join_sk, world_id, "");
+        put_i32(jg, 0x50, 4);
+        srv.on_frame(802, Frame{mid::JoinGameRequest, jg});
+        require(get_i32(inbox[802].back().body, 0x18) == status::Success &&
+                    srv.games().at(world_id).players.size() == 2,
+                "JoinPsp joins staging room");
+
+        // Host launches non-JIP match -> sends Medius 1072 (4:0x30 WorldReport) with ws = kWorldClosed (3)!
+        std::vector<std::uint8_t> wr(0x180, 0);
+        put_i32(wr, 0x00, static_cast<std::int32_t>(world_id));
+        put_str(wr, 0x08, 64, "NonJipMatch");
+        put_i32(wr, 0x17c, 3);  // kWorldClosed
+        srv.on_frame(801, Frame{mid::sfco::WorldReport, wr});
+
+        require(srv.games().contains(world_id) &&
+                    srv.games().at(world_id).world_status == 3 &&
+                    srv.games().at(world_id).in_progress &&
+                    srv.games().at(world_id).players.size() == 2,
+                "WorldReport(ws=3) keeps active PSP match world and both players alive");
+
+        // Lobby browser (GamesResponse 4:0x38) hides closed non-JIP match and JoinGame rejects late joiner:
+        auto gl = original_request(0x1a, "gl", "");
+        gl[0x16] = 1;
+        gl[0x18] = 50;
+        srv.on_frame(803, Frame{mid::sfco::Games, gl});
+        require(get_i32(inbox[803].back().body, 0x18) != status::Success,
+                "Closed non-JIP match is hidden from lobby GamesResponse");
+
+        auto late_jg = request::join_game(late_sk, world_id, "");
+        put_i32(late_jg, 0x50, 4);
+        srv.on_frame(803, Frame{mid::JoinGameRequest, late_jg});
+        require(get_i32(inbox[803].back().body, 0x18) == status::RequestDenied,
+                "JoinGame rejects late joiner while match world_status == kWorldClosed");
+
+        // Returning to staging (ws = 1) re-opens the room, and EndGameReport closes it cleanly:
+        put_i32(wr, 0x17c, 1);
+        srv.on_frame(801, Frame{mid::sfco::WorldReport, wr});
+        require(srv.games().at(world_id).world_status == 1 && !srv.games().at(world_id).in_progress,
+                "WorldReport(ws=1) returns room to staging and clears in_progress");
+
+        std::vector<std::uint8_t> egr(0x7c, 0);
+        put_str(egr, 0x00, 17, host_sk);
+        put_i32(egr, 0x14, static_cast<std::int32_t>(world_id));
+        srv.on_frame(801, Frame{mid::EndGameReport, egr});
+        require(!srv.games().contains(world_id), "Host EndGameReport closes PSP world");
+    }
+
+    // 2. Full 2-player SCE-RT 3.02 DME simulation:
+    //    - Bidirectional ServerConnectNotify (0x08) after ServerConnectComplete (0x1a)
+    //    - Peer key exchange (0x9B RSA + session-encrypted)
+    //    - Encrypted QoS AppBroadcast (0xB2, skip=1), QoS AppSingle (0xB3, skip=3 [u8 qos][u16 dst_pid]),
+    //      QoS AppList (0xB4, skip=1+hdr), and encrypted MultiApp (0xBB) on BOTH TCP and Aux UDP!
+    {
+        SfcoDmeServer dme("127.0.0.1", 0x7f000001u, 0, 0, {std::make_shared<rtcrypto::RsaKey>(key_srv)});
+        std::string err;
+        require(dme.start(&err), "Start SfcoDmeServer for 2-player QoS + MultiApp test");
+        std::atomic<bool> stop_dme{false};
+        std::thread dme_thread([&] {
+            while (!stop_dme) dme.poll(1);
+        });
+        struct JoinGuard {
+            std::atomic<bool>& stop;
+            std::thread& t;
+            ~JoinGuard() {
+                stop = true;
+                if (t.joinable()) t.join();
+            }
+        } guard{stop_dme, dme_thread};
+
+        auto make_cert_hello = [](std::span<const std::uint8_t> der) {
+            ExtWriter w;
+            w.u16(1).u16(113).u16(1).u16(1).u16(static_cast<std::uint16_t>(der.size()));
+            for (std::uint8_t b : der) w.u8(b);
+            w.u32(0);
+            return rt_message(0x24, w.bytes());
+        };
+
+        // Exact SCE-RT 3.02 client frame sealer (0x52b0ec..0x52b31c): leaves `plain_skip` header bytes unencrypted
+        // immediately after the 4-byte rt_hash and encrypts only `payload.subspan(plain_skip)` under `rc_key`.
+        auto seal_client_rt_skip = [](std::uint8_t base_type, std::span<const std::uint8_t> payload,
+                                      std::size_t plain_skip, const rtcrypto::Block& rc_key) {
+            std::vector<std::uint8_t> body(payload.begin(), payload.end());
+            std::span<std::uint8_t> sub(body.data() + plain_skip, body.size() - plain_skip);
+            const std::uint32_t h = rtcrypto::rt_hash(sub, rtcrypto::kCtxClientSession);
+            if (!sub.empty()) rtcrypto::rc_encrypt(rc_key, h, sub);
+            std::vector<std::uint8_t> wire(3 + 4 + body.size());
+            wire[0] = static_cast<std::uint8_t>(base_type | rtmsg::kEncrypted);
+            wire[1] = static_cast<std::uint8_t>(body.size() & 0xffu);
+            wire[2] = static_cast<std::uint8_t>((body.size() >> 8) & 0xffu);
+            wire[3] = static_cast<std::uint8_t>(h);
+            wire[4] = static_cast<std::uint8_t>(h >> 8);
+            wire[5] = static_cast<std::uint8_t>(h >> 16);
+            wire[6] = static_cast<std::uint8_t>(h >> 24);
+            std::copy(body.begin(), body.end(), wire.begin() + 7);
+            return wire;
+        };
+
+        auto decrypt_server_app_single = [](std::span<const std::uint8_t> wire, const rtcrypto::Block& target_rc,
+                                            std::uint16_t* sender_pid_out) {
+            require(wire.size() >= 9 && wire[0] == 0x83, "Server relays app frame as 0x83");
+            const std::uint16_t len = static_cast<std::uint16_t>(wire[1] | (static_cast<std::uint16_t>(wire[2]) << 8));
+            require(wire.size() == static_cast<std::size_t>(3 + 4 + len) && len >= 2, "0x83 length matches");
+            const std::uint32_t h = wire[3] | (static_cast<std::uint32_t>(wire[4]) << 8) |
+                                    (static_cast<std::uint32_t>(wire[5]) << 16) |
+                                    (static_cast<std::uint32_t>(wire[6]) << 24);
+            *sender_pid_out = static_cast<std::uint16_t>(wire[7] | (static_cast<std::uint16_t>(wire[8]) << 8));
+            std::vector<std::uint8_t> app(wire.begin() + 9, wire.end());
+            if (!app.empty()) rtcrypto::rc_decrypt(target_rc, h, app);
+            require(rtcrypto::rt_hash(app, rtcrypto::kCtxClientSession) == h, "0x83 rt_hash verifies cleanly");
+            return app;
+        };
+
+        struct DmeClientSim {
+            TcpRawClient tcp;
+            UdpSocket udp;
+            rtcrypto::Block rc{};
+            std::uint16_t pid = 0;
+            std::uint16_t srv_udp = 0;
+            std::vector<std::uint8_t> rx_buf;
+
+            void send_tcp(std::span<const std::uint8_t> bytes) {
+                require(tcp.queue(bytes, 65536), "DME sim queue TCP");
+                tcp.poll(rx_buf);
+            }
+
+            void pump_bytes(std::size_t min_bytes, DmeClientSim* peer = nullptr) {
+                const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (rx_buf.size() < min_bytes && std::chrono::steady_clock::now() < dl) {
+                    if (peer) peer->tcp.poll(peer->rx_buf);
+                    tcp.poll(rx_buf);
+                    if (rx_buf.size() < min_bytes) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+
+            std::vector<std::uint8_t> pop_one_frame(DmeClientSim* peer = nullptr) {
+                pump_bytes(3, peer);
+                require(rx_buf.size() >= 3, "TCP frame header available");
+                const std::uint8_t t = rx_buf[0];
+                const std::uint16_t l = static_cast<std::uint16_t>(rx_buf[1] | (static_cast<std::uint16_t>(rx_buf[2]) << 8));
+                const std::size_t total = 3 + l + (((t & rtmsg::kEncrypted) && l != 0) ? 4u : 0u);
+                pump_bytes(total, peer);
+                require(rx_buf.size() >= total, "TCP full frame available");
+                std::vector<std::uint8_t> out(rx_buf.begin(), rx_buf.begin() + static_cast<std::ptrdiff_t>(total));
+                rx_buf.erase(rx_buf.begin(), rx_buf.begin() + static_cast<std::ptrdiff_t>(total));
+                return out;
+            }
+        };
+
+        auto connect_sim = [&](DmeClientSim& cli, const rtcrypto::RsaKey& client_rsa, const char* skey) {
+            require(cli.tcp.start_loopback(dme.tcp_port()), "DME sim TCP start");
+            require(cli.udp.open(0x7f000001u, 0, &err), "DME sim UDP open");
+            require(cli.tcp.queue(make_cert_hello(cert_sfls), 65536), "DME sim hello");
+            const auto sh = cli.pop_one_frame();
+            require(sh == std::vector<std::uint8_t>{0x25, 4, 0, 113, 0, 1, 0}, "DME sim ServerHello");
+
+            rtcrypto::Block dummy{};
+            dummy.fill(0x33);
+            require(cli.tcp.queue(
+                        encrypted_message(0x12, {client_rsa.n.begin(), client_rsa.n.end()}, 7, dummy, &key_srv.n),
+                        65536),
+                    "DME sim 0x12");
+            const auto k93 = cli.pop_one_frame();
+            require(k93.size() == 71 && k93[0] == 0x93, "DME sim 0x93");
+            std::vector<std::uint8_t> dec(k93.begin() + 7, k93.end());
+            rtcrypto::rsa_decrypt(client_rsa, dec);
+            std::copy_n(dec.begin(), 64, cli.rc.begin());
+
+            std::vector<std::uint8_t> c15(106, 0);
+            put_i32(c15, 0, 42);
+            put_i32(c15, 4, 21514);
+            put_str(c15, 72, 17, skey);
+            require(cli.tcp.queue(encrypted_message(0x15, c15, 3, cli.rc), 65536), "DME sim 0x15");
+            const auto f07 = open_messages(cli.pop_one_frame(), cli.rc);
+            const auto f18 = open_messages(cli.pop_one_frame(), cli.rc);
+            require(f07.size() == 1 && f07[0].type == 0x07 && f18.size() == 1 && f18[0].type == 0x18,
+                    "DME sim 0x07 + 0x18");
+            cli.pid = static_cast<std::uint16_t>(f07[0].data[0] | (f07[0].data[1] << 8));
+            cli.srv_udp = static_cast<std::uint16_t>(f18[0].data[16] | (f18[0].data[17] << 8));
+
+            std::vector<std::uint8_t> c16(32, 0);
+            put_i32(c16, 0, 42);
+            put_i32(c16, 4, 21514);
+            cli.udp.send_to(0x7f000001u, cli.srv_udp, encrypted_message(0x16, c16, 3, cli.rc));
+            std::optional<UdpSocket::Datagram> u19;
+            const auto udl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!u19 && std::chrono::steady_clock::now() < udl) {
+                u19 = cli.udp.receive();
+                if (!u19) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            require(u19.has_value(), "DME sim 0x19 Aux UDP accept");
+            require(cli.tcp.queue(rt_message(0x97, {}), 65536), "DME sim 0x97 ready");
+            const auto f1a = open_messages(cli.pop_one_frame(), cli.rc);
+            require(f1a.size() == 1 && f1a[0].type == 0x1a && f1a[0].data.size() == 2, "DME sim 0x1a complete");
+        };
+
+        DmeClientSim p0, p1;
+        connect_sim(p0, key_p0, "sk_host_0");
+        connect_sim(p1, key_p1, "sk_join_1");
+        require(p0.pid == 0 && p1.pid == 1, "Players assigned PIDs 0 and 1");
+
+        // Verify BOTH p0 AND p1 received 86-byte ServerConnectNotify (0x08) with each other's PID + 64B RSA key!
+        const auto p0_n08 = open_messages(p0.pop_one_frame(), p0.rc);
+        const auto p1_n08 = open_messages(p1.pop_one_frame(), p1.rc);
+        rtcrypto::Block p0_got_key{}, p1_got_key{};
+        require(p0_n08.size() == 1 && p0_n08[0].type == 0x08 && p0_n08[0].data.size() == 86 &&
+                    p0_n08[0].data[0] == 1 && p0_n08[0].data[1] == 0,
+                "Player 0 receives 0x08 ServerConnectNotify about Player 1");
+        require(p1_n08.size() == 1 && p1_n08[0].type == 0x08 && p1_n08[0].data.size() == 86 &&
+                    p1_n08[0].data[0] == 0 && p1_n08[0].data[1] == 0,
+                "Player 1 receives 0x08 ServerConnectNotify about already-connected Player 0 right after 0x1a");
+        std::copy_n(p0_n08[0].data.begin() + 22, 64, p0_got_key.begin());
+        std::copy_n(p1_n08[0].data.begin() + 22, 64, p1_got_key.begin());
+        require(p0_got_key == key_p1.n && p1_got_key == key_p0.n,
+                "Bidirectional 0x08 ServerConnectNotify delivers exact 64B peer RSA public keys");
+
+        // Verify 0x9B (RSA kCtxRsa=7 peer key exchange) from p0 -> p1 rewrites dst_pid=1 -> sender_pid=0 and RSA-decrypts:
+        {
+            rtcrypto::Block peer_secret{};
+            for (std::size_t i = 0; i < 64; ++i) peer_secret[i] = static_cast<std::uint8_t>(i + 1);
+            peer_secret[63] = 0x01;
+            rtcrypto::Block enc_blk = peer_secret;
+            const std::uint32_t h_rsa = rtcrypto::rt_hash(enc_blk, rtcrypto::kCtxRsa);
+            rtcrypto::rsa_encrypt17(p0_got_key, enc_blk);
+            std::vector<std::uint8_t> pkt9b(3 + 4 + 2 + 64, 0);
+            pkt9b[0] = 0x9b;
+            pkt9b[1] = 66;
+            pkt9b[3] = static_cast<std::uint8_t>(h_rsa);
+            pkt9b[4] = static_cast<std::uint8_t>(h_rsa >> 8);
+            pkt9b[5] = static_cast<std::uint8_t>(h_rsa >> 16);
+            pkt9b[6] = static_cast<std::uint8_t>(h_rsa >> 24);
+            pkt9b[7] = 1;  // dst_pid = 1
+            std::copy(enc_blk.begin(), enc_blk.end(), pkt9b.begin() + 9);
+            p0.send_tcp(pkt9b);
+
+            const auto rx9b = p1.pop_one_frame(&p0);
+            require(rx9b.size() == 73 && rx9b[0] == 0x9b && rx9b[7] == 0 && rx9b[8] == 0,
+                    "p1 receives 0x9B with plain sender_pid=0");
+            std::vector<std::uint8_t> dec_peer(rx9b.begin() + 9, rx9b.end());
+            rtcrypto::rsa_decrypt(key_p1, dec_peer);
+            require(std::equal(peer_secret.begin(), peer_secret.end(), dec_peer.begin()),
+                    "p1 RSA-decrypts p0's 64B peer key cleanly");
+        }
+
+        // Verify TCP encrypted QoS AppBroadcast (0xB2, skip=1), QoS AppSingle (0xB3, skip=3), QoS AppList (0xB4, skip=3),
+        // and encrypted MultiApp (0xBB) containing plain sub-frames:
+        {
+            const std::vector<std::uint8_t> bcast_qos_body = {0x05, 0x50, 0xAA, 0xBB};  // qos=0x05 + app={0x50,0xAA,0xBB}
+            p0.send_tcp(seal_client_rt_skip(0x32, bcast_qos_body, 1, p0.rc));
+            std::uint16_t spid = 99;
+            require(decrypt_server_app_single(p1.pop_one_frame(&p0), p1.rc, &spid) ==
+                        std::vector<std::uint8_t>({0x50, 0xAA, 0xBB}) &&
+                        spid == 0,
+                    "TCP 0xB2 (AppBroadcastQos, skip=1) strips QoS byte and decrypts cleanly on peer");
+
+            const std::vector<std::uint8_t> single_qos_body = {0x07, 0x00, 0x00, 0x51, 0xCC, 0xDD};  // qos=7, dst=0
+            p1.send_tcp(seal_client_rt_skip(0x33, single_qos_body, 3, p1.rc));
+            require(decrypt_server_app_single(p0.pop_one_frame(&p1), p0.rc, &spid) ==
+                        std::vector<std::uint8_t>({0x51, 0xCC, 0xDD}) &&
+                        spid == 1,
+                    "TCP 0xB3 (AppSingleQos, skip=3 [u8 qos][u16 dst]) routes to target 0 and decrypts cleanly");
+
+            // QoS AppList (0xB4): [u8 qos=3][u8 mask_len=1][u8 mask=0x02 (bit 1 -> p1)][app={0x52, 0xEE}]
+            const std::vector<std::uint8_t> list_qos_body = {0x03, 0x01, 0x02, 0x52, 0xEE};
+            p0.send_tcp(seal_client_rt_skip(0x34, list_qos_body, 3, p0.rc));
+            require(decrypt_server_app_single(p1.pop_one_frame(&p0), p1.rc, &spid) ==
+                        std::vector<std::uint8_t>({0x52, 0xEE}) &&
+                        spid == 0,
+                    "TCP 0xB4 (AppListQos) parses RT 3.02 bitmask and delivers clean app payload to p1");
+
+            // TCP MultiApp (0xBB): aggregates plain 0x33 + plain 0x02 inside one session-encrypted 0xBB!
+            std::vector<std::uint8_t> multi_inner;
+            const auto sub1 = rt_message(0x33, std::vector<std::uint8_t>{0x01, 0x01, 0x00, 0x61, 0x62});
+            const auto sub2 = rt_message(0x02, std::vector<std::uint8_t>{0x63, 0x64, 0x65});
+            multi_inner.insert(multi_inner.end(), sub1.begin(), sub1.end());
+            multi_inner.insert(multi_inner.end(), sub2.begin(), sub2.end());
+            p0.send_tcp(seal_client_rt_skip(0x3b, multi_inner, 0, p0.rc));
+            require(decrypt_server_app_single(p1.pop_one_frame(&p0), p1.rc, &spid) ==
+                        std::vector<std::uint8_t>({0x61, 0x62}) &&
+                        spid == 0,
+                    "TCP 0xBB MultiApp sub-frame 1 (0x33) delivered");
+            require(decrypt_server_app_single(p1.pop_one_frame(&p0), p1.rc, &spid) ==
+                        std::vector<std::uint8_t>({0x63, 0x64, 0x65}) &&
+                        spid == 0,
+                    "TCP 0xBB MultiApp sub-frame 2 (0x02) delivered");
+        }
+
+        // Verify Aux UDP QoS AppSingle (0xB3, skip=3) AND Aux UDP encrypted MultiApp (0xBB)!!
+        auto recv_udp = [](UdpSocket& s) {
+            std::optional<UdpSocket::Datagram> dg;
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!dg && std::chrono::steady_clock::now() < dl) {
+                dg = s.receive();
+                if (!dg) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            require(dg.has_value(), "Expected Aux UDP datagram received");
+            return dg->bytes;
+        };
+        {
+            std::uint16_t spid = 99;
+            const std::vector<std::uint8_t> udp_single_qos = {0x40, 0x00, 0x00, 0x77, 0x88, 0x99};
+            p1.udp.send_to(0x7f000001u, p1.srv_udp, seal_client_rt_skip(0x33, udp_single_qos, 3, p1.rc));
+            require(decrypt_server_app_single(recv_udp(p0.udp), p0.rc, &spid) ==
+                        std::vector<std::uint8_t>({0x77, 0x88, 0x99}) &&
+                        spid == 1,
+                    "Aux UDP 0xB3 (AppSingleQos, skip=3) decrypts and relays cleanly over UDP");
+
+            // Aux UDP MultiApp (0xBB) with two aggregated movement/sync packets:
+            std::vector<std::uint8_t> udp_multi;
+            const auto us1 = rt_message(0x32, std::vector<std::uint8_t>{0x40, 0x10, 0x20, 0x30});
+            const auto us2 = rt_message(0x33, std::vector<std::uint8_t>{0x40, 0x01, 0x00, 0x40, 0x50});
+            udp_multi.insert(udp_multi.end(), us1.begin(), us1.end());
+            udp_multi.insert(udp_multi.end(), us2.begin(), us2.end());
+            p0.udp.send_to(0x7f000001u, p0.srv_udp, seal_client_rt_skip(0x3b, udp_multi, 0, p0.rc));
+            require(decrypt_server_app_single(recv_udp(p1.udp), p1.rc, &spid) ==
+                        std::vector<std::uint8_t>({0x10, 0x20, 0x30}) &&
+                        spid == 0,
+                    "Aux UDP 0xBB MultiApp sub-frame 1 (0x32 QoS broadcast) relayed over UDP");
+            require(decrypt_server_app_single(recv_udp(p1.udp), p1.rc, &spid) ==
+                        std::vector<std::uint8_t>({0x40, 0x50}) &&
+                        spid == 0,
+                    "Aux UDP 0xBB MultiApp sub-frame 2 (0x33 QoS single) relayed over UDP");
+        }
+    }
+}
+
 void test_online_server() {
     test_hashes();
     test_discord_and_mission_decode();
@@ -9319,6 +9732,7 @@ void test_online_server() {
     test_psp_stats_leaderboards_and_isolation();
     test_psp_svo_latency_and_dme_staging_cleanup();
     test_psp_live_hardware_bugfixes();
+    test_psp_dme_match_launch_and_buddy_status();
     test_uya_transport_probe();
     test_dns_responder();
     test_original_connect_flow();

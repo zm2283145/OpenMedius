@@ -2445,12 +2445,19 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         it->second.game_stats.assign(b.begin() + 0x5c, b.begin() + 0x15c);
         const std::int32_t ws = get_i32(b, 0x190);
         if (ws == kWorldClosed) {
-            close_world(world, "world report closed");
+            if (games::is_psp_syphon(it->second.app_id)) {
+                it->second.world_status = kWorldClosed;
+                it->second.in_progress = true;
+                broadcast_roster();
+            } else {
+                close_world(world, "world report closed");
+            }
             return;
         }
         if (ws == kWorldStaging || ws == kWorldActive) {
             it->second.world_status = ws;
-            if (ws == kWorldActive) it->second.in_progress = true;
+            it->second.in_progress = (ws == kWorldActive);
+            broadcast_roster();
         }
         return;
     }
@@ -2483,12 +2490,15 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         }
         const std::int32_t ws = get_i32(b, 0x17c);
         if (ws == kWorldClosed) {
-            close_world(world, "world report closed");
+            it->second.world_status = kWorldClosed;
+            it->second.in_progress = true;
+            broadcast_roster();
             return;
         }
         if (ws == kWorldStaging || ws == kWorldActive) {
             it->second.world_status = ws;
-            if (ws == kWorldActive) it->second.in_progress = true;
+            it->second.in_progress = (ws == kWorldActive);
+            broadcast_roster();
         }
         return;
     }
@@ -2679,7 +2689,8 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
                                             : mid::AddToBuddyListConfirmationResponse;
         auto r = response(b, 0x40);
         if (!valid_key() || !c.account_id) {
-            put_i32(r, 0x1c, status::RequestDenied);
+            put_i32(r, kStatusOffset, status::RequestDenied);
+            put_i32(r, 0x1c, -1);
             send(c.id, resp_type, r);
             return;
         }
@@ -2712,14 +2723,15 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
                 send(invitee->id, mid::AddToBuddyListFwdConfirmation, fwd);
             }
         }
-        // Medius 3.02 codec 0x51ef74 + callback 0x4ef76c: +0x18 AccountID, +0x1c StatusCode, +0x20 AccountName[32].
+        // Medius 3.02 (0x4cdc5c cBuddyInviteTask::OnBuddyGetPermission + 0x4ef76c callback):
+        // +0x18 StatusCode (0 -> task m_State 0x64 = 100), +0x1c AccountID, +0x20 AccountName[32].
+        put_i32(r, kStatusOffset, code);
         if (a) {
-            put_i32(r, 0x18, static_cast<std::int32_t>(a->id));
+            put_i32(r, 0x1c, static_cast<std::int32_t>(a->id));
             put_str(r, 0x20, 32, a->name);
         } else {
-            put_i32(r, 0x18, static_cast<std::int32_t>(target));
+            put_i32(r, 0x1c, -1);
         }
-        put_i32(r, 0x1c, code);
         send(c.id, resp_type, r);
         return;
     }

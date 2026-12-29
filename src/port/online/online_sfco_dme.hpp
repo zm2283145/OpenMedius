@@ -164,22 +164,24 @@ private:
         return out;
     }
 
-    // In SCE-RT 3.02 (0x53b4b0), encrypted type 0x03 (ClientAppSingle) keeps the 2-byte sender player ID plain
-    // immediately after the 4-byte hash and encrypts only the application bytes that follow.
-    std::vector<std::uint8_t> seal_app_single(const Client& target, std::uint16_t sender_pid,
-                                              std::span<const std::uint8_t> app_data) const {
-        const std::size_t total_len = 2 + app_data.size();
+    // In SCE-RT 3.02 (0x52c3f8..0x52c414), encrypted types 0x03 (ClientAppSingle), 0x33 (ClientAppSingleQos), and
+    // 0x1B (ClientCryptKeyPeer) keep the 2-byte sender player ID plain immediately after the 4-byte hash and encrypt
+    // only the bytes that follow.
+    std::vector<std::uint8_t> seal_with_sender_pid(const Client& target, std::uint8_t base_type,
+                                                   std::uint16_t sender_pid,
+                                                   std::span<const std::uint8_t> body_after_pid) const {
+        const std::size_t total_len = 2 + body_after_pid.size();
         if (!target.secure) {
             std::vector<std::uint8_t> body(total_len);
             put_u16_le(body, 0, sender_pid);
-            std::copy(app_data.begin(), app_data.end(), body.begin() + 2);
-            return rt_message(kRtClientAppSingle, body);
+            std::copy(body_after_pid.begin(), body_after_pid.end(), body.begin() + 2);
+            return rt_message(base_type, body);
         }
-        std::vector<std::uint8_t> enc(app_data.begin(), app_data.end());
+        std::vector<std::uint8_t> enc(body_after_pid.begin(), body_after_pid.end());
         const std::uint32_t h = rtcrypto::rt_hash(enc, rtcrypto::kCtxClientSession);
-        rtcrypto::rc_encrypt(target.rc_key, h, enc);
+        if (!enc.empty()) rtcrypto::rc_encrypt(target.rc_key, h, enc);
         std::vector<std::uint8_t> out(3 + 4 + total_len);
-        out[0] = static_cast<std::uint8_t>(kRtClientAppSingle | rtmsg::kEncrypted);
+        out[0] = static_cast<std::uint8_t>(base_type | rtmsg::kEncrypted);
         put_u16_le(out, 1, static_cast<std::uint16_t>(total_len));
         out[3] = static_cast<std::uint8_t>(h);
         out[4] = static_cast<std::uint8_t>(h >> 8);
@@ -188,6 +190,58 @@ private:
         put_u16_le(out, 7, sender_pid);
         std::copy(enc.begin(), enc.end(), out.begin() + 9);
         return out;
+    }
+
+    std::vector<std::uint8_t> seal_app_single(const Client& target, std::uint16_t sender_pid,
+                                              std::span<const std::uint8_t> app_data) const {
+        return seal_with_sender_pid(target, kRtClientAppSingle, sender_pid, app_data);
+    }
+
+    // SCE-RT 3.02 AppList bitmask header (0x52b2c0..0x52b2fc in LS_PVP.PRX):
+    //   b0 & 0x80 == 0 -> [u8 mask_len][mask_bytes...]
+    //   b0 & 0x80 != 0 -> [u8 (0x80 | mask_len)][u16 byte_offset][mask_bytes...]
+    static std::size_t app_list_header_len(std::span<const std::uint8_t> s) {
+        if (s.empty()) return 0;
+        const std::uint8_t b0 = s[0];
+        const std::size_t need =
+            (b0 & 0x80u) != 0 ? (3u + static_cast<std::size_t>(b0 & 0x7fu)) : (1u + static_cast<std::size_t>(b0));
+        return need <= s.size() ? need : 0;
+    }
+
+    static bool app_list_targets_player(std::span<const std::uint8_t> hdr, std::uint16_t pid) {
+        if (hdr.empty()) return false;
+        const std::uint8_t b0 = hdr[0];
+        std::size_t offset_bytes = 0;
+        std::span<const std::uint8_t> mask;
+        if ((b0 & 0x80u) != 0) {
+            const std::size_t mlen = static_cast<std::size_t>(b0 & 0x7fu);
+            if (hdr.size() < 3 + mlen) return false;
+            offset_bytes = get_u16_le(hdr, 1);
+            mask = hdr.subspan(3, mlen);
+        } else {
+            const std::size_t mlen = static_cast<std::size_t>(b0);
+            if (hdr.size() < 1 + mlen) return false;
+            mask = hdr.subspan(1, mlen);
+        }
+        const std::size_t byte_idx = static_cast<std::size_t>(pid >> 3u);
+        if (byte_idx < offset_bytes || (byte_idx - offset_bytes) >= mask.size()) return false;
+        return ((mask[byte_idx - offset_bytes] >> (pid & 7u)) & 1u) != 0;
+    }
+
+    // Client -> server unencrypted prefix length immediately after u32 rt_hash (0x52b1a8..0x52b31c in LS_PVP.PRX).
+    static std::size_t client_plain_prefix_len(std::uint8_t base, std::span<const std::uint8_t> after_hash) {
+        switch (base) {
+        case kRtClientAppBroadcastQos: return 1;
+        case kRtClientAppSingle:
+        case kRtClientCryptKeyPeer: return 2;
+        case kRtClientAppSingleQos: return 3;
+        case kRtClientAppList: return app_list_header_len(after_hash);
+        case kRtClientAppListQos:
+            if (after_hash.empty()) return 0;
+            if (const std::size_t lhdr = app_list_header_len(after_hash.subspan(1)); lhdr != 0) return 1 + lhdr;
+            return 0;
+        default: return 0;
+        }
     }
 
     void send_tcp_ctrl(const Client& c, std::uint8_t type, std::span<const std::uint8_t> payload) {
@@ -331,9 +385,18 @@ private:
         }
         if ((ctx == rtcrypto::kCtxClientSession || ctx == 2 || ctx == 1) && c.secure) {
             const std::uint8_t base = static_cast<std::uint8_t>(type & 0x7f);
-            const std::size_t preferred_skip = (base == kRtClientAppSingle || base == 0x33 || base == 0x1b) ? 2 : 0;
-            for (std::size_t skip : {preferred_skip, preferred_skip == 0 ? std::size_t(2) : std::size_t(0)}) {
-                if (raw.size() < 4 + skip) continue;
+            const std::size_t preferred_skip = client_plain_prefix_len(base, raw.subspan(4));
+            const std::array<std::size_t, 5> candidates = {preferred_skip, 0, 1, 2, 3};
+            for (std::size_t i = 0; i < candidates.size(); ++i) {
+                const std::size_t skip = candidates[i];
+                bool seen = false;
+                for (std::size_t j = 0; j < i; ++j) {
+                    if (candidates[j] == skip) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (seen || raw.size() < 4 + skip) continue;
                 std::vector<std::uint8_t> candidate(raw.begin() + 4, raw.end());
                 std::span<std::uint8_t> sub(candidate.data() + skip, candidate.size() - skip);
                 rtcrypto::rc_decrypt(c.rc_key, h, sub);
@@ -344,6 +407,56 @@ private:
             }
         }
         return false;
+    }
+
+    void forward_rsa_peer_key(const Client& sender, std::uint8_t type, std::uint16_t len,
+                              std::span<const std::uint8_t> raw, bool via_udp) {
+        const std::size_t hdr_skip = ((type & rtmsg::kEncrypted) && len != 0) ? 4u : 0u;
+        if (!sender.ready || sender.world_id == 0 || raw.size() < hdr_skip + 2) return;
+        const std::uint16_t dst_pid = get_u16_le(raw, hdr_skip);
+        std::vector<std::uint8_t> fwd;
+        fwd.reserve(3 + raw.size());
+        fwd.push_back(type);
+        fwd.push_back(static_cast<std::uint8_t>(len & 0xffu));
+        fwd.push_back(static_cast<std::uint8_t>((len >> 8) & 0xffu));
+        fwd.insert(fwd.end(), raw.begin(), raw.end());
+        put_u16_le(fwd, 3 + hdr_skip, sender.dme_player_id);
+        for (const auto& [tid, target] : clients_) {
+            if (tid != sender.conn && target.connected && target.world_id == sender.world_id &&
+                (dst_pid == 0xFFFFu || dst_pid == target.dme_player_id)) {
+                if (via_udp && target.udp && target.udp->is_open() && target.udp_peer_port != 0) {
+                    target.udp->send_to(target.udp_peer_ip, target.udp_peer_port, fwd);
+                } else {
+                    tcp_.send(target.conn, fwd);
+                }
+            }
+        }
+    }
+
+    void forward_session_peer_key(const Client& sender, std::span<const std::uint8_t> p, bool via_udp) {
+        if (!sender.ready || sender.world_id == 0 || p.size() < 2) return;
+        const std::uint16_t dst_pid = get_u16_le(p, 0);
+        const std::span<const std::uint8_t> key_body = p.subspan(2);
+        for (const auto& [tid, target] : clients_) {
+            if (tid != sender.conn && target.connected && target.world_id == sender.world_id &&
+                (dst_pid == 0xFFFFu || dst_pid == target.dme_player_id)) {
+                auto wire = seal_with_sender_pid(target, kRtClientCryptKeyPeer, sender.dme_player_id, key_body);
+                if (via_udp && target.udp && target.udp->is_open() && target.udp_peer_port != 0) {
+                    target.udp->send_to(target.udp_peer_ip, target.udp_peer_port, wire);
+                } else {
+                    tcp_.send(target.conn, std::move(wire));
+                }
+            }
+        }
+    }
+
+    static bool is_rsa_peer_key_frame(std::uint8_t type, std::uint16_t len, std::span<const std::uint8_t> raw) {
+        if ((type & 0x7f) != kRtClientCryptKeyPeer || (type & rtmsg::kEncrypted) == 0 || len == 0 || raw.size() < 6)
+            return false;
+        const std::uint32_t h = raw[0] | (static_cast<std::uint32_t>(raw[1]) << 8) |
+                                (static_cast<std::uint32_t>(raw[2]) << 16) |
+                                (static_cast<std::uint32_t>(raw[3]) << 24);
+        return rtcrypto::hash_context(h) == rtcrypto::kCtxRsa;
     }
 
     std::shared_ptr<const rtcrypto::RsaKey> select_hello_key(std::span<const std::uint8_t> cert_bytes) const {
@@ -377,26 +490,8 @@ private:
                                           c.tcp_buf.begin() + static_cast<std::ptrdiff_t>(3 + wire_len));
             c.tcp_buf.erase(c.tcp_buf.begin(), c.tcp_buf.begin() + static_cast<std::ptrdiff_t>(3 + wire_len));
             const std::uint8_t base = static_cast<std::uint8_t>(type & 0x7f);
-            if (base == kRtClientCryptKeyPeer) {
-                // Peer-to-peer game key exchange (0x1B / 0x9B): encrypted to the target peer's RSA public key, not the
-                // server's. Rewrite the plain 2-byte target PID to sender PID and forward verbatim.
-                const std::size_t hdr_skip = ((type & rtmsg::kEncrypted) && len != 0) ? 4u : 0u;
-                if (c.ready && c.world_id != 0 && raw.size() >= hdr_skip + 2) {
-                    const std::uint16_t dst_pid = get_u16_le(raw, hdr_skip);
-                    std::vector<std::uint8_t> fwd;
-                    fwd.reserve(3 + raw.size());
-                    fwd.push_back(type);
-                    fwd.push_back(static_cast<std::uint8_t>(len & 0xffu));
-                    fwd.push_back(static_cast<std::uint8_t>((len >> 8) & 0xffu));
-                    fwd.insert(fwd.end(), raw.begin(), raw.end());
-                    put_u16_le(fwd, 3 + hdr_skip, c.dme_player_id);
-                    for (const auto& [tid, target] : clients_) {
-                        if (tid != c.conn && target.connected && target.world_id == c.world_id &&
-                            (dst_pid == 0xFFFFu || dst_pid == target.dme_player_id)) {
-                            tcp_.send(target.conn, fwd);
-                        }
-                    }
-                }
+            if (is_rsa_peer_key_frame(type, len, raw)) {
+                forward_rsa_peer_key(c, type, len, raw, false);
                 continue;
             }
             std::vector<std::uint8_t> plain;
@@ -542,6 +637,8 @@ private:
             send_tcp_ctrl(c, kRtServerConnectComplete, complete);
 
             // RT 3.02 ServerConnectNotify (0x08, 86 bytes: u16 pid, u32 0, char[16] ip, 64B rsa_pub).
+            // Notify already-ready peers about `c`, and notify `c` (now in state 8 after 0x1a) about every
+            // already-ready peer so swDME's peer countdown (1080(s1)) reaches 0 and initializes peer slots.
             std::vector<std::uint8_t> notify(86, 0);
             put_u16_le(notify, 0, c.dme_player_id);
             put_str(notify, 6, 16, ipv4_text(c.peer_ip));
@@ -549,6 +646,11 @@ private:
             for (const auto& [id, other] : clients_) {
                 if (id != c.conn && other.ready && other.world_id == c.world_id) {
                     send_tcp_ctrl(other, kRtServerConnectNotify, notify);
+                    std::vector<std::uint8_t> existing_notify(86, 0);
+                    put_u16_le(existing_notify, 0, other.dme_player_id);
+                    put_str(existing_notify, 6, 16, ipv4_text(other.peer_ip));
+                    std::copy(other.client_rsa_pub.begin(), other.client_rsa_pub.end(), existing_notify.begin() + 22);
+                    send_tcp_ctrl(c, kRtServerConnectNotify, existing_notify);
                 }
             }
             log("sfco dme: player " + std::to_string(c.dme_player_id) + " ready in world " +
@@ -587,17 +689,16 @@ private:
             }
             return;
         }
+        case kRtClientCryptKeyPeer:
+            forward_session_peer_key(c, p, false);
+            return;
         case kRtClientAppBroadcast:
         case kRtClientAppBroadcastQos:
-            forward_app(c, kRtClientAppBroadcast, p, false);
-            return;
         case kRtClientAppSingle:
         case kRtClientAppSingleQos:
-            forward_app(c, kRtClientAppSingle, p, false);
-            return;
         case kRtClientAppList:
         case kRtClientAppListQos:
-            forward_app(c, kRtClientAppList, p, false);
+            forward_app(c, base, p, false);
             return;
         case kRtClientMultiApp: {
             std::size_t sub_off = 0;
@@ -607,12 +708,24 @@ private:
                 const std::size_t sub_wire =
                     sub_len + (((sub_type & rtmsg::kEncrypted) && sub_len != 0) ? 4u : 0u);
                 if (sub_off + 3 + sub_wire > p.size() || (sub_type & 0x7f) == kRtClientMultiApp) break;
+                const std::span<const std::uint8_t> sub_raw = p.subspan(sub_off + 3, sub_wire);
+                sub_off += 3 + sub_wire;
+                if (is_rsa_peer_key_frame(sub_type, sub_len, sub_raw)) {
+                    forward_rsa_peer_key(c, sub_type, sub_len, sub_raw, false);
+                    continue;
+                }
                 std::vector<std::uint8_t> sub_plain;
-                if (decrypt_rt(c, sub_type, p.subspan(sub_off + 3, sub_wire), sub_plain, true)) {
+                if (decrypt_rt(c, sub_type, sub_raw, sub_plain, true)) {
                     handle_tcp_message(c, sub_type, static_cast<std::uint8_t>(sub_type & 0x7f), sub_plain);
                     if (!clients_.count(c.conn)) return;
+                } else if (c.ready && (sub_type & rtmsg::kEncrypted) != 0 && sub_raw.size() >= 4) {
+                    const std::uint8_t sub_base = static_cast<std::uint8_t>(sub_type & 0x7f);
+                    if (sub_base == kRtClientAppBroadcast || sub_base == kRtClientAppSingle ||
+                        sub_base == kRtClientAppList || sub_base == kRtClientAppBroadcastQos ||
+                        sub_base == kRtClientAppSingleQos || sub_base == kRtClientAppListQos) {
+                        forward_opaque_encrypted_app(c, sub_base, sub_len, sub_raw, false);
+                    }
                 }
-                sub_off += 3 + sub_wire;
             }
             return;
         }
@@ -628,6 +741,70 @@ private:
 
     static constexpr std::uint16_t uint16t_helper(std::size_t v) { return static_cast<std::uint16_t>(v); }
 
+    void dispatch_udp_frame(Client& c, std::uint32_t ip, std::uint16_t port, std::uint8_t type, std::uint16_t len,
+                            std::span<const std::uint8_t> raw, bool allow_multi) {
+        const std::uint8_t base = static_cast<std::uint8_t>(type & 0x7f);
+        if (is_rsa_peer_key_frame(type, len, raw)) {
+            c.udp_peer_ip = ip;
+            c.udp_peer_port = port;
+            forward_rsa_peer_key(c, type, len, raw, true);
+            return;
+        }
+        std::vector<std::uint8_t> plain;
+        if (!decrypt_rt(c, type, raw, plain, true)) {
+            if (c.ready && (type & rtmsg::kEncrypted) != 0 && raw.size() >= 4 &&
+                (base == kRtClientAppBroadcast || base == kRtClientAppSingle || base == kRtClientAppList ||
+                 base == kRtClientAppBroadcastQos || base == kRtClientAppSingleQos || base == kRtClientAppListQos)) {
+                c.udp_peer_ip = ip;
+                c.udp_peer_port = port;
+                forward_opaque_encrypted_app(c, base, len, raw, true);
+            }
+            return;
+        }
+        if (base == kRtClientConnectAuxUdp) {
+            c.udp_peer_ip = ip;
+            c.udp_peer_port = port;
+            const std::uint16_t pcount = world_player_count(c.world_id);
+            // RT 3.02 ServerConnectAcceptAuxUdp (0x19, 26 bytes: u16 pid, u32 0, u16 count, char[16] ip, u16 port).
+            std::vector<std::uint8_t> accept(26, 0);
+            put_u16_le(accept, 0, c.dme_player_id);
+            put_u16_le(accept, 6, pcount);
+            put_str(accept, 8, 16, ipv4_text(ip));
+            put_u16_le(accept, 24, port);
+            c.udp->send_to(ip, port, seal_rt(c, kRtServerConnectAcceptAuxUdp, accept));
+            log("sfco dme: Aux UDP connected for world " + std::to_string(c.world_id) + " player " +
+                std::to_string(c.dme_player_id) + " from " + ipv4_text(ip) + ":" + std::to_string(port));
+        } else if (base == kRtClientEcho || base == kRtServerEchoQuery) {
+            c.udp_peer_ip = ip;
+            c.udp_peer_port = port;
+            c.udp->send_to(ip, port, seal_rt(c, base, plain));
+        } else if (base == kRtClientCryptKeyPeer) {
+            c.udp_peer_ip = ip;
+            c.udp_peer_port = port;
+            forward_session_peer_key(c, plain, true);
+        } else if (base == kRtClientAppBroadcast || base == kRtClientAppBroadcastQos ||
+                   base == kRtClientAppSingle || base == kRtClientAppSingleQos ||
+                   base == kRtClientAppList || base == kRtClientAppListQos) {
+            c.udp_peer_ip = ip;
+            c.udp_peer_port = port;
+            forward_app(c, base, plain, true);
+        } else if (allow_multi && base == kRtClientMultiApp) {
+            c.udp_peer_ip = ip;
+            c.udp_peer_port = port;
+            std::size_t sub_off = 0;
+            while (sub_off + 3 <= plain.size()) {
+                const std::uint8_t sub_type = plain[sub_off];
+                const std::uint16_t sub_len = get_u16_le(plain, sub_off + 1);
+                const std::size_t sub_wire =
+                    sub_len + (((sub_type & rtmsg::kEncrypted) && sub_len != 0) ? 4u : 0u);
+                if (sub_off + 3 + sub_wire > plain.size() || (sub_type & 0x7f) == kRtClientMultiApp) break;
+                const std::span<const std::uint8_t> sub_raw(plain.data() + sub_off + 3, sub_wire);
+                sub_off += 3 + sub_wire;
+                dispatch_udp_frame(c, ip, port, sub_type, sub_len, sub_raw, false);
+            }
+        }
+    }
+
     void on_udp_datagram(Client& c, std::uint32_t ip, std::uint16_t port, std::span<const std::uint8_t> bytes) {
         std::size_t off = 0;
         while (off + 3 <= bytes.size()) {
@@ -637,73 +814,47 @@ private:
             if (off + 3 + wire_len > bytes.size()) break;
             std::span<const std::uint8_t> raw = bytes.subspan(off + 3, wire_len);
             off += 3 + wire_len;
-            const std::uint8_t base = static_cast<std::uint8_t>(type & 0x7f);
-            std::vector<std::uint8_t> plain;
-            if (!decrypt_rt(c, type, raw, plain, true)) {
-                if (c.ready && (type & rtmsg::kEncrypted) != 0 && raw.size() >= 4 &&
-                    (base == kRtClientAppBroadcast || base == kRtClientAppSingle || base == kRtClientAppList ||
-                     base == kRtClientAppBroadcastQos || base == kRtClientAppSingleQos || base == kRtClientAppListQos)) {
-                    c.udp_peer_ip = ip;
-                    c.udp_peer_port = port;
-                    forward_opaque_encrypted_app(c, base, static_cast<std::uint16_t>(wire_len), raw, true);
-                }
-                continue;
-            }
-            if (base == kRtClientConnectAuxUdp) {
-                c.udp_peer_ip = ip;
-                c.udp_peer_port = port;
-                const std::uint16_t pcount = world_player_count(c.world_id);
-                // RT 3.02 ServerConnectAcceptAuxUdp (0x19, 26 bytes: u16 pid, u32 0, u16 count, char[16] ip, u16 port).
-                std::vector<std::uint8_t> accept(26, 0);
-                put_u16_le(accept, 0, c.dme_player_id);
-                put_u16_le(accept, 6, pcount);
-                put_str(accept, 8, 16, ipv4_text(ip));
-                put_u16_le(accept, 24, port);
-                c.udp->send_to(ip, port, seal_rt(c, kRtServerConnectAcceptAuxUdp, accept));
-                log("sfco dme: Aux UDP connected for world " + std::to_string(c.world_id) + " player " +
-                    std::to_string(c.dme_player_id) + " from " + ipv4_text(ip) + ":" + std::to_string(port));
-            } else if (base == kRtClientEcho || base == kRtServerEchoQuery) {
-                c.udp_peer_ip = ip;
-                c.udp_peer_port = port;
-                c.udp->send_to(ip, port, seal_rt(c, base, plain));
-            } else if (base == kRtClientAppBroadcast || base == kRtClientAppBroadcastQos) {
-                c.udp_peer_ip = ip;
-                c.udp_peer_port = port;
-                forward_app(c, kRtClientAppBroadcast, plain, true);
-            } else if (base == kRtClientAppSingle || base == kRtClientAppSingleQos) {
-                c.udp_peer_ip = ip;
-                c.udp_peer_port = port;
-                forward_app(c, kRtClientAppSingle, plain, true);
-            } else if (base == kRtClientAppList || base == kRtClientAppListQos) {
-                c.udp_peer_ip = ip;
-                c.udp_peer_port = port;
-                forward_app(c, kRtClientAppList, plain, true);
-            }
+            dispatch_udp_frame(c, ip, port, type, len, raw, true);
         }
     }
 
     void forward_app(const Client& sender, std::uint8_t base, std::span<const std::uint8_t> p, bool via_udp) {
         if (sender.world_id == 0) return;
+        const bool is_single = (base == kRtClientAppSingle || base == kRtClientAppSingleQos);
+        const bool is_list = (base == kRtClientAppList || base == kRtClientAppListQos);
         std::span<const std::uint8_t> app_data = p;
-        std::int16_t single_target = -1;
-        std::uint16_t list_mask = 0xFFFFu;
-        if (base == kRtClientAppSingle) {
+        std::uint16_t single_target = 0xFFFFu;
+        std::span<const std::uint8_t> list_hdr;
+
+        if (base == kRtClientAppBroadcastQos) {
+            if (p.size() < 1) return;
+            app_data = p.subspan(1);
+        } else if (base == kRtClientAppSingle) {
             if (p.size() < 2) return;
-            single_target = static_cast<std::int16_t>(get_u16_le(p, 0));
+            single_target = get_u16_le(p, 0);
             app_data = p.subspan(2);
+        } else if (base == kRtClientAppSingleQos) {
+            // SCE-RT 3.02 (0x52b520..0x52b5fc & 0x52e410..0x52e4b8): [u8 qos][u16 target_pid][app_data].
+            if (p.size() < 3) return;
+            single_target = get_u16_le(p, 1);
+            app_data = p.subspan(3);
         } else if (base == kRtClientAppList) {
+            const std::size_t hlen = app_list_header_len(p);
+            if (hlen == 0) return;
+            list_hdr = p.subspan(0, hlen);
+            app_data = p.subspan(hlen);
+        } else if (base == kRtClientAppListQos) {
             if (p.size() < 2) return;
-            list_mask = get_u16_le(p, 0);
-            app_data = p.subspan(2);
+            const std::size_t hlen = app_list_header_len(p.subspan(1));
+            if (hlen == 0) return;
+            list_hdr = p.subspan(1, hlen);
+            app_data = p.subspan(1 + hlen);
         }
 
         for (const auto& [id, target] : clients_) {
             if (id == sender.conn || !target.connected || target.world_id != sender.world_id) continue;
-            if (base == kRtClientAppSingle && single_target != -1 &&
-                static_cast<std::uint16_t>(single_target) != target.dme_player_id) {
-                continue;
-            }
-            if (base == kRtClientAppList && ((list_mask >> target.dme_player_id) & 1u) == 0) continue;
+            if (is_single && single_target != 0xFFFFu && single_target != target.dme_player_id) continue;
+            if (is_list && !app_list_targets_player(list_hdr, target.dme_player_id)) continue;
             auto wire = seal_app_single(target, sender.dme_player_id, app_data);
             if (via_udp && target.udp && target.udp->is_open() && target.udp_peer_port != 0) {
                 target.udp->send_to(target.udp_peer_ip, target.udp_peer_port, wire);
@@ -718,14 +869,21 @@ private:
         if (sender.world_id == 0 || raw.size() < 4) return;
         const bool is_single = (base == kRtClientAppSingle || base == kRtClientAppSingleQos);
         const bool is_list = (base == kRtClientAppList || base == kRtClientAppListQos);
-        std::int16_t single_target = -1;
-        std::uint16_t list_mask = 0xFFFFu;
-        std::span<const std::uint8_t> cipher_app = raw.subspan(4);
-        if ((is_single || is_list) && raw.size() >= 6) {
-            if (is_single) single_target = static_cast<std::int16_t>(get_u16_le(raw, 4));
-            else list_mask = get_u16_le(raw, 4);
-            cipher_app = raw.subspan(6);
+        const std::span<const std::uint8_t> after_hash = raw.subspan(4);
+        const std::size_t skip = client_plain_prefix_len(base, after_hash);
+        if (after_hash.size() < skip) return;
+        std::uint16_t single_target = 0xFFFFu;
+        std::span<const std::uint8_t> list_hdr;
+        if (base == kRtClientAppSingle && skip >= 2) {
+            single_target = get_u16_le(after_hash, 0);
+        } else if (base == kRtClientAppSingleQos && skip >= 3) {
+            single_target = get_u16_le(after_hash, 1);
+        } else if (base == kRtClientAppList && skip != 0) {
+            list_hdr = after_hash.subspan(0, skip);
+        } else if (base == kRtClientAppListQos && skip >= 2) {
+            list_hdr = after_hash.subspan(1, skip - 1);
         }
+        const std::span<const std::uint8_t> cipher_app = after_hash.subspan(skip);
         const std::uint16_t out_len = static_cast<std::uint16_t>(2 + cipher_app.size());
         (void)orig_len;
         std::vector<std::uint8_t> wire(3 + 4 + out_len);
@@ -736,9 +894,8 @@ private:
         std::copy(cipher_app.begin(), cipher_app.end(), wire.begin() + 9);
         for (const auto& [id, target] : clients_) {
             if (id == sender.conn || !target.connected || target.world_id != sender.world_id) continue;
-            if (is_single && single_target != -1 && static_cast<std::uint16_t>(single_target) != target.dme_player_id)
-                continue;
-            if (is_list && ((list_mask >> target.dme_player_id) & 1u) == 0) continue;
+            if (is_single && single_target != 0xFFFFu && single_target != target.dme_player_id) continue;
+            if (is_list && !app_list_targets_player(list_hdr, target.dme_player_id)) continue;
             if (via_udp && target.udp && target.udp->is_open() && target.udp_peer_port != 0) {
                 target.udp->send_to(target.udp_peer_ip, target.udp_peer_port, wire);
             } else {
