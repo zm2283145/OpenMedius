@@ -35,13 +35,18 @@ public:
                   std::shared_ptr<const rtcrypto::RsaKey> fallback_key = {}, LogFn log = {})
         : public_ip_(std::move(public_ip)),
           bind_ip_(bind_ip),
+          udp_bind_ip_(bind_ip),
           tcp_port_(tcp_port),
           udp_base_port_(udp_base_port),
           sfco_keys_(std::move(sfco_keys)),
           fallback_key_(std::move(fallback_key)),
           log_(std::move(log)) {}
 
+    void expect_proxy_line(bool on) { expect_proxy_line_ = on; }
+    void set_udp_bind_ip(std::uint32_t ip) { udp_bind_ip_ = ip; }
+
     bool start(std::string* error) {
+        tcp_.expect_proxy_line(expect_proxy_line_);
         if (!tcp_.listen(bind_ip_, tcp_port_, error)) return false;
         tcp_port_ = tcp_.port();
         events_.connected = [this](std::uint32_t conn, std::uint32_t peer_ip) { on_tcp_connect(conn, peer_ip); };
@@ -79,6 +84,9 @@ private:
         std::shared_ptr<const rtcrypto::RsaKey> rsa_key;
         rtcrypto::Block client_rsa_pub{};
         rtcrypto::Block rc_key{};
+        rtcrypto::Block seeded_rc_key{};
+        bool has_seeded_rc_key = false;
+        std::size_t skip_tx_bytes = 0;
         std::vector<std::uint8_t> tcp_buf;
         std::unique_ptr<UdpSocket> udp;
         std::uint16_t udp_port = 0;
@@ -244,8 +252,20 @@ private:
         }
     }
 
-    void send_tcp_ctrl(const Client& c, std::uint8_t type, std::span<const std::uint8_t> payload) {
-        tcp_.send(c.conn, seal_rt(c, type, payload));
+    void send_tcp_wire(Client& c, std::vector<std::uint8_t> wire) {
+        if (c.skip_tx_bytes > 0) {
+            if (wire.size() <= c.skip_tx_bytes) {
+                c.skip_tx_bytes -= wire.size();
+                return;
+            }
+            wire.erase(wire.begin(), wire.begin() + static_cast<std::ptrdiff_t>(c.skip_tx_bytes));
+            c.skip_tx_bytes = 0;
+        }
+        tcp_.send(c.conn, std::move(wire));
+    }
+
+    void send_tcp_ctrl(Client& c, std::uint8_t type, std::span<const std::uint8_t> payload) {
+        send_tcp_wire(c, seal_rt(c, type, payload));
     }
 
     std::uint16_t world_player_count(std::uint32_t world_id) const {
@@ -286,7 +306,7 @@ private:
                 if (in_use) continue;
                 auto sock = std::make_unique<UdpSocket>();
                 std::string err;
-                if (sock->open(bind_ip_, candidate, &err)) {
+                if (sock->open(udp_bind_ip_, candidate, &err)) {
                     c.udp_port = sock->port();
                     c.udp = std::move(sock);
                     return true;
@@ -295,7 +315,7 @@ private:
         }
         auto sock = std::make_unique<UdpSocket>();
         std::string err;
-        if (sock->open(bind_ip_, 0, &err)) {
+        if (sock->open(udp_bind_ip_, 0, &err)) {
             c.udp_port = sock->port();
             c.udp = std::move(sock);
             return true;
@@ -322,7 +342,7 @@ private:
             put_str(notify, 6, 16, ipv4_text(removed.peer_ip));
             bool any_left = false;
             bool same_session_remaining = false;
-            for (const auto& [id, other] : clients_) {
+            for (auto& [id, other] : clients_) {
                 (void)id;
                 if ((other.ready || other.connected) && other.world_id == removed.world_id) {
                     any_left = true;
@@ -498,6 +518,44 @@ private:
             tcp_.close(conn);
             return;
         }
+        if (expect_proxy_line_ && !c.hello && !c.connected && !c.has_seeded_rc_key && !c.tcp_buf.empty() &&
+            c.tcp_buf[0] == 'O') {
+            const std::string_view sv(reinterpret_cast<const char*>(c.tcp_buf.data()), c.tcp_buf.size());
+            static constexpr std::string_view kPrefix = "OMEGA_RC1 ";
+            if (sv.size() < kPrefix.size()) {
+                if (kPrefix.substr(0, sv.size()) != sv) tcp_.close(conn);
+                return;
+            }
+            if (!sv.starts_with(kPrefix)) {
+                tcp_.close(conn);
+                return;
+            }
+            const auto eol = sv.find("\r\n");
+            if (eol == std::string_view::npos) {
+                if (sv.size() > 200) tcp_.close(conn);
+                return;
+            }
+            const std::string_view rest = sv.substr(kPrefix.size(), eol - kPrefix.size());
+            const auto sp = rest.find(' ');
+            if (sp == std::string_view::npos || sp != rtcrypto::kBlock * 2) {
+                tcp_.close(conn);
+                return;
+            }
+            try {
+                const auto raw_rc = from_hex(std::string(rest.substr(0, sp)));
+                if (raw_rc.size() != rtcrypto::kBlock) {
+                    tcp_.close(conn);
+                    return;
+                }
+                std::copy(raw_rc.begin(), raw_rc.end(), c.seeded_rc_key.begin());
+                c.has_seeded_rc_key = true;
+                c.skip_tx_bytes = static_cast<std::size_t>(std::stoull(std::string(rest.substr(sp + 1))));
+            } catch (const std::exception&) {
+                tcp_.close(conn);
+                return;
+            }
+            c.tcp_buf.erase(c.tcp_buf.begin(), c.tcp_buf.begin() + static_cast<std::ptrdiff_t>(eol + 2));
+        }
         while (c.tcp_buf.size() >= 3) {
             const std::uint8_t type = c.tcp_buf[0];
             const std::uint16_t len = get_u16_le(c.tcp_buf, 1);
@@ -584,7 +642,7 @@ private:
             }
             c.hello = true;
             c.rsa_key = std::move(chosen);
-            tcp_.send(c.conn, rt_message(kRtServerHello, ExtWriter().u16(negotiated_ver).u16(1).bytes()));
+            send_tcp_wire(c, rt_message(kRtServerHello, ExtWriter().u16(negotiated_ver).u16(1).bytes()));
             return;
         }
         case kRtClientCryptKeyPublic: {
@@ -597,8 +655,12 @@ private:
                 tcp_.close(c.conn);
                 return;
             }
-            const auto rnd = random_bytes(rtcrypto::kBlock);
-            std::copy(rnd.begin(), rnd.end(), c.rc_key.begin());
+            if (c.has_seeded_rc_key) {
+                c.rc_key = c.seeded_rc_key;
+            } else {
+                const auto rnd = random_bytes(rtcrypto::kBlock);
+                std::copy(rnd.begin(), rnd.end(), c.rc_key.begin());
+            }
             while (!rtcrypto::less_than(c.rc_key, c.client_rsa_pub)) c.rc_key[rtcrypto::kBlock - 1] >>= 1;
             rtcrypto::Block block = c.rc_key;
             const std::uint32_t h = rtcrypto::rt_hash(block, rtcrypto::kCtxRsa);
@@ -611,7 +673,7 @@ private:
             out[5] = static_cast<std::uint8_t>(h >> 16);
             out[6] = static_cast<std::uint8_t>(h >> 24);
             std::copy(block.begin(), block.end(), out.begin() + 7);
-            tcp_.send(c.conn, std::move(out));
+            send_tcp_wire(c, std::move(out));
             c.secure = true;
             return;
         }
@@ -619,7 +681,7 @@ private:
         case kRtClientConnectTcp: {
             if (!c.hello || c.connected || (c.secure && (wire_type & rtmsg::kEncrypted) == 0) ||
                 (!c.secure && (wire_type & rtmsg::kEncrypted) != 0) ||
-                (p.size() != 72 && p.size() != 89 && p.size() != 106) || !games::is_psp_syphon(get_i32(p, 4))) {
+                (p.size() != 72 && p.size() != 89 && p.size() != 106) || get_i32(p, 4) <= 0) {
                 char diag[160];
                 std::snprintf(diag, sizeof diag,
                               "sfco dme: invalid connect on conn %u (type=0x%02x secure=%d len=%zu)",
@@ -682,7 +744,7 @@ private:
             put_u16_le(notify, 0, c.dme_player_id);
             put_str(notify, 6, 16, ipv4_text(c.peer_ip));
             std::copy(c.client_rsa_pub.begin(), c.client_rsa_pub.end(), notify.begin() + 22);
-            for (const auto& [id, other] : clients_) {
+            for (auto& [id, other] : clients_) {
                 if (id != c.conn && other.ready && other.world_id == c.world_id) {
                     send_tcp_ctrl(other, kRtServerConnectNotify, notify);
                     std::vector<std::uint8_t> existing_notify(86, 0);
@@ -945,8 +1007,10 @@ private:
 
     std::string public_ip_;
     std::uint32_t bind_ip_ = 0;
+    std::uint32_t udp_bind_ip_ = 0;
     std::uint16_t tcp_port_ = 10074;
     std::uint16_t udp_base_port_ = 50100;
+    bool expect_proxy_line_ = false;
     std::vector<std::shared_ptr<const rtcrypto::RsaKey>> sfco_keys_;
     std::shared_ptr<const rtcrypto::RsaKey> fallback_key_;
     LogFn log_;

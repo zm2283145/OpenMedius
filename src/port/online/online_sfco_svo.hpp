@@ -144,6 +144,12 @@ public:
     void attach(OmegaServer* server) { server_ = server; }
     void set_data_guard(DataGuardFn guard) { data_guard_ = std::move(guard); }
     void set_sfdm_http_port(std::uint16_t port) { sfdm_http_port_ = port; }
+    void expect_proxy_line(bool on) { expect_proxy_line_ = on; }
+    void set_advertised_ports(std::uint16_t http_port, std::uint16_t https_port, std::uint16_t sfdm_port = 0) {
+        advertised_http_port_ = http_port;
+        advertised_https_port_ = https_port;
+        advertised_sfdm_port_ = sfdm_port;
+    }
     bool start(std::string* error);
     void poll(int timeout_ms = 0);
 
@@ -205,6 +211,10 @@ private:
     std::uint16_t http_port_ = 0;
     std::uint16_t sfdm_http_port_ = 0;
     std::uint16_t https_port_ = 0;
+    std::uint16_t advertised_http_port_ = 0;
+    std::uint16_t advertised_https_port_ = 0;
+    std::uint16_t advertised_sfdm_port_ = 0;
+    bool expect_proxy_line_ = false;
     bool sfdm_http_open_ = false;
     bool https_open_ = false;
     std::optional<rtcrypto::SfcoCertKey> tls_identity_;

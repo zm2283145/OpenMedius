@@ -1114,6 +1114,8 @@ std::string WebAdmin::action(const std::map<std::string, std::string>& form, con
             if (st != "online" && st != "maintenance" && st != "disabled")
                 return bad("game_module: status must be online, maintenance, or disabled");
             line = "gamemodule status " + gid + " " + st;
+        } else if (op == "start" || op == "stop" || op == "shutdown" || op == "restart") {
+            line = "gamemodule " + std::string(op == "shutdown" ? "stop" : op) + " " + gid;
         } else if (op == "drain") {
             line = "gamemodule drain " + gid;
         } else if (op == "set_pool") {
@@ -1693,6 +1695,8 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
     }
     auto account_name = [&](std::uint32_t id) {
         if (const Account* a = srv.accounts_view().find(id)) return a->name;
+        if (const auto p = by_account.find(id); p != by_account.end() && !p->second->name.empty())
+            return p->second->name;
         return "#" + std::to_string(id);
     };
     JsonWriter w;
@@ -1842,6 +1846,7 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
         mod_players["reobf1"] += ob_snap.reobf1.online_players;
         mod_players["reobf2"] += ob_snap.reobf2.online_players;
     }
+    const auto& winfos = srv.worker_infos();
     for (const auto& gm : srv.config().game_modules) {
         if (!games.empty() && !games.contains(gm.id)) continue;
         std::size_t active_m = mod_worlds[gm.id].size();
@@ -1849,6 +1854,8 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
             if (gm.id == "reobf1") active_m += ob_snap.reobf1.open_rooms + ob_snap.reobf1.active_matches;
             else if (gm.id == "reobf2") active_m += ob_snap.reobf2.open_rooms + ob_snap.reobf2.active_matches;
         }
+        const auto wit = winfos.find(gm.id);
+        const bool w_sup = (wit != winfos.end() && wit->second.supervised);
         w.begin_object()
             .key("id").str(gm.id)
             .key("name").str(gm.name)
@@ -1860,6 +1867,13 @@ std::string WebAdmin::status_json(bool include_admin, const std::set<std::string
             .key("regions_label").str(gm.regions_label)
             .key("cover_url").str(gm.cover_url)
             .key("supported_fields").str(gm.supported_fields)
+            .key("worker_supervised").boolean(w_sup)
+            .key("worker_state").str(w_sup ? wit->second.state : std::string("in_process"))
+            .key("worker_pid").num(w_sup ? wit->second.pid : 0)
+            .key("worker_started_at").num(w_sup ? wit->second.started_at : 0)
+            .key("worker_restarts").num(w_sup ? wit->second.restarts : 0)
+            .key("worker_binary").str(w_sup ? wit->second.binary_path : std::string{})
+            .key("worker_memory").str(w_sup ? wit->second.memory : std::string{})
             .key("online_players").num(mod_players[gm.id])
             .key("authenticated_connections").num(mod_players[gm.id])
             .key("active_matches").num(active_m)

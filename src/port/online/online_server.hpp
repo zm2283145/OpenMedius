@@ -73,6 +73,16 @@ struct ServerConfig {
     std::uint16_t sfco_https_port = 0;  // Combat Ops SVO SSL 3.0 HTTPS listener port (0: disabled).
     std::uint16_t sfco_dme_port = 0;    // Combat Ops DME TCP relay port (0: lobby-only).
     std::uint16_t sfco_dme_udp_base = 50100;
+    // Process-isolated per-module workers (`worker_isolation=1` / `--supervisor`, `--module-worker <game_id>`):
+    bool worker_isolation = false;
+    std::uint16_t advertised_port = 0;
+    std::uint16_t advertised_original_port = 0;
+    std::uint16_t advertised_sfco_port = 0;
+    std::uint16_t advertised_sfco_dme_port = 0;
+    std::uint16_t advertised_uya_dme_port = 0;
+    std::uint32_t world_id_base = 1;
+    std::uint32_t world_id_max = 0;
+    std::uint32_t channel_id_base = 1;
     // 134on7 (ONLINE.md §8.7, online_rt.hpp nat_service_answer): the UDP port of the NAT service an original MGCL host
     // resolves its public address with before its ServerAuthentication (0: none; the MGCL SessionBegin answer then
     // names no NAT service and the original host cannot create a game). omega_server opens it next to original_port.
@@ -375,6 +385,7 @@ struct ServerGame {
         std::string text;  // "<sender>: \x12<msg>"
     };
     std::vector<OverlayLine> overlay_lines;  // active bottom-left scrolling lines (newest first, max 4)
+    bool from_worker = false;  // populated from an isolated module worker snapshot
 };
 
 struct ServerPlayer {
@@ -518,6 +529,7 @@ public:
         std::int32_t app_id = 0, max_players = 0;
         std::uint32_t generic_field_1 = 0, generic_field_2 = 0, generic_field_3 = 0, generic_field_4 = 0;
         std::int32_t generic_field_level = 0;
+        bool from_worker = false;
     };
     const std::map<std::uint32_t, ServerChannel>& channels_view() const { return channels_; }
     std::size_t channel_member_count(std::uint32_t id) const;
@@ -670,6 +682,35 @@ public:
     void set_outbreak_motd_hook(OutbreakMotdHook hook) { outbreak_motd_hook_ = std::move(hook); }
     bool set_outbreak_motd(std::string_view game_id, std::string_view motd);
     bool register_or_verify_outbreak_account(std::string_view name, std::string_view password, bool is_register);
+
+    // Process-isolated per-module worker runtime metadata, binary snapshot export/import, and lifecycle hooks:
+    struct ModuleWorkerInfo {
+        bool supervised = false;
+        std::string state = "in_process";  // "in_process" | "running" | "starting" | "stopped" | "crashed"
+        std::uint32_t pid = 0;
+        std::uint64_t started_at = 0;
+        std::uint32_t restarts = 0;
+        std::string binary_path;
+        std::string memory;
+    };
+    struct WorkerSnapshotData {
+        std::string module_id;
+        ModuleWorkerInfo info;
+        std::vector<AdminSessionView> sessions;
+        std::vector<ServerGame> games;
+        std::vector<std::pair<ServerChannel, std::size_t>> channels;
+        std::optional<OutbreakModuleView> outbreak;
+    };
+    std::vector<std::uint8_t> export_worker_snapshot(std::string_view module_id, const ModuleWorkerInfo& info) const;
+    static std::optional<WorkerSnapshotData> import_worker_snapshot(std::span<const std::uint8_t> bytes);
+    void set_worker_snapshots(const std::map<std::string, WorkerSnapshotData>& snapshots,
+                              const std::map<std::string, ModuleWorkerInfo>& all_infos);
+    const std::map<std::string, ModuleWorkerInfo>& worker_infos() const { return worker_infos_; }
+    using ModuleControlHook =
+        std::function<std::optional<std::string>(std::string_view op, std::string_view game_id, std::string_view arg)>;
+    void set_module_control_hook(ModuleControlHook hook) { module_control_hook_ = std::move(hook); }
+    void reload_policy_from_disk();
+    void reload_psp_stats(bool prefer_memory_on_tie = false) const;
 
     bool set_account_staff_role(std::string_view name, std::string_view role, std::string_view game,
                                 std::string_view who, std::string& error,
@@ -1367,6 +1408,11 @@ private:
         std::string reason;
         std::uint64_t last_warned = ~0ull;  // the seconds-left mark last warned at
     } stop_;
+    std::uint32_t allocate_world_id();
+    std::map<std::string, ModuleWorkerInfo> worker_infos_;
+    std::vector<AdminSessionView> worker_sessions_;
+    std::map<std::uint32_t, std::size_t> worker_channel_counts_;
+    ModuleControlHook module_control_hook_;
     std::string stop_command(const std::vector<std::string>& w, std::string_view line, bool restart);
     std::string social_command(const std::vector<std::string>& w);
 };

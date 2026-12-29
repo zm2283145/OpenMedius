@@ -528,7 +528,7 @@ void RtSession::message(std::uint8_t type, std::span<const std::uint8_t> p, Outp
     case rtmsg::ClientConnectTcp:
     case rtmsg::ClientConnectUdp: {
         if (sfco_hello_) {
-            if ((p.size() != 72 && p.size() != 89 && p.size() != 106) || !games::is_psp_syphon(get_i32(p, 4))) {
+            if ((p.size() != 72 && p.size() != 89 && p.size() != 106) || get_i32(p, 4) <= 0) {
                 char diag[128];
                 std::snprintf(diag, sizeof diag, "rt: invalid Combat Ops connect (len=%zu app=%d), closing",
                               p.size(), p.size() >= 8 ? static_cast<int>(get_i32(p, 4)) : 0);

@@ -14,6 +14,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -209,6 +210,49 @@ void RotatingLog::write_line(std::string_view line) {
     std::fputc('\n', f_);
     std::fflush(f_);
     size_ += n;
+}
+
+CrossProcessFileLock::CrossProcessFileLock(const std::filesystem::path& lock_path) {
+    if (lock_path.empty()) return;
+    std::error_code ec;
+    if (lock_path.has_parent_path()) std::filesystem::create_directories(lock_path.parent_path(), ec);
+#ifdef _WIN32
+    HANDLE h = CreateFileW(lock_path.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    OVERLAPPED ov{};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov)) {
+        CloseHandle(h);
+        return;
+    }
+    handle_ = h;
+#else
+    const int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd < 0) return;
+    while (::flock(fd, LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            ::close(fd);
+            return;
+        }
+    }
+    fd_ = fd;
+#endif
+}
+
+CrossProcessFileLock::~CrossProcessFileLock() {
+#ifdef _WIN32
+    if (handle_) {
+        OVERLAPPED ov{};
+        (void)UnlockFileEx(static_cast<HANDLE>(handle_), 0, 1, 0, &ov);
+        CloseHandle(static_cast<HANDLE>(handle_));
+    }
+#else
+    if (fd_ >= 0) {
+        (void)::flock(fd_, LOCK_UN);
+        ::close(fd_);
+    }
+#endif
 }
 
 }  // namespace omega::online

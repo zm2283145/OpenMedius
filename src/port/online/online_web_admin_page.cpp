@@ -289,6 +289,7 @@ constexpr const char* kBody = R"HTML(<body>
           <h2>Ratchet &amp; Clank: Up Your Arsenal (Native OpenMedius)</h2>
           <p id="uyaState" class="mute">Native C++ Medius &amp; DME server active…</p>
           <p id="uyaCounts" aria-live="polite"></p>
+          <div id="uyaWorkerActions" class="module-actions"></div>
         </div>
         <div id="uyaPlayersSection">
           <h3>Connected players</h3>
@@ -1161,7 +1162,10 @@ function renderModules(modules) {
   }
   native.forEach((gm, index) => {
     const open = grid.children[index].firstElementChild;
-    [moduleStatus(gm.status), gm.name, `${gm.online_players ?? "—"} players · ${gm.authenticated_connections ?? "—"} authenticated connections · ${gm.active_matches ?? "—"} active matches`,
+    const workerTag = gm.worker_supervised
+      ? (gm.worker_state === "running" ? ` · PID ${gm.worker_pid}` : ` · Worker ${gm.worker_state}`)
+      : "";
+    [moduleStatus(gm.status) + workerTag, gm.name, `${gm.online_players ?? "—"} players · ${gm.authenticated_connections ?? "—"} authenticated connections · ${gm.active_matches ?? "—"} active matches`,
       gm.regions_label || gm.platform_family || gm.id].forEach((label, i) => { open.children[i].textContent = label; });
   });
   const gm = modules.find(m => m.id === currentModule);
@@ -1169,18 +1173,42 @@ function renderModules(modules) {
   const config = $("moduleConfig");
   const ob = lastStatus?.policy?.outbreak;
   const obMotd = gm.id === "reobf1" ? (ob?.f1_motd || "") : gm.id === "reobf2" ? (ob?.f2_motd || "") : "";
-  const signature = JSON.stringify([moduleTab, gm.id, gm.name, gm.status, gm.separate_users, gm.pool_mode, gm.pool_endpoint, ob?.running, obMotd]);
+  const signature = JSON.stringify([moduleTab, gm.id, gm.name, gm.status, gm.separate_users, gm.pool_mode, gm.pool_endpoint,
+    gm.worker_supervised, gm.worker_state, gm.worker_pid, gm.worker_restarts, gm.worker_binary, ob?.running, obMotd]);
   if (config.dataset.signature === signature) return;
   config.dataset.signature = signature;
   const moduleAction = (operation, options) => ({action:"game_module", operation, game_id:gm.id, ...options});
   const setStatus = (status, question) => act(moduleAction("set_status", {status}), question);
   const actions = el("div", null, "module-actions");
-  config.replaceChildren(el("p", moduleStatus(gm.status) + " · " + (gm.separate_users ? "Isolated users" : "Shared users") +
-    " · " + (gm.pool_mode === "remote" ? "Pool: " + gm.pool_endpoint : "Local node"), "mute"),
-    el("p", "Disable closes only this module's rooms. Re-enable restores its routing. A process shutdown or restart affects all native games and is available under Server operations.", "mute"), actions);
+  const nowSec = lastStatus?.server?.now || 0;
+  const workerDetail = gm.worker_supervised
+    ? ("Worker: " + gm.worker_state +
+       (gm.worker_pid ? ` (PID ${gm.worker_pid}` + (gm.worker_started_at && nowSec > gm.worker_started_at ? `, up ${dur(nowSec - gm.worker_started_at)}` : "") + ")" : "") +
+       (gm.worker_restarts ? ` · ${gm.worker_restarts} restart${gm.worker_restarts === 1 ? "" : "s"}` : "") +
+       (gm.worker_binary ? ` · ${gm.worker_binary}` : "") +
+       (gm.worker_memory ? ` · ${gm.worker_memory}` : ""))
+    : "Worker: in-process (standalone mode)";
+  const helpNote = gm.worker_supervised
+    ? "Isolated worker process: starting, restarting, shutting down, or placing this module in maintenance never interrupts any other running game."
+    : "Disable closes only this module's rooms. Enable worker_isolation=1 in omega_server.cfg for per-module OS process isolation.";
+  config.replaceChildren(
+    el("p", moduleStatus(gm.status) + " · " + (gm.separate_users ? "Isolated users" : "Shared users") +
+      " · " + (gm.pool_mode === "remote" ? "Pool: " + gm.pool_endpoint : "Local node"), "mute"),
+    el("p", workerDetail, "mute"),
+    el("p", helpNote, "mute"),
+    actions);
+  if (gm.worker_supervised) {
+    if (gm.worker_state !== "running") {
+      actions.append(btn("Start module", "primary", () => act(moduleAction("start"))));
+    } else {
+      actions.append(
+        btn("Restart module", "primary", () => act(moduleAction("restart"), "Restart " + gm.name + " worker process? Other running games will not be affected.")),
+        btn("Shutdown module", "danger", () => act(moduleAction("stop"), "Shut down " + gm.name + " worker process? Other running games will not be affected.")));
+    }
+  }
   if (gm.status !== "online") actions.append(btn("Set online", "primary", () => setStatus("online")));
-  if (gm.status !== "maintenance") actions.append(btn("Maintenance", "", () => setStatus("maintenance", "Block new native rooms for " + gm.name + "?")));
-  if (gm.status !== "disabled") actions.append(btn("Disable module", "danger", () => setStatus("disabled", "Disable native routing and close rooms for " + gm.name + "?")));
+  if (gm.status !== "maintenance") actions.append(btn("Maintenance", "", () => setStatus("maintenance", "Put " + gm.name + " into maintenance mode?")));
+  if (gm.status !== "disabled") actions.append(btn("Disable module", "danger", () => setStatus("disabled", "Disable routing and close rooms for " + gm.name + "?")));
   actions.append(btn("Drain rooms", "danger", () => act(moduleAction("drain"), "Close all native rooms in " + gm.name + " only?")),
     btn(gm.separate_users ? "Share users" : "Isolate users", "", () => act(moduleAction("set_separate_users", {separate_users:gm.separate_users ? "0" : "1"}))),
     btn("Set pool node", "", () => {
@@ -1226,7 +1254,32 @@ function renderUya(uya) {
   $("uyaCounts").textContent = snap
     ? `${activePl} active players · ${snap.connections} authenticated connections · ${snap.active_matches} active matches · ${customRooms} custom room${customRooms === 1 ? "" : "s"}`
     : "";
-  $("uyaCardStatus").textContent = !uya?.configured ? "Not connected" : isNative ? "Online (Native)" : snap ? "Online" : "Activity unavailable";
+  const uyaMod = (lastStatus?.policy?.game_modules || []).find(m => m.id === "rcuya");
+  const uyaWorkerTag = uyaMod?.worker_supervised
+    ? (uyaMod.worker_state === "running" ? ` · PID ${uyaMod.worker_pid}` : ` · Worker ${uyaMod.worker_state}`)
+    : "";
+  $("uyaCardStatus").textContent = (!uya?.configured ? "Not connected" : uyaMod ? moduleStatus(uyaMod.status) : isNative ? "Online (Native)" : snap ? "Online" : "Activity unavailable") + uyaWorkerTag;
+  const uyaActs = $("uyaWorkerActions");
+  if (uyaActs && uyaMod) {
+    const uyaSig = JSON.stringify([uyaMod.status, uyaMod.worker_supervised, uyaMod.worker_state, uyaMod.worker_pid]);
+    if (uyaActs.dataset.sig !== uyaSig) {
+      uyaActs.dataset.sig = uyaSig;
+      uyaActs.replaceChildren();
+      const ua = (operation, opts) => ({action:"game_module", operation, game_id:"rcuya", ...opts});
+      if (uyaMod.worker_supervised) {
+        if (uyaMod.worker_state !== "running") {
+          uyaActs.append(btn("Start UYA worker", "primary", () => act(ua("start"))));
+        } else {
+          uyaActs.append(
+            btn("Restart UYA worker", "primary", () => act(ua("restart"), "Restart UYA worker process? Other running games will not be affected.")),
+            btn("Shutdown UYA worker", "danger", () => act(ua("stop"), "Shut down UYA worker process? Other running games will not be affected.")));
+        }
+      }
+      if (uyaMod.status !== "online") uyaActs.append(btn("Set online", "primary", () => act(ua("set_status", {status:"online"}))));
+      if (uyaMod.status !== "maintenance") uyaActs.append(btn("Maintenance", "", () => act(ua("set_status", {status:"maintenance"}), "Put Ratchet & Clank: UYA into maintenance mode?")));
+      uyaActs.append(btn("Drain rooms", "danger", () => act(ua("drain"), "Close all active UYA rooms?")));
+    }
+  }
   $("uyaCardCounts").textContent = $("uyaCounts").textContent || "No live counts from this server";
   $("uyaMenuUnavailable").classList.toggle("hidden", !uya?.configured || Boolean(uya.menu));
   if (uya?.menu) for (const [, , title, body, titleKey, bodyKey] of uyaPairs) {

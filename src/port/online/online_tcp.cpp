@@ -636,7 +636,7 @@ TcpRawClient::~TcpRawClient() {
     if (sock_ != kNone) close_native(sock_);
 }
 
-bool TcpRawClient::start_loopback(std::uint16_t port) {
+bool TcpRawClient::start_connect(std::uint32_t ip, std::uint16_t port) {
     if (sock_ != kNone || !port) return false;
     const auto sock = static_cast<std::intptr_t>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (sock == kNone) return false;
@@ -644,7 +644,7 @@ bool TcpRawClient::start_loopback(std::uint16_t port) {
         close_native(sock);
         return false;
     }
-    const auto addr = make_addr(0x7f000001u, port);
+    const auto addr = make_addr(ip, port);
     const int result = ::connect(as_native(sock), reinterpret_cast<const sockaddr*>(&addr), sizeof addr);
     if (result != 0 && !would_block()) {
         close_native(sock);
@@ -654,6 +654,10 @@ bool TcpRawClient::start_loopback(std::uint16_t port) {
     sock_ = sock;
     connecting_ = result != 0;
     return true;
+}
+
+bool TcpRawClient::start_loopback(std::uint16_t port) {
+    return start_connect(0x7f000001u, port);
 }
 
 bool TcpRawClient::queue(std::span<const std::uint8_t> bytes, std::size_t limit) {

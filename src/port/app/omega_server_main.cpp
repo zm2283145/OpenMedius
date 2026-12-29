@@ -75,6 +75,7 @@
 #include <umbrellanet/openmedius_adapter.hpp>
 #endif
 #include "online_workers.hpp"
+#include "omega_module_supervisor.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -700,6 +701,7 @@ int usage() {
                  "               [--umbrellanet-http-port N] [--umbrellanet-https-port N]\n"
                  "               [--umbrellanet-tls-cert FILE] [--umbrellanet-tls-key FILE]\n"
                  "               [--umbrellanet-f1-patch FILE] [--umbrellanet-verbose-wire]\n"
+                 "               [--supervisor | --no-supervisor] [--module-worker GAME_ID]\n"
                  "  omega_server check [the server's options]   (validate the config and the stores, change nothing)\n"
                  "  omega_server sfco-prelogin --bind PRIVATE_IPV4 [--run-seconds N] [--original-rt-key FILE]\n"
                  "  omega_server uya-transport-probe --bind IP --original-port N --original-rt-key FILE [--run-seconds N]\n"
@@ -795,6 +797,10 @@ struct CommandLine {
     int umbrellanet_https_port_override = -1;
     std::optional<std::string> umbrellanet_tls_cert, umbrellanet_tls_key, umbrellanet_f1_patch;
     std::optional<bool> umbrellanet_verbose_wire;
+    std::optional<bool> supervisor_override;
+    std::optional<std::string> module_worker;
+    std::uint32_t worker_index = 0;
+    std::optional<modular::AdvertisedPorts> advertised_ports;
 };
 
 Settings load_settings(const CommandLine& cl, bool write_policy = true) {
@@ -971,6 +977,8 @@ Settings load_settings(const CommandLine& cl, bool write_policy = true) {
     if (cl.umbrellanet_tls_key) cfg.umbrellanet_tls_key = *cl.umbrellanet_tls_key;
     if (cl.umbrellanet_f1_patch) cfg.umbrellanet_f1_patch_file = *cl.umbrellanet_f1_patch;
     if (cl.umbrellanet_verbose_wire) cfg.umbrellanet_verbose_wire_log = *cl.umbrellanet_verbose_wire;
+    if (cl.supervisor_override) cfg.worker_isolation = *cl.supervisor_override;
+    if (cl.module_worker) cfg.worker_isolation = false;
     if (s.role == "web") {
         s.web.enabled = true;
         s.player_web.enabled = true;
@@ -1630,6 +1638,8 @@ void report_player_snapshots(const Settings& s, const PlayerSnapshots& snapshots
 }
 
 int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode::Run) try {
+    const std::filesystem::path self_exe =
+        modular::resolve_self_executable((argc > 0 && argv && argv[0]) ? argv[0] : "");
     CommandLine cl;
     bool console = !service;
     int run_seconds = 0;
@@ -1778,6 +1788,21 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             else cl.sfco_dme_port_override = parsed;
         }
         else if (a == "--parent-pid") parent_pid = std::strtoul(next().c_str(), nullptr, 10);
+        else if (a == "--supervisor") cl.supervisor_override = true;
+        else if (a == "--no-supervisor") cl.supervisor_override = false;
+        else if (a == "--module-worker") {
+            const std::string v = next();
+            if (v.empty()) return usage();
+            cl.module_worker = v;
+        }
+        else if (a == "--worker-index") {
+            cl.worker_index = static_cast<std::uint32_t>(std::strtoul(next().c_str(), nullptr, 10));
+        }
+        else if (a == "--advertised-ports") {
+            const auto decoded = modular::AdvertisedPorts::decode(next());
+            if (!decoded) return usage();
+            cl.advertised_ports = *decoded;
+        }
         else if (a == "--data-dir") data_dir = next();
         else if (a == "--empty" && mode == ServerMode::Import) import_empty = true;
         else if (a == "--export-dir" && mode == ServerMode::Export) export_dir = next();
@@ -1913,6 +1938,26 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         return bad ? 1 : 0;
     }
 
+    const bool is_worker = cl.module_worker.has_value();
+    const std::string worker_mod = is_worker ? *cl.module_worker : std::string{};
+    const bool is_supervisor = (!is_worker && s.role != "web" && s.cfg.worker_isolation);
+    const bool multi_proc_stores = (is_supervisor || is_worker);
+    if (multi_proc_stores && !s.postgres_service.empty()) {
+        s.postgres_shared = true;
+    }
+    if (is_worker) {
+        console = false;
+        service = true;
+        s.dns_port = -1;
+        s.web.enabled = false;
+        s.player_web.enabled = false;
+        s.dnas_control = false;
+        const std::filesystem::path lp(s.log_path);
+        const std::string stem = lp.stem().string().empty() ? "omega_server" : lp.stem().string();
+        const std::string ext = lp.extension().string().empty() ? ".log" : lp.extension().string();
+        s.log_path = (lp.parent_path() / (stem + "_" + worker_mod + ext)).string();
+    }
+
     RotatingLog log_file;
     if (!log_file.open(s.log_path, s.log_max_bytes, s.log_keep))
         std::cerr << "omega_server: cannot open the log " << s.log_path << " (logging to stdout only)\n";
@@ -1921,10 +1966,11 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
     WebAdmin* web_log = nullptr;  // 134web1: the web admin's log tail (set once it exists)
     auto log = [&](const std::string& line) {
         std::lock_guard<std::mutex> lock(log_mutex);
-        const std::string stamped = json_log ? json_log_line(line) : timestamp() + " " + line;
+        const std::string prefixed = is_worker ? ("[" + worker_mod + "] " + line) : line;
+        const std::string stamped = json_log ? json_log_line(prefixed) : timestamp() + " " + prefixed;
         if (!service) std::cout << stamped << "\n" << std::flush;
         log_file.write_line(stamped);
-        if (web_log) web_log->note_log(json_log ? timestamp() + " " + line : stamped);
+        if (web_log) web_log->note_log(json_log ? timestamp() + " " + prefixed : stamped);
     };
 
     std::unique_ptr<PostgresPlayerStore> postgres;
@@ -1940,18 +1986,46 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         log("omega_server: bad bind address " + s.bind_text);
         return 1;
     }
+
+    const bool worker_is_outbreak = is_worker && modular::is_outbreak_module(worker_mod);
+    const bool worker_is_psp =
+        is_worker && (games::is_psp_syphon_game(worker_mod) ||
+                      (!worker_is_outbreak && worker_mod != "sfos" && worker_mod != "rcuya"));
+
     TcpServer tcp;
+    std::optional<modular::PortOrAdminFrontRouter> sup_port_router;
+    std::optional<modular::RtInspectSpliceRouter> sup_mas_router, sup_sfco_mls_router, sup_psp_dme_router;
+    std::optional<modular::DirectTcpSpliceRouter> sup_uya_dme_router;
+    std::optional<modular::SvoFrontRouter> sup_svo_router;
+#ifdef OPENMEDIUS_UMBRELLANET
+    std::optional<modular::OutbreakFrontRouter> sup_outbreak_router;
+#endif
+    std::unique_ptr<modular::ModuleSupervisor> supervisor;
     std::string error;
-    tcp.expect_proxy_line(s.cfg.port_behind_tls);
-    if (s.role != "web" && !tcp.listen(s.cfg.port_behind_tls ? 0x7f000001u : *bind_ip, s.cfg.port, &error)) {
-        std::cerr << "omega_server: listen on " << s.bind_text << ":" << s.cfg.port << " failed: " << error << "\n";
-        log("omega_server: listen on " + s.bind_text + ":" + std::to_string(s.cfg.port) + " failed: " + error);
-        return 1;
+
+    if (is_worker) {
+        if (!worker_is_outbreak) {
+            tcp.expect_proxy_line(true);
+            if (!tcp.listen(0x7f000001u, 0, &error)) {
+                log("worker tcp listen failed: " + error);
+                return 1;
+            }
+        }
+    } else if (!is_supervisor) {
+        tcp.expect_proxy_line(s.cfg.port_behind_tls);
+        if (s.role != "web" && !tcp.listen(s.cfg.port_behind_tls ? 0x7f000001u : *bind_ip, s.cfg.port, &error)) {
+            std::cerr << "omega_server: listen on " << s.bind_text << ":" << std::to_string(s.cfg.port) << " failed: " << error << "\n";
+            log("omega_server: listen on " + s.bind_text + ":" + std::to_string(s.cfg.port) + " failed: " + error);
+            return 1;
+        }
     }
     const std::string first_bind = s.bind_text;
-    const std::uint16_t first_port = s.role == "web" ? s.cfg.port : tcp.port(), first_relay_port = s.cfg.relay_port;
+    std::uint16_t first_port = s.role == "web" ? s.cfg.port : tcp.port();
+    const std::uint16_t first_relay_port = s.cfg.relay_port;
     UdpSocket udp;
-    if (s.role != "web" && (s.cfg.relay_port || relay_any) && !udp.open(*bind_ip, relay_any ? 0 : s.cfg.relay_port, &error)) {
+    const bool want_relay_udp =
+        (!is_supervisor && s.role != "web" && (!is_worker || worker_mod == "sfos") && (s.cfg.relay_port || relay_any));
+    if (want_relay_udp && !udp.open(*bind_ip, relay_any ? 0 : s.cfg.relay_port, &error)) {
         std::cerr << "omega_server: relay UDP port " << s.bind_text << ":" << s.cfg.relay_port << " failed: " << error << "\n";
         log("omega_server: relay UDP port " + std::to_string(s.cfg.relay_port) + " failed: " + error);
         return 1;
@@ -1963,15 +2037,23 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
     TcpServer original, sfco_tcp;
     constexpr std::uint32_t kOriginalConn = 0x40000000u;
     constexpr std::uint32_t kSfcoListenerConn = 0x20000000u;
-    const bool original_open = (s.role != "web" && s.original_port >= 0);
-    if (original_open && !original.listen(*bind_ip, static_cast<std::uint16_t>(s.original_port), &error)) {
-        std::cerr << "omega_server: original-client port " << s.original_port << " failed: " << error << "\n";
-        log("omega_server: original-client port " + std::to_string(s.original_port) + " failed: " + error);
-        return 1;
+    const bool original_open = is_worker ? (!worker_is_outbreak) : (!is_supervisor && s.role != "web" && s.original_port >= 0);
+    if (original_open) {
+        if (is_worker) {
+            original.expect_proxy_line(true);
+            if (!original.listen(0x7f000001u, 0, &error)) {
+                log("worker original-client port failed: " + error);
+                return 1;
+            }
+        } else if (!original.listen(*bind_ip, static_cast<std::uint16_t>(s.original_port), &error)) {
+            std::cerr << "omega_server: original-client port " << s.original_port << " failed: " << error << "\n";
+            log("omega_server: original-client port " + std::to_string(s.original_port) + " failed: " + error);
+            return 1;
+        }
     }
     const bool sfco_shares_original =
-        (original_open && s.sfco_port > 0 && s.original_port > 0 && s.sfco_port == s.original_port);
-    const bool sfco_tcp_open = (s.role != "web" && s.sfco_port >= 0 && !sfco_shares_original);
+        (!is_worker && !is_supervisor && original_open && s.sfco_port > 0 && s.original_port > 0 && s.sfco_port == s.original_port);
+    const bool sfco_tcp_open = (!is_worker && !is_supervisor && s.role != "web" && s.sfco_port >= 0 && !sfco_shares_original);
     if (sfco_tcp_open && !sfco_tcp.listen(*bind_ip, static_cast<std::uint16_t>(s.sfco_port), &error)) {
         std::cerr << "omega_server: sfco-port " << s.sfco_port << " failed: " << error << "\n";
         log("omega_server: sfco-port " + std::to_string(s.sfco_port) + " failed: " + error);
@@ -1987,25 +2069,22 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         std::uint64_t started;
     };
     std::map<std::uint32_t, UyaLobbyPeer> uya_lobby_peers;
-    // The original client refuses a connect accept whose client index is not below the connection's MaxClients
-    // (MsgClientConnectCallback 0x002dfcd8: slot < ctx->x444, else error 0x1c). The MGCL host connection's MaxClients
-    // is D_0048c404 = 32, so with the ever-growing connection id as the index, "Failed to create mission" follows once
-    // ~32 original connections have been made. The index is therefore the lowest one (1..255) no live original
-    // connection holds. A connection silent for kRtIdleMs (the client echoes about every 15 s) is closed so a vanished
-    // console does not keep its index.
     struct RtLive {
         std::uint16_t index = 0;
         std::uint32_t peer_ip = 0;
         std::uint64_t last_ms = 0;
         bool closing = false;
+        bool seed_checked = false;
+        std::size_t skip_tx_bytes = 0;
+        std::vector<std::uint8_t> seed_buf;
     };
     std::map<std::uint32_t, RtLive> rt_live;
     constexpr std::uint64_t kRtIdleMs = 120000;
-    // 134on7: the NAT service (UDP) for the original MGCL host's address resolution. A port that does not open only
-    // turns it off (logged): the lobby still runs, but an original host cannot create a game.
     UdpSocket nat_socket;
-    if (s.original_port >= 0 && s.nat_port != -1) {
-        const std::uint16_t want = s.nat_port > 0 ? static_cast<std::uint16_t>(s.nat_port) : s.nat_port == -3 ? 0 : original.port();
+    if (!is_worker && s.original_port >= 0 && s.nat_port != -1) {
+        const std::uint16_t fallback_nat =
+            original_open ? original.port() : (s.original_port > 0 ? static_cast<std::uint16_t>(s.original_port) : 0);
+        const std::uint16_t want = s.nat_port > 0 ? static_cast<std::uint16_t>(s.nat_port) : s.nat_port == -3 ? 0 : fallback_nat;
         if (nat_socket.open(*bind_ip, want, &error))
             log("original clients: NAT service on UDP " + s.bind_text + ":" + std::to_string(nat_socket.port()) +
                 " (the MGCL host's address resolution, ONLINE.md 8.7)");
@@ -2161,31 +2240,321 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
     };
     const auto start = std::chrono::steady_clock::now();
 
+    OmegaServer* active_server = nullptr;
+    if (is_supervisor) {
+        if (!sup_port_router.emplace().start(
+                *bind_ip, s.cfg.port, s.cfg.port_behind_tls,
+                [&]() -> std::uint16_t {
+                    const auto* r = supervisor ? supervisor->ready_for("sfos") : nullptr;
+                    return r ? r->port : 0;
+                },
+                {}, {}, &error)) {
+            std::cerr << "omega_server: listen on " << s.bind_text << ":" << std::to_string(s.cfg.port) << " failed: " << error << "\n";
+            log("omega_server: listen on " + s.bind_text + ":" + std::to_string(s.cfg.port) + " failed: " + error);
+            return 1;
+        }
+        first_port = sup_port_router->port();
+
+        auto resolve_rt_worker_port = [&](std::int32_t app_id, bool for_dme) -> std::uint16_t {
+            if (!supervisor) return 0;
+            std::string gid;
+            if (active_server) {
+                gid = active_server->game_id_for_app(app_id);
+            } else if (games::is_sfdm(app_id)) {
+                gid = "sfdm";
+            } else if (games::is_sfls(app_id)) {
+                gid = "sfls";
+            } else if (games::is_sfco(app_id)) {
+                gid = "sfco";
+            } else if (app_id == 10684 || app_id == 10683) {
+                gid = "rcuya";
+            }
+            if (gid.empty() || gid == "sfos") {
+                for (const auto& gm : (active_server ? active_server->config().game_modules : s.cfg.game_modules)) {
+                    if (std::find(gm.app_ids.begin(), gm.app_ids.end(), app_id) != gm.app_ids.end()) {
+                        gid = gm.id;
+                        break;
+                    }
+                }
+                if (gid.empty()) gid = "sfos";
+            }
+            if (active_server) {
+                if (const auto* gm = active_server->find_game_module(gid)) {
+                    if (gm->status == "disabled") return 0;
+                }
+            }
+            const auto* r = supervisor->ready_for(gid);
+            if (!r) return 0;
+            return for_dme ? r->dme_port : r->rt_port;
+        };
+
+        if (s.original_port >= 0) {
+            if (!sup_mas_router.emplace().start(
+                    *bind_ip, static_cast<std::uint16_t>(s.original_port), false, rt_key, sfco_rt.rsa_keys,
+                    [resolve_rt_worker_port](std::int32_t app_id) { return resolve_rt_worker_port(app_id, false); },
+                    &error)) {
+                std::cerr << "omega_server: original-client port " << s.original_port << " failed: " << error << "\n";
+                log("omega_server: original-client port " + std::to_string(s.original_port) + " failed: " + error);
+                return 1;
+            }
+            if (!nat_socket.is_open() && s.nat_port != -1 && s.original_port == 0) {
+                std::string ign;
+                if (nat_socket.open(*bind_ip, 0, &ign))
+                    log("original clients: NAT service on UDP " + s.bind_text + ":" + std::to_string(nat_socket.port()));
+            }
+        }
+        const bool sup_sfco_separate =
+            (s.sfco_port >= 0 && !(s.original_port > 0 && s.sfco_port > 0 && s.sfco_port == s.original_port));
+        if (sup_sfco_separate) {
+            if (!sup_sfco_mls_router.emplace().start(
+                    *bind_ip, static_cast<std::uint16_t>(s.sfco_port), false, rt_key, sfco_rt.rsa_keys,
+                    [resolve_rt_worker_port](std::int32_t app_id) { return resolve_rt_worker_port(app_id, false); },
+                    &error)) {
+                std::cerr << "omega_server: sfco-port " << s.sfco_port << " failed: " << error << "\n";
+                log("omega_server: sfco-port " + std::to_string(s.sfco_port) + " failed: " + error);
+                return 1;
+            }
+        }
+        if (s.original_port >= 0 && !uya_mas_gateway) {
+            const std::uint16_t want_uya_dme = (s.original_port == 0) ? 0 : s.cfg.uya_dme_port;
+            std::string uya_err;
+            if (!sup_uya_dme_router.emplace().start(
+                    *bind_ip, want_uya_dme,
+                    [&]() -> std::uint16_t {
+                        const auto* r = supervisor ? supervisor->ready_for("rcuya") : nullptr;
+                        return r ? r->uya_dme_port : 0;
+                    },
+                    &uya_err)) {
+                if (want_uya_dme == 0 ||
+                    !sup_uya_dme_router->start(
+                        *bind_ip, 0,
+                        [&]() -> std::uint16_t {
+                            const auto* r = supervisor ? supervisor->ready_for("rcuya") : nullptr;
+                            return r ? r->uya_dme_port : 0;
+                        },
+                        &uya_err)) {
+                    log("supervisor: UYA DME router failed: " + uya_err);
+                    sup_uya_dme_router.reset();
+                }
+            }
+        }
+        const bool have_any_psp_key = !sfco_rt.rsa_keys.empty() || rt_key != nullptr;
+        if ((s.original_port >= 0 || s.sfco_port >= 0) && s.sfco_dme_port != -1 &&
+            (have_any_psp_key || s.sfco_dme_port >= 0)) {
+            const bool ephemeral_rt = (sup_sfco_separate && s.sfco_port == 0) || (!sup_sfco_separate && s.original_port == 0);
+            const std::uint16_t want_psp_dme =
+                s.sfco_dme_port > 0 ? static_cast<std::uint16_t>(s.sfco_dme_port)
+                                    : ((s.sfco_dme_port == 0 || ephemeral_rt) ? 0 : 10074);
+            std::string psp_err;
+            if (!sup_psp_dme_router.emplace().start(
+                    *bind_ip, want_psp_dme, true, rt_key, sfco_rt.rsa_keys,
+                    [resolve_rt_worker_port](std::int32_t app_id) { return resolve_rt_worker_port(app_id, true); },
+                    &psp_err)) {
+                if (want_psp_dme == 0 ||
+                    !sup_psp_dme_router->start(
+                        *bind_ip, 0, true, rt_key, sfco_rt.rsa_keys,
+                        [resolve_rt_worker_port](std::int32_t app_id) { return resolve_rt_worker_port(app_id, true); },
+                        &psp_err)) {
+                    log("supervisor: PSP DME router failed: " + psp_err);
+                    sup_psp_dme_router.reset();
+                }
+            }
+        }
+        if (s.sfco_http_port >= 0 || s.sfdm_http_port >= 0) {
+            const std::uint16_t want_http =
+                s.sfco_http_port >= 0 ? static_cast<std::uint16_t>(s.sfco_http_port)
+                                      : static_cast<std::uint16_t>(s.sfdm_http_port);
+            std::uint16_t want_sfdm_http = 0;
+            if (s.sfdm_http_port > 0) want_sfdm_http = static_cast<std::uint16_t>(s.sfdm_http_port);
+            else if (s.sfdm_http_port == -2 && want_http > 0) want_sfdm_http = 10070;
+            std::uint16_t want_https = 0;
+            if (sfco_rt.primary_tls && s.sfco_https_port != -1) {
+                if (s.sfco_https_port > 0) want_https = static_cast<std::uint16_t>(s.sfco_https_port);
+                else if (s.sfco_https_port == 0) {
+                    TcpServer probe;
+                    std::string ign;
+                    if (probe.listen(*bind_ip, 0, &ign)) want_https = probe.port();
+                } else {
+                    want_https = (want_http == 0) ? 0 : 10072;
+                }
+            }
+            std::string svo_err;
+            if (!sup_svo_router.emplace().start(
+                    *bind_ip, want_http, want_sfdm_http, want_https, sfco_rt.primary_tls,
+                    [&](const SfcoHttpRequest& req, std::uint32_t peer_ip) -> std::uint16_t {
+                        if (!supervisor) return 0;
+                        std::string gid = "sfco";
+                        if (req.path.starts_with("/SFO2PSP_SVML/") || req.svo_title_id == 20214 ||
+                            req.host.find("syphonfilterdm") != std::string::npos) {
+                            gid = "sfdm";
+                        } else if (req.path.starts_with("/SFLS_SVML/") || req.svo_title_id == 21514 ||
+                                   req.svo_title_id == 21510 || req.host.find("syphonfilterls") != std::string::npos) {
+                            gid = "sfls";
+                        } else if (active_server) {
+                            const auto sessions = active_server->admin_sessions();
+                            bool found = false;
+                            for (const auto& sess : sessions) {
+                                if (sess.peer_ip == peer_ip &&
+                                    (sess.game_id == "sfls" || sess.game_id == "sfdm" || sess.game_id == "sfco")) {
+                                    gid = sess.game_id;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                // Check AccountID query param across accounts store for MissionListGet/stats routes.
+                                const auto qpos = req.query.find("AccountID=");
+                                if (qpos != std::string::npos) {
+                                    const auto acct_id = static_cast<std::uint32_t>(
+                                        std::strtoul(req.query.c_str() + qpos + 10, nullptr, 10));
+                                    if (acct_id > 0 && acct_id != 10 && acct_id != 12) {
+                                        if (const auto* a = active_server->accounts_view().find(acct_id)) {
+                                            if (!a->game_id.empty() && a->game_id != "all") gid = a->game_id;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        const auto* r = supervisor->ready_for(gid);
+                        return r ? r->svo_port : 0;
+                    },
+                    &svo_err)) {
+                log("supervisor: SVO router failed: " + svo_err);
+                sup_svo_router.reset();
+            }
+        }
+#ifdef OPENMEDIUS_UMBRELLANET
+        if (s.original_port >= 0 && s.cfg.umbrellanet_http_port > 0) {
+            auto resolve_store_path = [](const std::string& p) -> std::string {
+                if (p.empty()) return {};
+                const std::filesystem::path fp(p);
+                return fp.is_absolute() ? fp.string() : (std::filesystem::current_path() / fp).string();
+            };
+            std::string ob_err;
+            if (!sup_outbreak_router.emplace().start(
+                    *bind_ip, s.cfg.public_ip, s.cfg.umbrellanet_http_port, s.cfg.umbrellanet_https_port,
+                    resolve_store_path(s.cfg.umbrellanet_tls_cert), resolve_store_path(s.cfg.umbrellanet_tls_key),
+                    s.cfg.umbrellanet_app01_port, s.cfg.umbrellanet_snap_port, s.cfg,
+                    [&](std::string_view mod_id) -> std::pair<std::uint16_t, std::uint16_t> {
+                        const auto* r = supervisor ? supervisor->ready_for(mod_id) : nullptr;
+                        return r ? std::make_pair(r->ob_http_port, r->ob_snap_port)
+                                 : std::make_pair<std::uint16_t, std::uint16_t>(0, 0);
+                    },
+                    [&](const std::string& line) { log("[umbrellanet-front] " + line); }, &ob_err)) {
+                log("supervisor: Outbreak front router failed: " + ob_err);
+                sup_outbreak_router.reset();
+            }
+        }
+#endif
+        modular::AdvertisedPorts adv;
+        adv.port = sup_port_router ? sup_port_router->port() : s.cfg.port;
+        adv.original_port = sup_mas_router ? sup_mas_router->port() : 0;
+        adv.sfco_port = sup_sfco_mls_router ? sup_sfco_mls_router->port() : adv.original_port;
+        adv.sfco_dme_port = sup_psp_dme_router ? sup_psp_dme_router->port() : 0;
+        adv.uya_dme_port = sup_uya_dme_router ? sup_uya_dme_router->port() : 0;
+        adv.svo_http_port = sup_svo_router ? sup_svo_router->http_port() : 0;
+        adv.svo_https_port = sup_svo_router ? sup_svo_router->https_port() : 0;
+        adv.sfdm_http_port = sup_svo_router ? sup_svo_router->sfdm_http_port() : 0;
+
+        std::vector<std::string> worker_args;
+        if (!cl.config_path.empty()) { worker_args.push_back("--config"); worker_args.push_back(cl.config_path); }
+        if (cl.bind) { worker_args.push_back("--bind"); worker_args.push_back(*cl.bind); }
+        if (cl.public_ip) { worker_args.push_back("--public-ip"); worker_args.push_back(*cl.public_ip); }
+        if (cl.accounts) { worker_args.push_back("--accounts"); worker_args.push_back(*cl.accounts); }
+        if (cl.policy) { worker_args.push_back("--policy"); worker_args.push_back(*cl.policy); }
+        if (cl.log) { worker_args.push_back("--log"); worker_args.push_back(*cl.log); }
+        if (cl.stats) { worker_args.push_back("--stats"); worker_args.push_back(*cl.stats); }
+        if (cl.social) { worker_args.push_back("--social"); worker_args.push_back(*cl.social); }
+        if (cl.log_format) { worker_args.push_back("--log-format"); worker_args.push_back(*cl.log_format); }
+        if (cl.mod_policy) { worker_args.push_back("--mod-policy"); worker_args.push_back(*cl.mod_policy); }
+        if (relay_any) { worker_args.push_back("--relay-port"); worker_args.push_back("any"); }
+        else if (cl.relay_port_override >= 0) {
+            worker_args.push_back("--relay-port");
+            worker_args.push_back(std::to_string(cl.relay_port_override));
+        }
+        if (s.original_port == 0) { worker_args.push_back("--original-port"); worker_args.push_back("any"); }
+        if (s.sfco_dme_port == 0) { worker_args.push_back("--sfco-dme-port"); worker_args.push_back("any"); }
+        if (cl.rt_key) { worker_args.push_back("--original-rt-key"); worker_args.push_back(*cl.rt_key); }
+        if (cl.rt_elf) { worker_args.push_back("--original-rt-elf"); worker_args.push_back(*cl.rt_elf); }
+        for (const auto& p : cl.sfco_rt_elfs) { worker_args.push_back("--sfco-rt-elf"); worker_args.push_back(p); }
+        for (const auto& p : cl.sfls_rt_elfs) { worker_args.push_back("--sfls-rt-elf"); worker_args.push_back(p); }
+        for (const auto& p : cl.sfco_rt_keys) { worker_args.push_back("--sfco-rt-key"); worker_args.push_back(p); }
+        for (const auto& p : cl.sfls_rt_keys) { worker_args.push_back("--sfls-rt-key"); worker_args.push_back(p); }
+        for (const auto& p : cl.sfdm_rt_keys) { worker_args.push_back("--sfdm-rt-key"); worker_args.push_back(p); }
+        if (cl.sfco_missions) { worker_args.push_back("--sfco-missions"); worker_args.push_back(*cl.sfco_missions); }
+        if (cl.sfls_missions) { worker_args.push_back("--sfls-missions"); worker_args.push_back(*cl.sfls_missions); }
+        if (cl.umbrellanet_f1_patch) { worker_args.push_back("--umbrellanet-f1-patch"); worker_args.push_back(*cl.umbrellanet_f1_patch); }
+        if (cl.umbrellanet_verbose_wire) { worker_args.push_back("--umbrellanet-verbose-wire"); }
+
+        supervisor = std::make_unique<modular::ModuleSupervisor>(
+            self_exe, std::filesystem::current_path(), std::move(worker_args), adv, log, unix_now);
+        log("modular worker supervisor active (front-door TCP :" + std::to_string(adv.port) +
+            (adv.original_port ? (", MAS :" + std::to_string(adv.original_port)) : "") +
+            (adv.sfco_port && adv.sfco_port != adv.original_port ? (", PSP MLS :" + std::to_string(adv.sfco_port)) : "") +
+            (adv.uya_dme_port ? (", UYA DME :" + std::to_string(adv.uya_dme_port)) : "") +
+            (adv.sfco_dme_port ? (", PSP DME :" + std::to_string(adv.sfco_dme_port)) : "") +
+            (adv.svo_http_port ? (", SVO HTTP :" + std::to_string(adv.svo_http_port)) : "") +
+            (adv.svo_https_port ? (", SVO HTTPS :" + std::to_string(adv.svo_https_port)) : "") + ")");
+    }
+
     // One pass per server life: an admin `restart` closes every session, reads the settings and the stores again and
     // begins the next pass on the same sockets.
     for (int life = 1;; ++life) {
         (void)first_port;
         (void)first_relay_port;
         ServerConfig cfg = s.cfg;
-        cfg.port = s.role == "web" ? s.cfg.port : tcp.port();
-        cfg.relay_port = udp.is_open() ? udp.port() : 0;
-        cfg.original_port = original_open ? original.port() : 0;
-        cfg.sfco_port = sfco_tcp_open ? sfco_tcp.port() : (sfco_shares_original ? original.port() : 0);
+        const modular::WorkerSlotAssignment worker_slot =
+            is_worker ? modular::slot_for_module(worker_mod, cl.worker_index) : modular::WorkerSlotAssignment{};
+        if (is_worker) {
+            cfg.world_id_base = worker_slot.world_id_base;
+            cfg.world_id_max = worker_slot.world_id_max;
+            cfg.channel_id_base = worker_slot.channel_id_base;
+            if (worker_mod != "sfos") {
+                cfg.p2p_relay_mode = "off";
+                cfg.p2p_relay_udp_base = 0;
+            }
+            if (cl.advertised_ports) {
+                cfg.advertised_port = cl.advertised_ports->port;
+                cfg.advertised_original_port = cl.advertised_ports->original_port;
+                cfg.advertised_sfco_port = cl.advertised_ports->sfco_port;
+                cfg.advertised_sfco_dme_port = cl.advertised_ports->sfco_dme_port;
+                cfg.advertised_uya_dme_port = cl.advertised_ports->uya_dme_port;
+            }
+        }
+        cfg.port = s.role == "web" ? s.cfg.port : (sup_port_router ? sup_port_router->port() : tcp.port());
+        cfg.relay_port = udp.is_open() ? udp.port() : (is_supervisor ? s.cfg.relay_port : 0);
+        cfg.original_port = sup_mas_router ? sup_mas_router->port() : (original_open ? original.port() : 0);
+        cfg.sfco_port = sup_sfco_mls_router
+                            ? sup_sfco_mls_router->port()
+                            : (sup_mas_router ? sup_mas_router->port()
+                                              : (sfco_tcp_open ? sfco_tcp.port() : (sfco_shares_original ? original.port() : 0)));
         cfg.nat_port = nat_socket.is_open() ? nat_socket.port()
                                             : (s.nat_port > 0 ? static_cast<std::uint16_t>(s.nat_port) : 0);
         if (rt_key) cfg.uya_rsa_public_key = rt_key->n;
         std::optional<UyaDmeServer> uya_dme;
-        if (s.original_port >= 0 && !uya_mas_gateway) {
-            const std::uint16_t want_dme = s.original_port == 0 ? 0 : cfg.uya_dme_port;
+        const bool want_local_uya_dme =
+            !is_supervisor && !uya_mas_gateway &&
+            (is_worker ? (worker_mod == "rcuya") : (s.original_port >= 0));
+        if (want_local_uya_dme) {
+            const std::uint16_t want_dme = (is_worker || s.original_port == 0) ? 0 : cfg.uya_dme_port;
             const std::uint16_t want_udp = s.original_port == 0 ? 0 : cfg.uya_dme_udp_base;
-            uya_dme.emplace(cfg.public_ip, *bind_ip, want_dme, want_udp, rt_key, log);
+            const std::uint32_t dme_tcp_bind = is_worker ? 0x7f000001u : *bind_ip;
+            uya_dme.emplace(cfg.public_ip, dme_tcp_bind, want_dme, want_udp, rt_key, log);
+            if (is_worker) {
+                uya_dme->expect_proxy_line(true);
+                uya_dme->set_udp_bind_ip(*bind_ip);
+            }
             std::string dme_err;
             if (uya_dme->start(&dme_err)) {
                 cfg.uya_dme_port = uya_dme->tcp_port();
-                log("native UYA DME: TCP " + first_bind + ":" + std::to_string(cfg.uya_dme_port) +
-                    " + Aux UDP base :" + std::to_string(cfg.uya_dme_udp_base));
+                log("native UYA DME: TCP " + (is_worker ? std::string("127.0.0.1") : first_bind) + ":" +
+                    std::to_string(cfg.uya_dme_port) + " + Aux UDP base :" + std::to_string(want_udp));
             } else if (want_dme != 0) {
-                uya_dme.emplace(cfg.public_ip, *bind_ip, 0, 0, rt_key, log);
+                uya_dme.emplace(cfg.public_ip, dme_tcp_bind, 0, 0, rt_key, log);
+                if (is_worker) {
+                    uya_dme->expect_proxy_line(true);
+                    uya_dme->set_udp_bind_ip(*bind_ip);
+                }
                 if (uya_dme->start(&dme_err)) {
                     cfg.uya_dme_port = uya_dme->tcp_port();
                     log("native UYA DME: TCP " + first_bind + ":" + std::to_string(cfg.uya_dme_port) + " (fallback port)");
@@ -2198,53 +2567,68 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             }
         }
         std::optional<SfcoSvoServer> sfco_svo;
-        const bool want_any_svo = (s.sfco_http_port >= 0 || s.sfdm_http_port >= 0);
-        if (want_any_svo && s.role != "web") {
-            const auto want_http =
-                s.sfco_http_port >= 0 ? static_cast<std::uint16_t>(s.sfco_http_port)
-                                      : static_cast<std::uint16_t>(s.sfdm_http_port);
+        const bool want_any_svo =
+            !is_supervisor && s.role != "web" &&
+            (is_worker ? (worker_is_psp && (s.sfco_http_port >= 0 || s.sfdm_http_port >= 0))
+                       : (s.sfco_http_port >= 0 || s.sfdm_http_port >= 0));
+        if (want_any_svo) {
+            const auto want_http = is_worker
+                ? static_cast<std::uint16_t>(0)
+                : (s.sfco_http_port >= 0 ? static_cast<std::uint16_t>(s.sfco_http_port)
+                                         : static_cast<std::uint16_t>(s.sfdm_http_port));
             std::uint16_t want_sfdm_http = 0;
-            if (s.sfdm_http_port > 0) {
-                want_sfdm_http = static_cast<std::uint16_t>(s.sfdm_http_port);
-            } else if (s.sfdm_http_port == 0 && s.sfco_http_port >= 0) {
-                TcpServer probe_dm;
-                std::string ign;
-                if (probe_dm.listen(*bind_ip, 0, &ign)) want_sfdm_http = probe_dm.port();
-            } else if (s.sfdm_http_port == -2 && want_http > 0) {
-                const bool sfdm_enabled = std::any_of(cfg.game_modules.begin(), cfg.game_modules.end(),
-                                                      [](const auto& gm) {
-                                                          return gm.id == "sfdm" && gm.status != "disabled" &&
-                                                                 gm.pool_mode == "local";
-                                                      });
-                if (sfdm_enabled) want_sfdm_http = 10070;
+            if (!is_worker) {
+                if (s.sfdm_http_port > 0) {
+                    want_sfdm_http = static_cast<std::uint16_t>(s.sfdm_http_port);
+                } else if (s.sfdm_http_port == 0 && s.sfco_http_port >= 0) {
+                    TcpServer probe_dm;
+                    std::string ign;
+                    if (probe_dm.listen(*bind_ip, 0, &ign)) want_sfdm_http = probe_dm.port();
+                } else if (s.sfdm_http_port == -2 && want_http > 0) {
+                    const bool sfdm_enabled = std::any_of(cfg.game_modules.begin(), cfg.game_modules.end(),
+                                                          [](const auto& gm) {
+                                                              return gm.id == "sfdm" && gm.status != "disabled" &&
+                                                                     gm.pool_mode == "local";
+                                                          });
+                    if (sfdm_enabled) want_sfdm_http = 10070;
+                }
             }
             std::uint16_t want_https = 0;
-            if (sfco_rt.primary_tls && s.sfco_https_port != -1) {
+            if (!is_worker && sfco_rt.primary_tls && s.sfco_https_port != -1) {
                 if (s.sfco_https_port > 0) want_https = static_cast<std::uint16_t>(s.sfco_https_port);
-                else if (s.sfco_https_port == 0) want_https = 0;  // OS-picked: pass 10072 with ephemeral fallback or 0
+                else if (s.sfco_https_port == 0) want_https = 0;
                 else want_https = (want_http == 0) ? 0 : 10072;
             }
-            if (sfco_rt.primary_tls && s.sfco_https_port == 0) {
-                // Explicit `any`: pick ephemeral port by passing 10072 or binding 0 directly.
+            if (!is_worker && sfco_rt.primary_tls && s.sfco_https_port == 0) {
                 TcpServer probe_tls;
                 std::string ign;
                 if (probe_tls.listen(*bind_ip, 0, &ign)) want_https = probe_tls.port();
             }
-            sfco_svo.emplace(cfg.public_ip, *bind_ip, want_http, want_https, sfco_rt.primary_tls,
-                             std::filesystem::path{}, log);
-            if (want_sfdm_http > 0) sfco_svo->set_sfdm_http_port(want_sfdm_http);
+            sfco_svo.emplace(cfg.public_ip, is_worker ? 0x7f000001u : *bind_ip, want_http, want_https,
+                             sfco_rt.primary_tls, std::filesystem::path{}, log);
+            if (is_worker) {
+                sfco_svo->expect_proxy_line(true);
+                if (cl.advertised_ports) {
+                    sfco_svo->set_advertised_ports(cl.advertised_ports->svo_http_port,
+                                                   cl.advertised_ports->svo_https_port,
+                                                   cl.advertised_ports->sfdm_http_port);
+                }
+            } else if (want_sfdm_http > 0) {
+                sfco_svo->set_sfdm_http_port(want_sfdm_http);
+            }
             std::string svo_err;
             if (sfco_svo->start(&svo_err)) {
                 cfg.sfco_start_port = sfco_svo->http_port();
                 cfg.sfdm_start_port = sfco_svo->sfdm_http_port();
                 cfg.sfco_https_port = sfco_svo->https_port();
-                log("Combat Ops SVO: HTTP " + first_bind + ":" + std::to_string(cfg.sfco_start_port) +
+                log("Combat Ops SVO: HTTP " + (is_worker ? std::string("127.0.0.1") : first_bind) + ":" +
+                    std::to_string(cfg.sfco_start_port) +
                     (cfg.sfdm_start_port && cfg.sfdm_start_port != cfg.sfco_start_port
                          ? (" + Dark Mirror SVO :" + std::to_string(cfg.sfdm_start_port))
                          : "") +
                     (cfg.sfco_https_port
                          ? (" + SSL 3.0 HTTPS :" + std::to_string(cfg.sfco_https_port))
-                         : " (SVO_STATE fallback mode)"));
+                         : (is_worker ? " (behind supervisor)" : " (SVO_STATE fallback mode)")));
             } else {
                 sfco_svo.reset();
                 cfg.sfco_start_port = 0;
@@ -2252,26 +2636,46 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 cfg.sfco_https_port = 0;
                 log("Combat Ops SVO listener failed: " + svo_err);
             }
+        } else if (sup_svo_router) {
+            cfg.sfco_start_port = sup_svo_router->http_port();
+            cfg.sfdm_start_port = sup_svo_router->sfdm_http_port();
+            cfg.sfco_https_port = sup_svo_router->https_port();
         } else {
             cfg.sfco_start_port = 0;
             cfg.sfdm_start_port = 0;
             cfg.sfco_https_port = 0;
         }
+        if (sup_uya_dme_router) {
+            cfg.uya_dme_port = sup_uya_dme_router->port();
+        }
         std::optional<SfcoDmeServer> sfco_dme;
         const bool have_any_sfco_key = !sfco_rt.rsa_keys.empty() || rt_key != nullptr;
-        if ((original_open || sfco_tcp_open) && s.role != "web" && s.sfco_dme_port != -1 &&
-            (have_any_sfco_key || s.sfco_dme_port >= 0)) {
-            const bool ephemeral_rt = (sfco_tcp_open && s.sfco_port == 0) || (!sfco_tcp_open && s.original_port == 0);
-            const std::uint16_t want_dme =
-                s.sfco_dme_port > 0 ? static_cast<std::uint16_t>(s.sfco_dme_port)
-                                    : ((s.sfco_dme_port == 0 || ephemeral_rt) ? 0 : 10074);
-            const std::uint16_t want_udp = (want_dme == 0) ? 0 : cfg.sfco_dme_udp_base;
-            sfco_dme.emplace(cfg.public_ip, *bind_ip, want_dme, want_udp, sfco_rt.rsa_keys, rt_key, log);
+        const bool want_local_psp_dme =
+            !is_supervisor && s.role != "web" && s.sfco_dme_port != -1 &&
+            (is_worker ? (worker_is_psp && (have_any_sfco_key || s.sfco_dme_port >= 0))
+                       : ((original_open || sfco_tcp_open) && (have_any_sfco_key || s.sfco_dme_port >= 0)));
+        if (want_local_psp_dme) {
+            const bool ephemeral_rt = !is_worker &&
+                ((sfco_tcp_open && s.sfco_port == 0) || (!sfco_tcp_open && s.original_port == 0));
+            const std::uint16_t want_dme = is_worker
+                ? static_cast<std::uint16_t>(0)
+                : (s.sfco_dme_port > 0 ? static_cast<std::uint16_t>(s.sfco_dme_port)
+                                       : ((s.sfco_dme_port == 0 || ephemeral_rt) ? 0 : 10074));
+            const bool ephemeral_udp = (s.original_port == 0 || s.sfco_dme_port == 0 || cfg.sfco_dme_udp_base == 0);
+            const std::uint16_t want_udp = ephemeral_udp
+                ? static_cast<std::uint16_t>(0)
+                : static_cast<std::uint16_t>(cfg.sfco_dme_udp_base + (is_worker ? worker_slot.psp_dme_udp_offset : 0));
+            sfco_dme.emplace(cfg.public_ip, is_worker ? 0x7f000001u : *bind_ip, want_dme, want_udp,
+                             sfco_rt.rsa_keys, rt_key, log);
+            if (is_worker) {
+                sfco_dme->expect_proxy_line(true);
+                sfco_dme->set_udp_bind_ip(*bind_ip);
+            }
             std::string sfco_dme_err;
             if (sfco_dme->start(&sfco_dme_err)) {
                 cfg.sfco_dme_port = sfco_dme->tcp_port();
-                log("Combat Ops DME: TCP " + first_bind + ":" + std::to_string(cfg.sfco_dme_port) +
-                    " + Aux UDP base :" + std::to_string(want_udp));
+                log("Combat Ops DME: TCP " + (is_worker ? std::string("127.0.0.1") : first_bind) + ":" +
+                    std::to_string(cfg.sfco_dme_port) + " + Aux UDP base :" + std::to_string(want_udp));
             } else if (want_dme != 0) {
                 sfco_dme.emplace(cfg.public_ip, *bind_ip, 0, 0, sfco_rt.rsa_keys, rt_key, log);
                 if (sfco_dme->start(&sfco_dme_err)) {
@@ -2286,6 +2690,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 sfco_dme.reset();
                 cfg.sfco_dme_port = 0;
             }
+        } else if (sup_psp_dme_router) {
+            cfg.sfco_dme_port = sup_psp_dme_router->port();
         } else {
             cfg.sfco_dme_port = 0;
         }
@@ -2353,7 +2759,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             accounts, cfg,
             [&](std::uint32_t conn, std::vector<std::uint8_t> frame) {
                 if (!(conn & kOriginalConn)) {
-                    tcp.send(conn, std::move(frame));
+                    if (sup_port_router) sup_port_router->send_local(conn, std::move(frame));
+                    else tcp.send(conn, std::move(frame));
                     return;
                 }
                 const std::uint32_t rt_id = conn & ~kOriginalConn;
@@ -2384,15 +2791,81 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                     if (rt_id & kSfcoListenerConn) sfco_tcp.close(rt_id & ~kSfcoListenerConn);
                     else original.close(rt_id);
                 } else {
-                    tcp.close(conn);
+                    if (sup_port_router) sup_port_router->close_local(conn);
+                    else tcp.close(conn);
                 }
             },
             log, unix_now);
+        active_server = &server;
+        struct ActiveServerReset {
+            OmegaServer*& ptr;
+            ~ActiveServerReset() { ptr = nullptr; }
+        } active_server_reset{active_server};
         server.set_p2p_relay_bind_ip(*bind_ip);
+
+        // Track file timestamps/sizes in file-backed multi-process mode (`worker_isolation=1` without PostgreSQL)
+        // so supervisor + module workers serialize updates cleanly via `CrossProcessFileLock`.
+        struct FileStamp {
+            std::filesystem::file_time_type mtime{};
+            std::uintmax_t size = 0;
+            bool valid = false;
+            bool operator==(const FileStamp&) const = default;
+            static FileStamp read(const std::string& p) {
+                FileStamp st;
+                if (p.empty()) return st;
+                std::error_code ec;
+                const auto wt = std::filesystem::last_write_time(p, ec);
+                if (ec) return st;
+                const auto sz = std::filesystem::file_size(p, ec);
+                if (ec) return st;
+                st.mtime = wt;
+                st.size = sz;
+                st.valid = true;
+                return st;
+            }
+        };
+        FileStamp acc_stamp = FileStamp::read(s.accounts_path);
+        FileStamp st_stamp = FileStamp::read(s.stats_path);
+        FileStamp soc_stamp = FileStamp::read(s.social_path);
+        const std::filesystem::path shared_file_lock_path =
+            std::filesystem::path(s.accounts_path.empty() ? "omega_accounts.txt" : s.accounts_path).string() + ".lock";
+
         // Socket callbacks enqueue replies; commit before the poller can put them on the wire.
         auto update_player_data = [&](const auto& action) {
             if (!s.postgres_shared) {
+                if (!multi_proc_stores) {
+                    action();
+                    return;
+                }
+                CrossProcessFileLock flock(shared_file_lock_path);
+                const FileStamp cur_acc = FileStamp::read(s.accounts_path);
+                const FileStamp cur_st = FileStamp::read(s.stats_path);
+                const FileStamp cur_soc = FileStamp::read(s.social_path);
+                bool reloaded_acc = false;
+                try {
+                    if (cur_acc.valid && !(cur_acc == acc_stamp)) {
+                        accounts.load();
+                        acc_stamp = cur_acc;
+                        reloaded_acc = true;
+                    }
+                    if (cur_st.valid && !(cur_st == st_stamp)) {
+                        server.stats().load();
+                        st_stamp = cur_st;
+                    }
+                    if (cur_soc.valid && !(cur_soc == soc_stamp)) {
+                        server.social().load();
+                        soc_stamp = cur_soc;
+                    }
+                } catch (const std::exception& e) {
+                    log("omega_server: file-store reload warning: " + std::string(e.what()));
+                }
+                if (reloaded_acc) server.reconcile_shared_accounts();
+                server.recover_deleted_accounts();
                 action();
+                server.flush_player_data();
+                acc_stamp = FileStamp::read(s.accounts_path);
+                st_stamp = FileStamp::read(s.stats_path);
+                soc_stamp = FileStamp::read(s.social_path);
                 return;
             }
             try {
@@ -2414,29 +2887,44 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
 #ifdef OPENMEDIUS_UMBRELLANET
         std::unique_ptr<umbrellanet::openmedius::EmbeddedHost> outbreak_host;
         auto outbreak_next_sync = std::chrono::steady_clock::now();
-        if (s.role != "web" && s.original_port >= 0 && server.config().umbrellanet_http_port > 0) {
+        const bool want_local_outbreak =
+            !is_supervisor && s.role != "web" && server.config().umbrellanet_http_port > 0 &&
+            (is_worker ? worker_is_outbreak : (s.original_port >= 0));
+        if (want_local_outbreak) {
             auto resolve_store_path = [](const std::string& p) -> std::string {
                 if (p.empty()) return {};
                 const std::filesystem::path fp(p);
                 return fp.is_absolute() ? fp.string() : (std::filesystem::current_path() / fp).string();
             };
+            auto per_mod_path = [&](const std::string& raw, const std::string& mod_id) -> std::string {
+                const std::string base = resolve_store_path(raw);
+                if (base.empty() || !is_worker) return base;
+                const std::filesystem::path bp(base);
+                const std::filesystem::path mp =
+                    bp.parent_path() / (bp.stem().string() + "_" + mod_id + bp.extension().string());
+                std::error_code ec;
+                if (!std::filesystem::exists(mp, ec) && std::filesystem::exists(bp, ec)) {
+                    std::filesystem::copy_file(bp, mp, std::filesystem::copy_options::skip_existing, ec);
+                }
+                return mp.string();
+            };
             umbrellanet::ServerOptions unet_opts;
             unet_opts.bind_ip = first_bind;
             unet_opts.public_ip = cfg.public_ip;
-            unet_opts.http_port = server.config().umbrellanet_http_port;
-            unet_opts.https_port = server.config().umbrellanet_https_port;
-            unet_opts.enable_https = (unet_opts.https_port > 0);
+            unet_opts.http_port = is_worker ? 0 : server.config().umbrellanet_http_port;
+            unet_opts.https_port = is_worker ? 0 : server.config().umbrellanet_https_port;
+            unet_opts.enable_https = (!is_worker && unet_opts.https_port > 0);
             unet_opts.tls_cert_file = resolve_store_path(server.config().umbrellanet_tls_cert);
             unet_opts.tls_key_file = resolve_store_path(server.config().umbrellanet_tls_key);
-            unet_opts.state_file_path = resolve_store_path(server.config().umbrellanet_state_file);
-            unet_opts.rankings_json_path = resolve_store_path(server.config().umbrellanet_rankings_file);
+            unet_opts.state_file_path = per_mod_path(server.config().umbrellanet_state_file, worker_mod);
+            unet_opts.rankings_json_path = per_mod_path(server.config().umbrellanet_rankings_file, worker_mod);
             unet_opts.f1_patch_file = resolve_store_path(server.config().umbrellanet_f1_patch_file);
-            unet_opts.app01_tcp_port = server.config().umbrellanet_app01_port;
-            unet_opts.snap_udp_port = server.config().umbrellanet_snap_port;
-            unet_opts.f1_lbs_tcp_port = server.config().umbrellanet_f1_lbs_port;
-            unet_opts.f1_gs_tcp_port = server.config().umbrellanet_f1_gs_port;
-            unet_opts.f2_lbs_tcp_port = server.config().umbrellanet_f2_lbs_port;
-            unet_opts.f2_gs_tcp_port = server.config().umbrellanet_f2_gs_port;
+            unet_opts.app01_tcp_port = is_worker ? 0 : server.config().umbrellanet_app01_port;
+            unet_opts.snap_udp_port = is_worker ? 0 : server.config().umbrellanet_snap_port;
+            unet_opts.f1_lbs_tcp_port = (!is_worker || worker_mod == "reobf1") ? server.config().umbrellanet_f1_lbs_port : 0;
+            unet_opts.f1_gs_tcp_port = (!is_worker || worker_mod == "reobf1") ? server.config().umbrellanet_f1_gs_port : 0;
+            unet_opts.f2_lbs_tcp_port = (!is_worker || worker_mod == "reobf2") ? server.config().umbrellanet_f2_lbs_port : 0;
+            unet_opts.f2_gs_tcp_port = (!is_worker || worker_mod == "reobf2") ? server.config().umbrellanet_f2_gs_port : 0;
             unet_opts.f1_top_infor = server.config().outbreak_f1_motd;
             unet_opts.f2_top_infor = server.config().outbreak_f2_motd;
             unet_opts.dnas_ip = s.dns_dnas_ip;
@@ -2456,7 +2944,17 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             };
             outbreak_host = std::make_unique<umbrellanet::openmedius::EmbeddedHost>(
                 unet_opts, [&](const std::string& line) { log("[umbrellanet] " + line); });
-            outbreak_host->sync_from_modules(server.config().game_modules);
+            if (is_worker) {
+                std::vector<ServerConfig::GameModuleConfig> filtered;
+                for (auto gm : server.config().game_modules) {
+                    if (gm.id != worker_mod) gm.status = "disabled";
+                    else if (gm.status != "disabled") gm.status = "online";
+                    filtered.push_back(std::move(gm));
+                }
+                outbreak_host->sync_from_modules(filtered);
+            } else {
+                outbreak_host->sync_from_modules(server.config().game_modules);
+            }
             std::string unet_err;
             if (outbreak_host->start(&unet_err)) {
                 server.set_outbreak_motd_hook([&outbreak_host](std::string_view f1, std::string_view f2) {
@@ -2597,7 +3095,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         }
         if (sfco_svo) {
             sfco_svo->attach(&server);
-            if (s.postgres_shared) {
+            if (s.postgres_shared || multi_proc_stores) {
                 sfco_svo->set_data_guard([&](const std::function<void()>& fn) { update_player_data(fn); });
             }
         }
@@ -2620,7 +3118,8 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 [&](std::uint32_t conn) { return server.world_of(conn); }, RelayCore::TokenFn{}, log);
             server.set_relay(&*relay, udp.port());
         }
-        log("omega_server (PORT-ONLY) listening on " + first_bind + ":" + std::to_string(tcp.port()) + "; accounts " +
+        log("omega_server (PORT-ONLY) listening on " + first_bind + ":" +
+            std::to_string(sup_port_router ? sup_port_router->port() : tcp.port()) + "; accounts " +
             s.accounts_path + " (" + std::to_string(accounts.accounts().size()) + "), policy " + s.policy_path +
             " (version " + std::to_string(server.config().policy_version) + "), allow_cheats=" +
             (server.config().allow_cheats ? "1" : "0") + (life > 1 ? " (restart " + std::to_string(life - 1) + ")" : ""));
@@ -2665,6 +3164,132 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             update_player_data([&] { server.on_frame(conn, f); });
         };
         events.disconnected = [&](std::uint32_t conn) { update_player_data([&] { server.on_disconnect(conn); }); };
+        if (sup_port_router) {
+            sup_port_router->set_local_handlers(
+                [&](std::uint32_t conn, std::uint32_t ip, bool first, const Frame& f) {
+                    if (first) server.on_connect(conn, ip, ClientKind::Port);
+                    ++frames_this_tick;
+                    update_player_data([&] { server.on_frame(conn, f); });
+                },
+                [&](std::uint32_t conn) { update_player_data([&] { server.on_disconnect(conn); }); });
+        }
+        if (supervisor) {
+#ifdef OPENMEDIUS_UMBRELLANET
+            if (sup_outbreak_router) {
+                server.set_outbreak_motd_hook([&sup_outbreak_router, &supervisor](std::string_view f1, std::string_view f2) {
+                    sup_outbreak_router->update_motds(std::string(f1), std::string(f2));
+                    if (supervisor) supervisor->broadcast_reload_policy();
+                });
+            }
+#endif
+            server.set_module_control_hook(
+                [&](std::string_view op, std::string_view mod_id, std::string_view arg) -> std::optional<std::string> {
+                    if (!supervisor) return std::nullopt;
+                    if (op == "start") {
+                        const auto msg = supervisor->start_module(mod_id);
+                        supervisor->force_snapshot_refresh();
+                        return msg;
+                    }
+                    if (op == "stop") {
+                        const auto msg = supervisor->stop_module(mod_id);
+                        supervisor->force_snapshot_refresh();
+                        return msg;
+                    }
+                    if (op == "restart") {
+                        const auto msg = supervisor->restart_module(mod_id);
+                        supervisor->force_snapshot_refresh();
+                        return msg;
+                    }
+                    if (op == "reload_policy") {
+                        supervisor->broadcast_reload_policy();
+                        supervisor->force_snapshot_refresh();
+                        return std::string{};
+                    }
+                    if (op == "sync" || op == "sync_module" || op == "status" || op == "add") {
+                        // Note: save_policy() already broadcast reload_policy immediately before status/sync_module/add.
+                        if (op == "sync") supervisor->broadcast_reload_policy();
+                        supervisor->sync_desired_modules(server.config().game_modules);
+                        supervisor->force_snapshot_refresh();
+                        return std::string{};
+                    }
+                    if (op == "command" || op == "forward" || op == "drain") {
+                        const auto res = supervisor->send_command(mod_id, arg);
+                        if (res) {
+                            supervisor->force_snapshot_refresh();
+                            return *res;
+                        }
+                        if (op == "drain") return std::nullopt;
+                        return "error: module worker '" + std::string(mod_id) + "' is not running";
+                    }
+                    if (op == "broadcast" || op == "broadcast_command") {
+                        supervisor->broadcast_command(arg);
+                        return std::string{};
+                    }
+                    return std::nullopt;
+                });
+            supervisor->sync_desired_modules(server.config().game_modules);
+            supervisor->refresh_snapshots(server);
+        }
+
+        const std::uint64_t worker_started_unix = unix_now();
+        std::optional<modular::WorkerControlServer> worker_ctrl;
+        const std::filesystem::path worker_ready_path =
+            is_worker ? modular::WorkerReadyInfo::file_path(std::filesystem::current_path(), worker_mod)
+                      : std::filesystem::path{};
+        if (is_worker) {
+            const char* sec_env = std::getenv("OMEGA_WORKER_SECRET");
+            const std::string sec = sec_env ? sec_env : std::string{};
+            std::string ctrl_err;
+            if (!worker_ctrl.emplace().start(
+                    sec,
+                    [&]() -> std::vector<std::uint8_t> {
+                        OmegaServer::ModuleWorkerInfo winfo;
+                        winfo.supervised = true;
+                        winfo.state = "running";
+                        winfo.pid = modular::current_process_id();
+                        winfo.started_at = worker_started_unix;
+                        winfo.binary_path = self_exe.string();
+                        winfo.memory = process_info();
+                        return server.export_worker_snapshot(worker_mod, winfo);
+                    },
+                    [&](std::string_view cmd) -> std::string {
+                        return server.admin_command(cmd, "supervisor");
+                    },
+                    [&]() {
+                        server.reload_policy_from_disk();
+                        if (!s.sfco_missions_path.empty()) server.sfco_missions().load();
+                        if (!s.sfls_missions_path.empty()) server.sfls_missions().load();
+                    },
+                    [&]() {
+                        server.request_stop(OmegaServer::Lifecycle::Shutdown, 0, "module worker stopped");
+                    },
+                    &ctrl_err)) {
+                log("worker control listener failed: " + ctrl_err);
+                return 1;
+            }
+            modular::WorkerReadyInfo rinfo;
+            rinfo.module_id = worker_mod;
+            rinfo.pid = modular::current_process_id();
+            rinfo.started_at = worker_started_unix;
+            rinfo.ctrl_port = worker_ctrl->port();
+            rinfo.port = tcp.port();
+            rinfo.rt_port = original_open ? original.port() : 0;
+            rinfo.svo_port = sfco_svo ? sfco_svo->http_port() : 0;
+            rinfo.dme_port = sfco_dme ? sfco_dme->tcp_port() : 0;
+            rinfo.uya_dme_port = uya_dme ? uya_dme->tcp_port() : 0;
+#ifdef OPENMEDIUS_UMBRELLANET
+            if (outbreak_host) {
+                const auto bp = outbreak_host->bound_ports();
+                rinfo.ob_http_port = bp.http_port;
+                rinfo.ob_snap_port = bp.snap_udp_port;
+            }
+#endif
+            rinfo.binary_path = self_exe.string();
+            write_file_atomic(worker_ready_path, rinfo.format());
+            log("module worker '" + worker_mod + "' ready (pid " + std::to_string(rinfo.pid) +
+                ", ctrl :" + std::to_string(rinfo.ctrl_port) + ")");
+        }
+
         auto make_rt_events = [&](TcpServer& listener, std::uint32_t id_flag, bool allow_uya_gateway) {
             TcpServer::Events ev;
             ev.connected = [&, id_flag, allow_uya_gateway](std::uint32_t raw_conn, std::uint32_t ip) {
@@ -2678,7 +3303,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                     if (std::none_of(rt_live.begin(), rt_live.end(), [i](const auto& e) { return e.second.index == i; }))
                         index = i;
                 if (!index) index = static_cast<std::uint16_t>(1 + ((raw_conn - 1) % 31));
-                rt_live[rt_id] = RtLive{index, ip, steady_ms(), false};
+                rt_live[rt_id] = RtLive{index, ip, steady_ms(), false, false, 0, {}};
                 rt_sessions.emplace(rt_id, RtSession(index, ip));
                 rt_sessions.at(rt_id).set_security(rt_key, s.rt_encrypt_replies);
                 rt_sessions.at(rt_id).set_sfco_keys(sfco_rt.rsa_keys);
@@ -2698,13 +3323,61 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 }
                 auto it = rt_sessions.find(rt_id);
                 if (it == rt_sessions.end()) return;
-                if (auto lv = rt_live.find(rt_id); lv != rt_live.end()) lv->second.last_ms = steady_ms();
+                auto lv_it = rt_live.find(rt_id);
+                if (lv_it != rt_live.end()) lv_it->second.last_ms = steady_ms();
+                std::vector<std::uint8_t> seeded_tail;
+                if (is_worker && lv_it != rt_live.end() && !lv_it->second.seed_checked) {
+                    auto& sb = lv_it->second.seed_buf;
+                    sb.insert(sb.end(), bytes.begin(), bytes.end());
+                    static constexpr std::string_view kSeedMagic = "OMEGA_RC1 ";
+                    const std::size_t cmp_len = std::min(sb.size(), kSeedMagic.size());
+                    if (std::memcmp(sb.data(), kSeedMagic.data(), cmp_len) != 0) {
+                        lv_it->second.seed_checked = true;
+                        seeded_tail = std::move(sb);
+                        sb.clear();
+                        bytes = seeded_tail;
+                    } else if (sb.size() < kSeedMagic.size()) {
+                        return;
+                    } else {
+                        const auto nl = std::find(sb.begin(), sb.end(), static_cast<std::uint8_t>('\n'));
+                        if (nl == sb.end()) {
+                            if (sb.size() > 512) {
+                                listener.abort(raw_conn);
+                            }
+                            return;
+                        }
+                        std::string line(reinterpret_cast<const char*>(sb.data()),
+                                         static_cast<std::size_t>(nl - sb.begin()));
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        std::istringstream iss(line.substr(kSeedMagic.size()));
+                        std::string hex_rc;
+                        std::size_t skip_tx = 0;
+                        iss >> hex_rc >> skip_tx;
+                        const auto decoded_rc = from_hex(hex_rc);
+                        if (decoded_rc.size() == rtcrypto::kBlock) {
+                            rtcrypto::Block fixed_rc{};
+                            std::copy(decoded_rc.begin(), decoded_rc.end(), fixed_rc.begin());
+                            it->second.set_security(rt_key, s.rt_encrypt_replies, [fixed_rc]() { return fixed_rc; });
+                        }
+                        lv_it->second.skip_tx_bytes = skip_tx;
+                        lv_it->second.seed_checked = true;
+                        seeded_tail.assign(nl + 1, sb.end());
+                        sb.clear();
+                        bytes = seeded_tail;
+                        if (bytes.empty()) return;
+                    }
+                }
                 const bool hide_wire_bytes =
                     it->second.combat_ops() || (!bytes.empty() && bytes.front() == rtmsg::ClientHello);
                 if ((!allow_uya_gateway || !uya_mas_gateway) && !hide_wire_bytes)
                     log("rt conn " + std::to_string(rt_id) + " -> " + std::to_string(bytes.size()) + " byte(s): " +
                         hex_preview(bytes, 64));
                 auto out = it->second.feed(bytes);
+                if (lv_it != rt_live.end() && lv_it->second.skip_tx_bytes > 0 && !out.to_client.empty()) {
+                    const std::size_t drop = std::min(lv_it->second.skip_tx_bytes, out.to_client.size());
+                    out.to_client.erase(out.to_client.begin(), out.to_client.begin() + static_cast<std::ptrdiff_t>(drop));
+                    lv_it->second.skip_tx_bytes -= drop;
+                }
                 for (const auto& line : out.log) log("rt conn " + std::to_string(rt_id) + ": " + line);
                 if (allow_uya_gateway && out.uya) {
                     const auto ip = rt_live.at(rt_id).peer_ip;
@@ -2792,7 +3465,7 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
         };
         auto admin_events = web_events;
         auto portal_events = player_web_events;
-        if (s.postgres_shared) {
+        if (s.postgres_shared || multi_proc_stores) {
             admin_events.raw = [&](std::uint32_t conn, std::span<const std::uint8_t> bytes) {
                 update_player_data([&] { web_events.raw(conn, bytes); });
             };
@@ -2817,33 +3490,49 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             // sessions are still closed and the stores saved).
             const bool pending_now = server.lifecycle_pending() == OmegaServer::Lifecycle::Shutdown;
             if (g_stop && !pending_now) request_shutdown("the server is stopping");
-            const bool any_rt_open = (original_open || sfco_tcp_open);
+            const bool any_rt_open = (original_open || sfco_tcp_open || sup_mas_router.has_value() ||
+                                      sup_sfco_mls_router.has_value() || sup_psp_dme_router.has_value() ||
+                                      sup_uya_dme_router.has_value());
             const bool fast_psp =
                 (sfco_svo && sfco_svo->has_active_connections()) ||
-                (sfco_dme && sfco_dme->has_active_clients());
+                (sfco_dme && sfco_dme->has_active_clients()) ||
+                (sup_svo_router && sup_svo_router->has_active_connections()) ||
+                (sup_psp_dme_router && sup_psp_dme_router->has_active_sessions()) ||
+                (sup_mas_router && sup_mas_router->has_active_sessions()) ||
+                (sup_sfco_mls_router && sup_sfco_mls_router->has_active_sessions()) ||
+                (sup_uya_dme_router && sup_uya_dme_router->has_active_sessions());
             const int poll_ms =
                 (passwords.outstanding() || server.p2p_relay().active_world_count() > 0 || fast_psp)
                     ? 1
-                    : (any_rt_open ? 5 : 50);
-            tcp.poll(poll_ms, events, relay ? &udp : nullptr);
+                    : ((any_rt_open || is_worker || is_supervisor) ? 5 : 50);
+            if (worker_ctrl) worker_ctrl->poll();
+            if (sup_port_router) sup_port_router->poll(poll_ms);
+            else tcp.poll(poll_ms, events, relay ? &udp : nullptr);
+            if (worker_ctrl) worker_ctrl->poll();
+            if (sup_mas_router) sup_mas_router->poll(0);
+            if (sup_sfco_mls_router) sup_sfco_mls_router->poll(0);
+            if (sup_uya_dme_router) sup_uya_dme_router->poll(0);
+            if (sup_psp_dme_router) sup_psp_dme_router->poll(0);
+            if (sup_svo_router) sup_svo_router->poll(0);
+#ifdef OPENMEDIUS_UMBRELLANET
+            if (sup_outbreak_router) sup_outbreak_router->poll();
+#endif
             if (sfco_svo) sfco_svo->poll(0);
             if (original_open) original.poll(0, rt_events);
             if (sfco_tcp_open) sfco_tcp.poll(0, sfco_rt_events);
             if (uya_dme) uya_dme->poll(0);
             if (sfco_dme) sfco_dme->poll(0);
-            if (original_open) {
 #ifdef OPENMEDIUS_UMBRELLANET
-                if (outbreak_host) outbreak_host->poll(0);
+            if (outbreak_host) outbreak_host->poll(0);
 #endif
-                if (uya_mas_gateway) {
-                    const std::uint64_t now_ms = steady_ms();
-                    uya_mas_gateway->poll(original, now_ms, log);
-                    uya_lobby.poll(0, uya_lobby_events);
-                    const auto lobby_now = steady_ms();
-                    for (const auto& [conn, peer] : uya_lobby_peers)
-                        if (lobby_now - peer.started >= 5000) uya_lobby.abort(conn);
-                    uya_mls_gateway->poll(uya_lobby, lobby_now, log);
-                }
+            if (original_open && uya_mas_gateway) {
+                const std::uint64_t now_ms = steady_ms();
+                uya_mas_gateway->poll(original, now_ms, log);
+                uya_lobby.poll(0, uya_lobby_events);
+                const auto lobby_now = steady_ms();
+                for (const auto& [conn, peer] : uya_lobby_peers)
+                    if (lobby_now - peer.started >= 5000) uya_lobby.abort(conn);
+                uya_mls_gateway->poll(uya_lobby, lobby_now, log);
             }
             if (any_rt_open) {
                 const std::uint64_t now_ms = steady_ms();
@@ -2956,22 +3645,23 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                     request_shutdown("the server is stopping");
                 }
             }
-            if (s.postgres_shared && now - shared_refreshed >= std::chrono::milliseconds(250)) {
+            if ((s.postgres_shared || multi_proc_stores) && now - shared_refreshed >= std::chrono::milliseconds(250)) {
                 update_player_data([&] { server.tick(false); });
                 shared_refreshed = now;
             } else {
-                server.tick(!s.postgres_shared);
+                server.tick(!(s.postgres_shared || multi_proc_stores));
             }
+            if (supervisor) supervisor->tick(server);
             if (sfco_svo) sfco_svo->poll(0);
             if (sfco_dme) sfco_dme->poll(0);
             ending = server.lifecycle_due();
-            if (!s.postgres_shared && now - last_flush > std::chrono::seconds(30)) {
+            if (!(s.postgres_shared || multi_proc_stores) && now - last_flush > std::chrono::seconds(30)) {
                 server.flush_stats();
                 last_flush = now;
             }
 #ifdef OPENMEDIUS_UMBRELLANET
             if (outbreak_host && now >= outbreak_next_sync) {
-                outbreak_next_sync = now + std::chrono::seconds(1);
+                outbreak_next_sync = now + (is_worker ? std::chrono::milliseconds(200) : std::chrono::milliseconds(1000));
                 const auto src = outbreak_host->snapshot();
                 OmegaServer::OutbreakSnapshot dst;
                 dst.running = src.running;
@@ -3116,10 +3806,19 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
 #endif
             const auto spent = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tick_start).count());
-            server.note_tick(spent > tcp.last_wait_us() ? spent - tcp.last_wait_us() : 0, frames_this_tick);
+            const auto waited = sup_port_router ? sup_port_router->last_wait_us() : tcp.last_wait_us();
+            server.note_tick(spent > waited ? spent - waited : 0, frames_this_tick);
         }
         const bool restart = ending == OmegaServer::Lifecycle::Restart;
         const std::string reason = server.stop_reason();
+        if (is_worker && !worker_ready_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(worker_ready_path, ec);
+        }
+        if (supervisor && !restart) {
+            supervisor->stop_all();
+        }
+        if (sup_port_router) sup_port_router->set_local_handlers({}, {});
 #ifdef OPENMEDIUS_UMBRELLANET
         if (outbreak_host) outbreak_host->stop();
 #endif

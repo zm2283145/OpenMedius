@@ -126,5 +126,7 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/original_routing_test.py $<TARGET_FILE:omega_server>)
         add_test(NAME openmedius_shared_medius
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_medius_test.py $<TARGET_FILE:omega_server>)
+        add_test(NAME openmedius_modular_workers
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/modular_workers_test.py $<TARGET_FILE:omega_server>)
     endif()
 endif()

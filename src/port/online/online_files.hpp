@@ -60,4 +60,21 @@ private:
     std::uint64_t rotations_ = 0;
 };
 
+// Cross-process exclusive file lock ("<path>.lock") for coordinating file-backed player stores across
+// supervised per-module worker processes when PostgreSQL shared mode is not active.
+class CrossProcessFileLock {
+public:
+    explicit CrossProcessFileLock(const std::filesystem::path& lock_path);
+    ~CrossProcessFileLock();
+    CrossProcessFileLock(const CrossProcessFileLock&) = delete;
+    CrossProcessFileLock& operator=(const CrossProcessFileLock&) = delete;
+
+private:
+#ifdef _WIN32
+    void* handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+
 }  // namespace omega::online

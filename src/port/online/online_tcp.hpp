@@ -124,6 +124,7 @@ public:
     TcpRawClient(const TcpRawClient&) = delete;
     TcpRawClient& operator=(const TcpRawClient&) = delete;
 
+    bool start_connect(std::uint32_t ip, std::uint16_t port);
     bool start_loopback(std::uint16_t port);
     bool queue(std::span<const std::uint8_t> bytes, std::size_t limit);
     bool poll(std::vector<std::uint8_t>& received);

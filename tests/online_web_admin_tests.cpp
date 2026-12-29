@@ -1599,6 +1599,132 @@ void test_sfco_mission_moderation() {
     std::filesystem::remove_all(dir);
 }
 
+void test_module_worker_admin_and_snapshots() {
+    // Build a simulated `sfdm` worker OmegaServer with an active session, channel, and match.
+    AccountStore worker_accounts({}, 1000);
+    std::uint32_t dm_uid = 0;
+    require(worker_accounts.create("WorkerDmAgent", "dm-pw-1", 1000, &dm_uid, "sfdm") == CreateResult::Created,
+            "create sfdm worker account");
+    ServerConfig wcfg;
+    wcfg.world_id_base = 16001;
+    wcfg.world_id_max = 19999;
+    wcfg.channel_id_base = 500;
+    OmegaServer worker_srv(
+        worker_accounts, wcfg, [](std::uint32_t, std::vector<std::uint8_t>) {}, [](std::uint32_t) {}, nullptr,
+        []() -> std::uint64_t { return 1700000500; });
+
+    worker_srv.on_connect(0x40000001u, 0x6279e897u, ClientKind::Original);
+    require(worker_srv.accept_original_client(0x40000001u, 20214, "RT 1.11, software id 20214"),
+            "sfdm worker accepts Dark Mirror client");
+    std::vector<std::uint8_t> sb_req(0x28, 0);
+    put_str(sb_req, 0, 21, "sb");
+    worker_srv.on_frame(0x40000001u, Frame{mid::sfco::SessionBegin, sb_req});
+    // Sign in directly with matching SessionKey from admin_sessions or standard login:
+    // Use a second harness-backed worker so we can capture frames cleanly.
+    std::map<std::uint32_t, std::vector<Frame>> winbox;
+    OmegaServer wsrv2(
+        worker_accounts, wcfg,
+        [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
+            FrameReader fr;
+            fr.feed(bytes);
+            while (auto f = fr.next()) winbox[c].push_back(std::move(*f));
+        },
+        [](std::uint32_t) {}, nullptr, []() -> std::uint64_t { return 1700000500; });
+    wsrv2.on_connect(10, 0x6279e897u, ClientKind::Original);
+    require(wsrv2.accept_original_client(10, 20214, "RT 1.11, software id 20214"), "wsrv2 accept sfdm");
+    wsrv2.on_frame(10, Frame{mid::sfco::SessionBegin, sb_req});
+    const std::string skey = get_str(winbox[10].back().body, 0x1c, 17);
+    wsrv2.on_frame(10, Frame{mid::GetPolicy, request::policy(skey, false)});
+    wsrv2.on_frame(10, Frame{mid::AccountLogin, request::login(skey, "WorkerDmAgent", "dm-pw-1")});
+    require(get_i32(winbox[10].back().body, 0x18) == 0, "wsrv2 sfdm login ok");
+
+    std::vector<std::uint8_t> ch_req(0x1a, 0);
+    put_str(ch_req, 0, 21, "ch");
+    put_i32(ch_req, 0x16, 0x000a0001);
+    wsrv2.on_frame(10, Frame{mid::ChannelListExtraInfo, ch_req});
+    const std::int32_t dm_ch_id = get_i32(winbox[10].back().body, 0x1c);
+    std::vector<std::uint8_t> jch(0x4c, 0);
+    put_str(jch, 0, 21, "jch");
+    put_str(jch, 0x15, 17, skey);
+    put_i32(jch, 0x28, dm_ch_id);
+    wsrv2.on_frame(10, Frame{mid::JoinChannel, jch});
+    require(get_i32(winbox[10].back().body, 0x18) == 0, "wsrv2 sfdm joined channel");
+
+    std::vector<std::uint8_t> cg(0xe8, 0);
+    put_str(cg, 0, 21, "cg");
+    put_str(cg, 0x15, 17, skey);
+    put_i32(cg, 0x28, 20214);
+    put_i32(cg, 0x2c, 1);
+    put_i32(cg, 0x30, 8);
+    put_str(cg, 0x38, 64, "Kaliningrad Refinery");
+    put_i32(cg, 0xe0, 4);
+    wsrv2.on_frame(10, Frame{mid::sfco::CreateGame, cg});
+    const auto created_wid = static_cast<std::uint32_t>(get_i32(winbox[10].back().body, 0x1c));
+    require(created_wid >= 16001 && created_wid <= 19999,
+            "worker world_id_base allocates disjoint 16-bit DME-safe world_id");
+
+    OmegaServer::ModuleWorkerInfo winfo;
+    winfo.supervised = true;
+    winfo.state = "running";
+    winfo.pid = 42424;
+    winfo.started_at = 1700000100;
+    winfo.restarts = 2;
+    winfo.binary_path = "/opt/omega_server/modules/sfdm/omega_server";
+    winfo.memory = "RSS 14 MiB";
+    const auto raw_snap = wsrv2.export_worker_snapshot("sfdm", winfo);
+    const auto decoded = OmegaServer::import_worker_snapshot(raw_snap);
+    require(decoded.has_value() && decoded->module_id == "sfdm" && decoded->info.pid == 42424 &&
+                decoded->sessions.size() == 1 && decoded->sessions[0].name == "WorkerDmAgent" &&
+                decoded->games.size() == 1 && decoded->games[0].world_id == created_wid,
+            "export_worker_snapshot / import_worker_snapshot round-trips worker state");
+
+    // Aggregate into supervisor WebHarness and verify Web Admin /api/status + module worker controls!
+    WebHarness sup;
+    std::map<std::string, OmegaServer::WorkerSnapshotData> snaps;
+    snaps["sfdm"] = *decoded;
+    std::map<std::string, OmegaServer::ModuleWorkerInfo> infos;
+    infos["sfdm"] = winfo;
+    OmegaServer::ModuleWorkerInfo stopped_info;
+    stopped_info.supervised = true;
+    stopped_info.state = "stopped";
+    infos["sfls"] = stopped_info;
+    sup.server.set_worker_snapshots(snaps, infos);
+
+    std::vector<std::tuple<std::string, std::string, std::string>> hook_calls;
+    sup.server.set_module_control_hook(
+        [&](std::string_view op, std::string_view gid, std::string_view arg) -> std::optional<std::string> {
+            hook_calls.emplace_back(std::string(op), std::string(gid), std::string(arg));
+            if (op == "command" || op == "drain") return "forwarded:" + std::string(gid) + ":" + std::string(arg);
+            if (op == "reload_policy" || op == "status" || op == "sync_module" || op == "add" ||
+                op == "broadcast_command") {
+                return std::string{};
+            }
+            return std::string(op) + "-ok:" + std::string(gid);
+        });
+
+    require(sup.sign_in_web("", "tok-secret").status == 200, "admin sign in to supervisor");
+    const auto st = sup.http("GET", "/api/status").body;
+    require(has(st, "\"worker_supervised\":true") &&
+                has(st, "\"worker_state\":\"running\"") &&
+                has(st, "\"worker_pid\":42424") &&
+                has(st, "\"worker_restarts\":2") &&
+                has(st, "/opt/omega_server/modules/sfdm/omega_server") &&
+                has(st, "WorkerDmAgent") &&
+                has(st, "Kaliningrad Refinery"),
+            "Web Admin /api/status exposes worker telemetry and aggregated sessions/games");
+
+    require(has(sup.act("action=game_module&operation=restart&game_id=sfdm").body, "restart-ok:sfdm") &&
+                has(sup.act("action=game_module&operation=stop&game_id=sfdm").body, "stop-ok:sfdm") &&
+                has(sup.act("action=game_module&operation=shutdown&game_id=sfls").body, "stop-ok:sfls") &&
+                has(sup.act("action=game_module&operation=start&game_id=sfls").body, "start-ok:sfls"),
+            "Web Admin game_module action dispatches gamemodule start/restart/stop/shutdown hooks");
+    require(has(sup.server.admin_command("close " + std::to_string(created_wid), "console"),
+                "forwarded:sfdm:close " + std::to_string(created_wid)) &&
+                has(sup.server.admin_command("kick WorkerDmAgent testing", "console"),
+                    "forwarded:sfdm:kick WorkerDmAgent testing"),
+            "Supervisor forwards close and kick commands to the owning module worker");
+}
+
 }  // namespace
 
 void test_online_web_admin() {
@@ -1614,5 +1740,6 @@ void test_online_web_admin() {
     test_native_uya_protocol_and_web();
     test_moderator_and_mfa();
     test_sfco_mission_moderation();
+    test_module_worker_admin_and_snapshots();
     test_web_admin_loopback();
 }

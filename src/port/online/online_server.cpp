@@ -81,12 +81,17 @@ std::string address_key(std::uint32_t ip) { return "@" + ipv4_text(ip); }
 // The port of the lobby listener that a connection of this kind comes back to: a PS2 to the SCE-RT one, a port to its own
 // (or to the TLS front before it).
 std::uint16_t lobby_port(const ServerConfig& cfg, ClientKind kind) {
-    if (kind == ClientKind::Original) return cfg.original_port ? cfg.original_port : cfg.port;
+    if (kind == ClientKind::Original) {
+        if (cfg.advertised_original_port != 0) return cfg.advertised_original_port;
+        return cfg.original_port ? cfg.original_port : cfg.port;
+    }
+    if (cfg.advertised_port != 0) return cfg.advertised_port;
     return cfg.port_public ? cfg.port_public : cfg.port;
 }
 
 std::uint16_t sfco_listen_port(const ServerConfig& cfg) {
-    return cfg.sfco_port ? cfg.sfco_port : cfg.original_port;
+    if (cfg.advertised_sfco_port != 0) return cfg.advertised_sfco_port;
+    return cfg.sfco_port ? cfg.sfco_port : (cfg.advertised_original_port ? cfg.advertised_original_port : cfg.original_port);
 }
 
 // NetConnectionInfo as the login (+0x28) and join (+0x20) responses carry it: Type, two 24-byte addresses
@@ -990,6 +995,11 @@ std::map<std::string, std::string> parse_server_config(std::string_view text, Se
         } else if (key == "p2p_relay_mode") {
             if (value != "experimental" && value != "auto" && value != "always" && value != "off") throw bad();
             cfg.p2p_relay_mode = value;
+        } else if (key == "worker_isolation") {
+            if (value == "1" || value == "true" || value == "on") cfg.worker_isolation = true;
+            else if (value == "0" || value == "false" || value == "off") cfg.worker_isolation = false;
+            else throw bad();
+            extra[key] = value;
         } else if (key == "sfos_region_ports") {
             cfg.sfos_region_ports.clear();
             std::size_t p = 0;
@@ -1434,9 +1444,24 @@ std::string format_policy_file(const ServerConfig& cfg) {
 OmegaServer::OmegaServer(AccountStore& accounts, ServerConfig config, SendFn send, CloseFn close, LogFn log, ClockFn clock)
     : accounts_(accounts), config_(std::move(config)), send_(std::move(send)), close_(std::move(close)),
       log_(std::move(log)), clock_(std::move(clock)),
+      next_world_(std::max<std::uint32_t>(1u, config_.world_id_base)),
+      next_channel_(std::max<std::uint32_t>(1u, config_.channel_id_base)),
       p2p_relay_([this](const std::string& l) { this->log(l); }),
       started_at_(clock_ ? clock_() : 0) {
     p2p_relay_.set_udp_base_port(config_.p2p_relay_udp_base);
+}
+
+std::uint32_t OmegaServer::allocate_world_id() {
+    const std::uint32_t lo = std::max<std::uint32_t>(1u, config_.world_id_base);
+    const std::uint32_t hi = config_.world_id_max >= lo ? config_.world_id_max : 0u;
+    if (next_world_ < lo || (hi != 0 && next_world_ > hi)) next_world_ = lo;
+    const std::uint32_t span = hi != 0 ? (hi - lo + 1u) : 65535u;
+    for (std::uint32_t tries = 0; tries < span; ++tries) {
+        const std::uint32_t cand = next_world_++;
+        if (hi != 0 && next_world_ > hi) next_world_ = lo;
+        if (cand != 0 && !games_.contains(cand)) return cand;
+    }
+    return next_world_++;
 }
 
 void OmegaServer::on_nat_probe(std::uint32_t ip, std::uint16_t port) {
@@ -1498,8 +1523,26 @@ void OmegaServer::save_policy() {
     if (policy_file_.empty()) return;
     try {
         write_file_atomic(policy_file_, format_policy_file(config_), policy_backups_, 0);
+        if (module_control_hook_) (void)module_control_hook_("reload_policy", {}, {});
     } catch (const std::exception& e) {
         log(std::string("policy: ") + e.what());
+    }
+}
+
+void OmegaServer::reload_policy_from_disk() {
+    if (policy_file_.empty()) return;
+    try {
+        std::ifstream in(policy_file_, std::ios::binary);
+        if (!in) return;
+        std::ostringstream buf;
+        buf << in.rdbuf();
+        config_.game_modules = ServerConfig::default_game_modules();
+        config_.disabled_sfos_regions.clear();
+        config_.sfos_region_fixes = ServerConfig::default_sfos_region_fixes();
+        parse_policy_file(buf.str(), config_);
+        if (outbreak_motd_hook_) outbreak_motd_hook_(config_.outbreak_f1_motd, config_.outbreak_f2_motd);
+    } catch (const std::exception& e) {
+        log(std::string("policy reload: ") + e.what());
     }
 }
 
@@ -1788,7 +1831,8 @@ void OmegaServer::on_frame(std::uint32_t conn, const Frame& frame) {
     if (it == conns_.end()) return;
     Conn& c = it->second;
     if (c.closing || !within_rate(c)) return;
-    if (c.kind == ClientKind::Original && games::is_psp_syphon_game(c.game_id)) {
+    if (c.kind == ClientKind::Original &&
+        (games::is_psp_syphon_game(c.game_id) || c.note.rfind("RT 1.1", 0) == 0)) {
         on_sfco_frame(c, frame);
         return;
     }
@@ -3901,14 +3945,67 @@ void OmegaServer::ensure_psp_stats_loaded() const {
         std::string gid;
         std::uint32_t g = 0, aid = 0;
         if (!rd_str(off, gid) || !rd_u32(off, g) || !rd_u32(off, aid)) return;
-        psp_seen_player_games_.emplace_back(std::move(gid), static_cast<std::int32_t>(g), aid);
+        if (std::find(psp_seen_player_games_.begin(), psp_seen_player_games_.end(),
+                      std::make_tuple(gid, static_cast<std::int32_t>(g), aid)) == psp_seen_player_games_.end()) {
+            psp_seen_player_games_.emplace_back(std::move(gid), static_cast<std::int32_t>(g), aid);
+        }
     }
     if (!rd_u32(off, sc_count) || sc_count > 16384) return;
     for (std::uint32_t i = 0; i < sc_count; ++i) {
         std::string gid;
         std::uint32_t g = 0, cid = 0;
         if (!rd_str(off, gid) || !rd_u32(off, g) || !rd_u32(off, cid)) return;
-        psp_seen_cell_games_.emplace_back(std::move(gid), static_cast<std::int32_t>(g), cid);
+        if (std::find(psp_seen_cell_games_.begin(), psp_seen_cell_games_.end(),
+                      std::make_tuple(gid, static_cast<std::int32_t>(g), cid)) == psp_seen_cell_games_.end()) {
+            psp_seen_cell_games_.emplace_back(std::move(gid), static_cast<std::int32_t>(g), cid);
+        }
+    }
+}
+
+void OmegaServer::reload_psp_stats(bool prefer_memory_on_tie) const {
+    const auto& base = !sfco_missions_.file().empty()   ? sfco_missions_.file()
+                     : !sfls_missions_.file().empty()   ? sfls_missions_.file()
+                                                        : psp_stats_file_;
+    if (base.empty()) return;
+    auto saved_players = psp_player_stats_;
+    auto saved_cells = psp_cell_stats_;
+    psp_stats_loaded_from_.clear();
+    ensure_psp_stats_loaded();
+    auto player_rank_key = [](const PspPlayerStatsRecord& r) {
+        return std::make_tuple(r.updated, r.svo_wins + r.svo_ties + r.svo_losses,
+                               r.svo_kills + r.svo_deaths + r.svo_headshots + r.svo_heals + r.svo_revives,
+                               r.svo_level, r.has_profile ? 1u : 0u);
+    };
+    for (auto& [k, mem_rec] : saved_players) {
+        auto it = psp_player_stats_.find(k);
+        if (it == psp_player_stats_.end()) {
+            psp_player_stats_[k] = mem_rec;
+            continue;
+        }
+        const auto mk = player_rank_key(mem_rec);
+        const auto dk = player_rank_key(it->second);
+        if (mk > dk || (prefer_memory_on_tie && mk == dk)) {
+            psp_player_stats_[k] = mem_rec;
+            if (mem_rec.has_profile) {
+                account_sfco_profile_[mem_rec.account_id].assign(mem_rec.profile.begin(), mem_rec.profile.end());
+            }
+        }
+    }
+    auto cell_rank_key = [](const PspCellWarRecord& c) {
+        return std::make_tuple(c.wins + c.losses + c.discos,
+                               c.sabotage_plays + c.retrieval_plays + c.tdm_plays);
+    };
+    for (auto& [k, mem_cr] : saved_cells) {
+        auto it = psp_cell_stats_.find(k);
+        if (it == psp_cell_stats_.end()) {
+            psp_cell_stats_[k] = mem_cr;
+            continue;
+        }
+        const auto mk = cell_rank_key(mem_cr);
+        const auto dk = cell_rank_key(it->second);
+        if (mk > dk || (prefer_memory_on_tie && mk == dk)) {
+            psp_cell_stats_[k] = mem_cr;
+        }
     }
 }
 
@@ -3917,6 +4014,10 @@ void OmegaServer::save_psp_stats() const {
                      : !sfls_missions_.file().empty()   ? sfls_missions_.file()
                                                         : psp_stats_file_;
     if (base.empty()) return;
+    std::filesystem::path lock_p = base;
+    lock_p += ".stats.lock";
+    CrossProcessFileLock stats_lock(lock_p);
+    reload_psp_stats(true);
     std::filesystem::path p = base;
     p += ".stats";
     std::filesystem::path tmp = p;
@@ -4145,6 +4246,9 @@ std::string OmegaServer::active_psp_game_for_account(std::uint32_t account_id) c
             return games::is_sfdm(res.app_id) ? "sfdm" : (games::is_sfls(res.app_id) ? "sfls" : "sfco");
         }
     }
+    for (const auto& ws : worker_sessions_) {
+        if (ws.account_id == account_id && games::is_psp_syphon_game(ws.game_id)) return ws.game_id;
+    }
     return {};
 }
 
@@ -4157,6 +4261,12 @@ std::string OmegaServer::active_psp_game_for_ip(std::uint32_t peer_ip) const {
         if (!best || c.connected_at >= best->connected_at) best = &c;
     }
     if (best) return best->game_id;
+    const AdminSessionView* best_ws = nullptr;
+    for (const auto& ws : worker_sessions_) {
+        if (ws.peer_ip != peer_ip || !games::is_psp_syphon_game(ws.game_id)) continue;
+        if (!best_ws || ws.connected_at >= best_ws->connected_at) best_ws = &ws;
+    }
+    if (best_ws) return best_ws->game_id;
     const std::uint64_t now = clock_ ? clock_() : 0;
     std::uint64_t best_until = 0;
     std::string res_gid;
@@ -4387,6 +4497,11 @@ OmegaServer::SfcoLiveSummary OmegaServer::sfco_live_summary(std::string_view gam
         bool& in_game = seen_in_game[c.account_id];
         if (c.world_id != 0) in_game = true;
     }
+    for (const auto& ws : worker_sessions_) {
+        if (!ws.account_id || ws.game_id != game_id) continue;
+        bool& in_game = seen_in_game[ws.account_id];
+        if (ws.world_id != 0) in_game = true;
+    }
     s.players_online = static_cast<std::int32_t>(seen_in_game.size());
     for (const auto& [aid, ig] : seen_in_game) {
         (void)aid;
@@ -4426,7 +4541,7 @@ void OmegaServer::on_sfco_create_game(Conn& c, std::span<const std::uint8_t> req
         }
         leave_world(c);
     }
-    g.world_id = next_world_++;
+    g.world_id = allocate_world_id();
     g.channel_id = channel_of(c);
     g.host_conn = c.id;
     g.host_account = c.account_id;
@@ -5477,6 +5592,9 @@ std::size_t OmegaServer::channel_members(std::uint32_t id) {
 }
 
 std::size_t OmegaServer::channel_member_count(std::uint32_t id) const {
+    if (const auto wit = worker_channel_counts_.find(id); wit != worker_channel_counts_.end()) {
+        return wit->second;
+    }
     std::size_t n = 0;
     for (const auto& [account, channel] : account_channel_) {
         if (channel != id) continue;
@@ -5828,7 +5946,7 @@ void OmegaServer::on_mgcl(Conn& c, const Frame& frame) {
                     break;
                 }
         ServerGame g;
-        g.world_id = next_world_++;
+        g.world_id = allocate_world_id();
         g.game_name = name;
         g.game_stats.assign(b.begin() + 0x55, b.begin() + 0x155);
         g.mgcl_conn = c.id;
@@ -6844,7 +6962,7 @@ void OmegaServer::on_create_game(Conn& c, std::span<const std::uint8_t> req) {
     }
     leave_world(c);
     ServerGame g;
-    g.world_id = next_world_++;
+    g.world_id = allocate_world_id();
     g.channel_id = channel_of(c);
     g.location_id = location_of(c);
     g.app_id = get_i32(req, 0x28);
@@ -6904,8 +7022,10 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
         }
         put_i32(r, kStatusOffset, status::Success);
         put_i32(r, 0x1c, g.game_host_type);
-        if (config_.sfco_dme_port != 0) {
-            put_connect_info(r, 0x20, config_.public_ip, config_.sfco_dme_port, world, c.session_key,
+        const std::uint16_t psp_dme_port =
+            config_.advertised_sfco_dme_port ? config_.advertised_sfco_dme_port : config_.sfco_dme_port;
+        if (psp_dme_port != 0) {
+            put_connect_info(r, 0x20, config_.public_ip, psp_dme_port, world, c.session_key,
                              to_hex(random_bytes(8)));
             put_i32(r, 0x20, 3);  // NetConnectionTypeClientServerTCPAuxUDP
             put_i32(r, 0x24, kNetAddressTypeExternal);
@@ -7015,7 +7135,9 @@ void OmegaServer::on_join_game(Conn& c, std::span<const std::uint8_t> req, bool 
     if (game_id_for_app(g.app_id) == "rcuya") {
         put_i32(r, kStatusOffset, status::Success);
         put_i32(r, 0x1c, g.game_host_type ? g.game_host_type : 3);
-        const std::uint16_t dme_port = config_.uya_dme_port ? config_.uya_dme_port : 10073;
+        const std::uint16_t dme_port =
+            config_.advertised_uya_dme_port ? config_.advertised_uya_dme_port
+                                            : (config_.uya_dme_port ? config_.uya_dme_port : 10073);
         put_connect_info(r, 0x20, config_.public_ip, dme_port, g.world_id, c.session_key, c.session_key);
         put_i32(r, 0x20, 3);  // NetConnectionTypeClientServerTCPAuxUDP
         put_i32(r, 0x24, kNetAddressTypeExternal);
@@ -8608,7 +8730,529 @@ std::vector<OmegaServer::AdminSessionView> OmegaServer::admin_sessions() const {
         v.note = c.note;
         out.push_back(std::move(v));
     }
+    for (const auto& ws : worker_sessions_) out.push_back(ws);
     return out;
+}
+
+namespace {
+
+void write_ob_slots_bin(ExtWriter& w, const std::vector<OmegaServer::OutbreakInventorySlotView>& items) {
+    w.u32(static_cast<std::uint32_t>(items.size()));
+    for (const auto& it : items) {
+        w.u8(it.slot_index);
+        w.u32(static_cast<std::uint32_t>(it.item_id));
+        w.str(it.item_name);
+        w.str(it.item_category);
+        w.u32(static_cast<std::uint32_t>(static_cast<std::int32_t>(it.count)));
+        w.u32(static_cast<std::uint32_t>(static_cast<std::int32_t>(it.uses_observed)));
+        w.u8(it.equipped ? 1 : 0);
+        w.u8(it.is_pack_slot ? 1 : 0);
+    }
+}
+
+std::vector<OmegaServer::OutbreakInventorySlotView> read_ob_slots_bin(ExtReader& r) {
+    const std::uint32_t cnt = r.u32();
+    std::vector<OmegaServer::OutbreakInventorySlotView> out;
+    if (!r.ok() || cnt > 64) return out;
+    out.reserve(cnt);
+    for (std::uint32_t i = 0; i < cnt && r.ok(); ++i) {
+        OmegaServer::OutbreakInventorySlotView it;
+        it.slot_index = r.u8();
+        it.item_id = static_cast<std::int32_t>(r.u32());
+        it.item_name = r.str();
+        it.item_category = r.str();
+        it.count = static_cast<std::int16_t>(static_cast<std::int32_t>(r.u32()));
+        it.uses_observed = static_cast<std::int16_t>(static_cast<std::int32_t>(r.u32()));
+        it.equipped = (r.u8() != 0);
+        it.is_pack_slot = (r.u8() != 0);
+        if (r.ok()) out.push_back(std::move(it));
+    }
+    return out;
+}
+
+void write_ob_telemetry_bin(ExtWriter& w, const OmegaServer::OutbreakTelemetryView& t) {
+    w.u8(t.active ? 1 : 0);
+    w.u8(t.slot_index);
+    w.u32(static_cast<std::uint32_t>(static_cast<std::int32_t>(t.character_id)));
+    w.u8(t.costume);
+    w.u8(t.npc_model);
+    w.str(t.character_name);
+    w.u16(t.room_id);
+    w.str(t.room_name);
+    std::uint32_t fx = 0, fy = 0, fz = 0;
+    std::memcpy(&fx, &t.pos_x, 4);
+    std::memcpy(&fy, &t.pos_y, 4);
+    std::memcpy(&fz, &t.pos_z, 4);
+    w.u32(fx).u32(fy).u32(fz);
+    w.u32(static_cast<std::uint32_t>(static_cast<std::int32_t>(t.hp)));
+    w.u32(static_cast<std::uint32_t>(static_cast<std::int32_t>(t.max_hp)));
+    w.u32(t.status_flags);
+    w.str(t.condition);
+    w.u8(t.bleeding ? 1 : 0).u8(t.poisoned ? 1 : 0).u8(t.dying ? 1 : 0);
+    w.u8(t.down ? 1 : 0).u8(t.dead ? 1 : 0).u8(t.zombified ? 1 : 0);
+    w.u8(t.virus_stage).u8(t.virus_min_pct).u8(t.virus_max_pct);
+    w.u8(t.action).u8(t.hand_slot);
+    w.u32(static_cast<std::uint32_t>(t.equipped_item_id));
+    w.str(t.equipped_weapon).str(t.equipped_category);
+    w.u32(static_cast<std::uint32_t>(static_cast<std::int32_t>(t.equipped_ammo)));
+    w.u32(static_cast<std::uint32_t>(t.personal_item_id));
+    w.str(t.personal_item_name).str(t.personal_item_icon).str(t.personal_item_note);
+    w.u8(t.has_backpack ? 1 : 0);
+    write_ob_slots_bin(w, t.items);
+    write_ob_slots_bin(w, t.pack_items);
+}
+
+OmegaServer::OutbreakTelemetryView read_ob_telemetry_bin(ExtReader& r) {
+    OmegaServer::OutbreakTelemetryView t;
+    t.active = (r.u8() != 0);
+    t.slot_index = r.u8();
+    t.character_id = static_cast<std::int16_t>(static_cast<std::int32_t>(r.u32()));
+    t.costume = r.u8();
+    t.npc_model = r.u8();
+    t.character_name = r.str();
+    t.room_id = r.u16();
+    t.room_name = r.str();
+    const std::uint32_t fx = r.u32(), fy = r.u32(), fz = r.u32();
+    std::memcpy(&t.pos_x, &fx, 4);
+    std::memcpy(&t.pos_y, &fy, 4);
+    std::memcpy(&t.pos_z, &fz, 4);
+    t.hp = static_cast<std::int16_t>(static_cast<std::int32_t>(r.u32()));
+    t.max_hp = static_cast<std::int16_t>(static_cast<std::int32_t>(r.u32()));
+    t.status_flags = r.u32();
+    t.condition = r.str();
+    t.bleeding = (r.u8() != 0);
+    t.poisoned = (r.u8() != 0);
+    t.dying = (r.u8() != 0);
+    t.down = (r.u8() != 0);
+    t.dead = (r.u8() != 0);
+    t.zombified = (r.u8() != 0);
+    t.virus_stage = r.u8();
+    t.virus_min_pct = r.u8();
+    t.virus_max_pct = r.u8();
+    t.action = r.u8();
+    t.hand_slot = r.u8();
+    t.equipped_item_id = static_cast<std::int32_t>(r.u32());
+    t.equipped_weapon = r.str();
+    t.equipped_category = r.str();
+    t.equipped_ammo = static_cast<std::int16_t>(static_cast<std::int32_t>(r.u32()));
+    t.personal_item_id = static_cast<std::int32_t>(r.u32());
+    t.personal_item_name = r.str();
+    t.personal_item_icon = r.str();
+    t.personal_item_note = r.str();
+    t.has_backpack = (r.u8() != 0);
+    t.items = read_ob_slots_bin(r);
+    t.pack_items = read_ob_slots_bin(r);
+    return t;
+}
+
+void write_ob_member_bin(ExtWriter& w, const OmegaServer::OutbreakRoomMemberView& m) {
+    w.u32(m.user_id).u8(m.slot_index).str(m.username).str(m.nickname).str(m.region).str(m.transport);
+    w.u32(static_cast<std::uint32_t>(static_cast<std::int32_t>(m.character_id)));
+    w.u32(static_cast<std::uint32_t>(static_cast<std::int32_t>(m.character_kind)));
+    w.u8(m.is_host ? 1 : 0).u8(m.in_game_connected ? 1 : 0).u8(m.disconnected ? 1 : 0);
+    w.str(m.depart_reason);
+    w.u32(static_cast<std::uint32_t>(m.departed_elapsed_s));
+    w.u32(static_cast<std::uint32_t>(m.died_elapsed_s));
+    write_ob_telemetry_bin(w, m.telemetry);
+}
+
+OmegaServer::OutbreakRoomMemberView read_ob_member_bin(ExtReader& r) {
+    OmegaServer::OutbreakRoomMemberView m;
+    m.user_id = r.u32();
+    m.slot_index = r.u8();
+    m.username = r.str();
+    m.nickname = r.str();
+    m.region = r.str();
+    m.transport = r.str();
+    m.character_id = static_cast<std::int16_t>(static_cast<std::int32_t>(r.u32()));
+    m.character_kind = static_cast<std::int16_t>(static_cast<std::int32_t>(r.u32()));
+    m.is_host = (r.u8() != 0);
+    m.in_game_connected = (r.u8() != 0);
+    m.disconnected = (r.u8() != 0);
+    m.depart_reason = r.str();
+    m.departed_elapsed_s = r.u32();
+    m.died_elapsed_s = r.u32();
+    m.telemetry = read_ob_telemetry_bin(r);
+    return m;
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> OmegaServer::export_worker_snapshot(std::string_view module_id,
+                                                              const ModuleWorkerInfo& info) const {
+    ExtWriter w;
+    w.u32(0x4F4D5753u).u32(1u);  // "OMWS" v1
+    w.str(module_id);
+    w.u8(info.supervised ? 1 : 0);
+    w.str(info.state);
+    w.u32(info.pid);
+    w.u32(static_cast<std::uint32_t>(info.started_at & 0xffffffffull));
+    w.u32(static_cast<std::uint32_t>(info.started_at >> 32));
+    w.u32(info.restarts);
+    w.str(info.binary_path);
+    w.str(info.memory.empty() && process_info_ ? process_info_() : info.memory);
+
+    std::vector<AdminSessionView> local_sessions;
+    for (const auto& [id, c] : conns_) {
+        if (c.closing) continue;
+        AdminSessionView v;
+        v.conn = id;
+        v.account_id = c.account_id;
+        v.name = c.name;
+        v.kind = c.kind;
+        v.helloed = c.helloed;
+        v.platform = c.platform();
+        v.os = c.hello.os;
+        v.build = c.kind == ClientKind::Port ? c.hello.build : 0;
+        v.platform_label = platform_label(c.kind, c.helloed, v.platform, v.os);
+        v.peer_ip = c.peer_ip;
+        v.connected_at = c.connected_at;
+        v.world_id = c.world_id;
+        v.location_id = location_of(c);
+        v.region = location_name(v.location_id);
+        v.channel_id = channel_of(c);
+        if (const auto ch = channels_.find(v.channel_id); ch != channels_.end()) v.channel_name = ch->second.name;
+        v.in_lobby = c.in_channel;
+        v.admin = c.admin;
+        v.moderator = c.moderator;
+        v.game_id = c.game_id.empty() ? game_id_for_app(c.app_id) : c.game_id;
+        v.note = c.note;
+        local_sessions.push_back(std::move(v));
+    }
+    w.u32(static_cast<std::uint32_t>(local_sessions.size()));
+    for (const auto& s : local_sessions) {
+        w.u32(s.conn).u32(s.account_id).str(s.name).u8(static_cast<std::uint8_t>(s.kind));
+        w.u8(s.helloed ? 1 : 0).u8(static_cast<std::uint8_t>(s.platform)).str(s.os).u32(s.build);
+        w.str(s.platform_label).u32(s.peer_ip);
+        w.u32(static_cast<std::uint32_t>(s.connected_at & 0xffffffffull));
+        w.u32(static_cast<std::uint32_t>(s.connected_at >> 32));
+        w.u32(s.world_id).u32(static_cast<std::uint32_t>(s.location_id)).str(s.region);
+        w.u32(s.channel_id).str(s.channel_name).u8(s.in_lobby ? 1 : 0);
+        w.u8(s.admin ? 1 : 0).u8(s.moderator ? 1 : 0).str(s.game_id).str(s.note);
+    }
+
+    std::vector<const ServerGame*> local_games;
+    for (const auto& [wid, g] : games_) {
+        (void)wid;
+        if (!g.from_worker) local_games.push_back(&g);
+    }
+    w.u32(static_cast<std::uint32_t>(local_games.size()));
+    for (const ServerGame* gp : local_games) {
+        const ServerGame& g = *gp;
+        w.u32(g.world_id).u32(g.channel_id).u32(static_cast<std::uint32_t>(g.location_id));
+        w.u32(static_cast<std::uint32_t>(g.app_id)).str(g.game_name);
+        w.u32(static_cast<std::uint32_t>(g.create_tail.size()));
+        for (std::uint8_t b : g.create_tail) w.u8(b);
+        w.u32(g.host_conn).u32(g.host_account).u32(g.host_ip).u16(g.host_port);
+        w.u32(static_cast<std::uint32_t>(g.players.size()));
+        for (std::uint32_t pid : g.players) w.u32(pid);
+        for (std::uint32_t slot : g.player_slots) w.u32(slot);
+        w.u32(static_cast<std::uint32_t>(g.min_players)).u32(static_cast<std::uint32_t>(g.max_players));
+        w.u32(static_cast<std::uint32_t>(g.game_level)).u32(static_cast<std::uint32_t>(g.skill_level));
+        w.u32(static_cast<std::uint32_t>(g.rules_set));
+        for (std::int32_t gf : g.generic_fields) w.u32(static_cast<std::uint32_t>(gf));
+        w.u32(static_cast<std::uint32_t>(g.game_host_type)).u32(static_cast<std::uint32_t>(g.attributes));
+        w.str(g.spectator_password).u32(static_cast<std::uint32_t>(g.world_status));
+        w.u8(g.in_progress ? 1 : 0).str(g.password);
+        w.u32(static_cast<std::uint32_t>(g.created & 0xffffffffull));
+        w.u32(static_cast<std::uint32_t>(g.created >> 32));
+        w.u32(static_cast<std::uint32_t>(g.mission_started_at & 0xffffffffull));
+        w.u32(static_cast<std::uint32_t>(g.mission_started_at >> 32));
+        w.u32(static_cast<std::uint32_t>(g.game_stats.size()));
+        for (std::uint8_t b : g.game_stats) w.u8(b);
+        w.u32(static_cast<std::uint32_t>(g.chat_log.size()));
+        for (const auto& cl : g.chat_log) {
+            w.u32(static_cast<std::uint32_t>(cl.when & 0xffffffffull));
+            w.u32(static_cast<std::uint32_t>(cl.when >> 32));
+            w.str(cl.sender).str(cl.text).str(cl.name_color).str(cl.text_color);
+        }
+    }
+
+    std::vector<const ServerChannel*> local_channels;
+    for (const auto& [cid, ch] : channels_) {
+        (void)cid;
+        if (!ch.from_worker) local_channels.push_back(&ch);
+    }
+    w.u32(static_cast<std::uint32_t>(local_channels.size()));
+    for (const ServerChannel* cp : local_channels) {
+        const ServerChannel& ch = *cp;
+        w.u32(ch.id).str(ch.name).str(ch.password);
+        w.u32(static_cast<std::uint32_t>(ch.app_id)).u32(static_cast<std::uint32_t>(ch.max_players));
+        w.u32(ch.generic_field_1).u32(ch.generic_field_2).u32(ch.generic_field_3).u32(ch.generic_field_4);
+        w.u32(static_cast<std::uint32_t>(ch.generic_field_level));
+        w.u32(static_cast<std::uint32_t>(channel_member_count(ch.id)));
+    }
+
+    const bool has_ob = (module_id == "reobf1" || module_id == "reobf2") && outbreak_snapshot_.running;
+    w.u8(has_ob ? 1 : 0);
+    if (has_ob) {
+        const OutbreakModuleView& ov = (module_id == "reobf1") ? outbreak_snapshot_.reobf1 : outbreak_snapshot_.reobf2;
+        w.str(ov.module_id).u8(ov.enabled ? 1 : 0);
+        w.u32(static_cast<std::uint32_t>(outbreak_snapshot_.registered_accounts));
+        w.u32(static_cast<std::uint32_t>(ov.online_players));
+        w.u32(static_cast<std::uint32_t>(ov.open_rooms));
+        w.u32(static_cast<std::uint32_t>(ov.active_matches));
+        w.u32(static_cast<std::uint32_t>(ov.players.size()));
+        for (const auto& p : ov.players) {
+            w.u32(p.user_id).str(p.username).str(p.nickname).str(p.jp_handle_id).str(p.region).str(p.transport);
+            w.u32(p.channel_oid).u32(p.room_oid).str(p.channel_name).str(p.room_name).str(p.scenario_name);
+            w.u32(p.peer_ip).u32(static_cast<std::uint32_t>(p.connected_s)).u8(p.in_game ? 1 : 0);
+            write_ob_telemetry_bin(w, p.telemetry);
+        }
+        w.u32(static_cast<std::uint32_t>(ov.rooms.size()));
+        for (const auto& rm : ov.rooms) {
+            w.u32(rm.room_oid).str(rm.game_id).u16(rm.plaza_id).u16(rm.area_id).u16(rm.slot_id);
+            w.str(rm.name).str(rm.town_name).str(rm.area_name).str(rm.scenario_name);
+            w.str(rm.host_region).str(rm.host_name);
+            w.u32(rm.cur_players).u32(rm.launched_players).u32(rm.max_players);
+            w.u16(rm.scenario_id).u8(rm.difficulty);
+            w.u8(rm.has_password ? 1 : 0).u8(rm.friendly_fire ? 1 : 0);
+            w.u8(rm.nightmare ? 1 : 0).u8(rm.infinity ? 1 : 0).u8(rm.in_game ? 1 : 0);
+            w.u32(static_cast<std::uint32_t>(rm.age_s)).u32(static_cast<std::uint32_t>(rm.wait_limit_s));
+            w.u32(static_cast<std::uint32_t>(rm.match_elapsed_s));
+            w.u32(static_cast<std::uint32_t>(rm.members.size()));
+            for (const auto& m : rm.members) write_ob_member_bin(w, m);
+            w.u32(static_cast<std::uint32_t>(rm.departed_members.size()));
+            for (const auto& dm : rm.departed_members) write_ob_member_bin(w, dm);
+        }
+    }
+    return w.bytes();
+}
+
+std::optional<OmegaServer::WorkerSnapshotData> OmegaServer::import_worker_snapshot(std::span<const std::uint8_t> bytes) {
+    ExtReader r(bytes);
+    if (r.u32() != 0x4F4D5753u || r.u32() != 1u) return std::nullopt;
+    WorkerSnapshotData out;
+    out.module_id = r.str();
+    out.info.supervised = (r.u8() != 0);
+    out.info.state = r.str();
+    out.info.pid = r.u32();
+    const std::uint64_t st_lo = r.u32(), st_hi = r.u32();
+    out.info.started_at = st_lo | (st_hi << 32);
+    out.info.restarts = r.u32();
+    out.info.binary_path = r.str();
+    out.info.memory = r.str();
+    if (!r.ok()) return std::nullopt;
+
+    const std::uint32_t scount = r.u32();
+    if (!r.ok() || scount > 4096) return std::nullopt;
+    for (std::uint32_t i = 0; i < scount && r.ok(); ++i) {
+        AdminSessionView s;
+        s.conn = r.u32();
+        s.account_id = r.u32();
+        s.name = r.str();
+        s.kind = static_cast<ClientKind>(r.u8());
+        s.helloed = (r.u8() != 0);
+        s.platform = static_cast<Platform>(r.u8());
+        s.os = r.str();
+        s.build = r.u32();
+        s.platform_label = r.str();
+        s.peer_ip = r.u32();
+        const std::uint64_t c_lo = r.u32(), c_hi = r.u32();
+        s.connected_at = c_lo | (c_hi << 32);
+        s.world_id = r.u32();
+        s.location_id = static_cast<std::int32_t>(r.u32());
+        s.region = r.str();
+        s.channel_id = r.u32();
+        s.channel_name = r.str();
+        s.in_lobby = (r.u8() != 0);
+        s.admin = (r.u8() != 0);
+        s.moderator = (r.u8() != 0);
+        s.game_id = r.str();
+        s.note = r.str();
+        if (r.ok()) out.sessions.push_back(std::move(s));
+    }
+
+    const std::uint32_t gcount = r.u32();
+    if (!r.ok() || gcount > 2048) return std::nullopt;
+    for (std::uint32_t i = 0; i < gcount && r.ok(); ++i) {
+        ServerGame g;
+        g.from_worker = true;
+        g.world_id = r.u32();
+        g.channel_id = r.u32();
+        g.location_id = static_cast<std::int32_t>(r.u32());
+        g.app_id = static_cast<std::int32_t>(r.u32());
+        g.game_name = r.str();
+        const std::uint32_t tail_len = r.u32();
+        if (!r.ok() || tail_len > 256) return std::nullopt;
+        g.create_tail.resize(tail_len);
+        for (std::uint32_t b = 0; b < tail_len && r.ok(); ++b) g.create_tail[b] = r.u8();
+        g.host_conn = r.u32();
+        g.host_account = r.u32();
+        g.host_ip = r.u32();
+        g.host_port = r.u16();
+        const std::uint32_t pcnt = r.u32();
+        if (!r.ok() || pcnt > 64) return std::nullopt;
+        for (std::uint32_t k = 0; k < pcnt && r.ok(); ++k) g.players.push_back(r.u32());
+        for (std::uint32_t& slot : g.player_slots) slot = r.u32();
+        g.min_players = static_cast<int>(r.u32());
+        g.max_players = static_cast<int>(r.u32());
+        g.game_level = static_cast<std::int32_t>(r.u32());
+        g.skill_level = static_cast<std::int32_t>(r.u32());
+        g.rules_set = static_cast<std::int32_t>(r.u32());
+        for (std::int32_t& gf : g.generic_fields) gf = static_cast<std::int32_t>(r.u32());
+        g.game_host_type = static_cast<std::int32_t>(r.u32());
+        g.attributes = static_cast<std::int32_t>(r.u32());
+        g.spectator_password = r.str();
+        g.world_status = static_cast<std::int32_t>(r.u32());
+        g.in_progress = (r.u8() != 0);
+        g.password = r.str();
+        const std::uint64_t cr_lo = r.u32(), cr_hi = r.u32();
+        g.created = cr_lo | (cr_hi << 32);
+        const std::uint64_t ms_lo = r.u32(), ms_hi = r.u32();
+        g.mission_started_at = ms_lo | (ms_hi << 32);
+        const std::uint32_t gs_len = r.u32();
+        if (!r.ok() || gs_len > 1024) return std::nullopt;
+        g.game_stats.resize(gs_len);
+        for (std::uint32_t b = 0; b < gs_len && r.ok(); ++b) g.game_stats[b] = r.u8();
+        const std::uint32_t cl_len = r.u32();
+        if (!r.ok() || cl_len > 64) return std::nullopt;
+        for (std::uint32_t k = 0; k < cl_len && r.ok(); ++k) {
+            ServerGame::ChatLine cl;
+            const std::uint64_t w_lo = r.u32(), w_hi = r.u32();
+            cl.when = w_lo | (w_hi << 32);
+            cl.sender = r.str();
+            cl.text = r.str();
+            cl.name_color = r.str();
+            cl.text_color = r.str();
+            if (r.ok()) g.chat_log.push_back(std::move(cl));
+        }
+        if (r.ok()) out.games.push_back(std::move(g));
+    }
+
+    const std::uint32_t ccount = r.u32();
+    if (!r.ok() || ccount > 512) return std::nullopt;
+    for (std::uint32_t i = 0; i < ccount && r.ok(); ++i) {
+        ServerChannel ch;
+        ch.from_worker = true;
+        ch.id = r.u32();
+        ch.name = r.str();
+        ch.password = r.str();
+        ch.app_id = static_cast<std::int32_t>(r.u32());
+        ch.max_players = static_cast<std::int32_t>(r.u32());
+        ch.generic_field_1 = r.u32();
+        ch.generic_field_2 = r.u32();
+        ch.generic_field_3 = r.u32();
+        ch.generic_field_4 = r.u32();
+        ch.generic_field_level = static_cast<std::int32_t>(r.u32());
+        const std::size_t members = r.u32();
+        if (r.ok()) out.channels.emplace_back(std::move(ch), members);
+    }
+
+    const bool has_ob = (r.u8() != 0);
+    if (has_ob) {
+        OutbreakModuleView ov;
+        ov.module_id = r.str();
+        ov.enabled = (r.u8() != 0);
+        (void)r.u32();  // registered_accounts
+        ov.online_players = r.u32();
+        ov.open_rooms = r.u32();
+        ov.active_matches = r.u32();
+        const std::uint32_t pcnt = r.u32();
+        if (!r.ok() || pcnt > 512) return std::nullopt;
+        for (std::uint32_t i = 0; i < pcnt && r.ok(); ++i) {
+            OutbreakPlayerView p;
+            p.user_id = r.u32();
+            p.username = r.str();
+            p.nickname = r.str();
+            p.jp_handle_id = r.str();
+            p.region = r.str();
+            p.transport = r.str();
+            p.channel_oid = r.u32();
+            p.room_oid = r.u32();
+            p.channel_name = r.str();
+            p.room_name = r.str();
+            p.scenario_name = r.str();
+            p.peer_ip = r.u32();
+            p.connected_s = r.u32();
+            p.in_game = (r.u8() != 0);
+            p.telemetry = read_ob_telemetry_bin(r);
+            if (r.ok()) ov.players.push_back(std::move(p));
+        }
+        const std::uint32_t rcnt = r.u32();
+        if (!r.ok() || rcnt > 256) return std::nullopt;
+        for (std::uint32_t i = 0; i < rcnt && r.ok(); ++i) {
+            OutbreakRoomView rm;
+            rm.room_oid = r.u32();
+            rm.game_id = r.str();
+            rm.plaza_id = r.u16();
+            rm.area_id = r.u16();
+            rm.slot_id = r.u16();
+            rm.name = r.str();
+            rm.town_name = r.str();
+            rm.area_name = r.str();
+            rm.scenario_name = r.str();
+            rm.host_region = r.str();
+            rm.host_name = r.str();
+            rm.cur_players = r.u32();
+            rm.launched_players = r.u32();
+            rm.max_players = r.u32();
+            rm.scenario_id = r.u16();
+            rm.difficulty = r.u8();
+            rm.has_password = (r.u8() != 0);
+            rm.friendly_fire = (r.u8() != 0);
+            rm.nightmare = (r.u8() != 0);
+            rm.infinity = (r.u8() != 0);
+            rm.in_game = (r.u8() != 0);
+            rm.age_s = r.u32();
+            rm.wait_limit_s = r.u32();
+            rm.match_elapsed_s = r.u32();
+            const std::uint32_t mcnt = r.u32();
+            if (!r.ok() || mcnt > 16) return std::nullopt;
+            for (std::uint32_t k = 0; k < mcnt && r.ok(); ++k) rm.members.push_back(read_ob_member_bin(r));
+            const std::uint32_t dcnt = r.u32();
+            if (!r.ok() || dcnt > 32) return std::nullopt;
+            for (std::uint32_t k = 0; k < dcnt && r.ok(); ++k) rm.departed_members.push_back(read_ob_member_bin(r));
+            if (r.ok()) ov.rooms.push_back(std::move(rm));
+        }
+        if (r.ok()) out.outbreak = std::move(ov);
+    }
+    if (!r.ok()) return std::nullopt;
+    return out;
+}
+
+void OmegaServer::set_worker_snapshots(const std::map<std::string, WorkerSnapshotData>& snapshots,
+                                       const std::map<std::string, ModuleWorkerInfo>& all_infos) {
+    worker_infos_ = all_infos;
+    worker_sessions_.clear();
+    worker_channel_counts_.clear();
+    std::erase_if(games_, [](const auto& kv) { return kv.second.from_worker; });
+    std::erase_if(channels_, [](const auto& kv) { return kv.second.from_worker; });
+
+    bool any_ob_running = false;
+    OutbreakModuleView f1{"reobf1", false, 0, 0, 0, {}, {}};
+    OutbreakModuleView f2{"reobf2", false, 0, 0, 0, {}, {}};
+    std::uint32_t synthetic_conn = 0x70000001u;
+    for (const auto& [mid, snap] : snapshots) {
+        worker_infos_[mid] = snap.info;
+        for (auto s : snap.sessions) {
+            s.conn = synthetic_conn++;
+            worker_sessions_.push_back(std::move(s));
+        }
+        for (auto g : snap.games) {
+            g.from_worker = true;
+            games_[g.world_id] = std::move(g);
+        }
+        for (auto [ch, cnt] : snap.channels) {
+            ch.from_worker = true;
+            worker_channel_counts_[ch.id] = cnt;
+            channels_[ch.id] = std::move(ch);
+        }
+        if (snap.outbreak) {
+            if (mid == "reobf1") {
+                f1 = *snap.outbreak;
+                any_ob_running = any_ob_running || snap.info.state == "running";
+            } else if (mid == "reobf2") {
+                f2 = *snap.outbreak;
+                any_ob_running = any_ob_running || snap.info.state == "running";
+            }
+        }
+    }
+    if (all_infos.contains("reobf1") || all_infos.contains("reobf2")) {
+        outbreak_snapshot_.running = any_ob_running;
+        outbreak_snapshot_.reobf1 = std::move(f1);
+        outbreak_snapshot_.reobf2 = std::move(f2);
+    }
 }
 
 void OmegaServer::set_conn_sfco_rsa_public_key(std::uint32_t conn, const std::array<std::uint8_t, 64>& modulus) {
@@ -8792,6 +9436,16 @@ bool OmegaServer::accept_original_client(std::uint32_t conn, std::int32_t app_id
             }
         }
         return true;
+    }
+    if (c.game_id != "socom2" && c.game_id != "killzone" && c.game_id != "tmho") {
+        if (const auto* custom_mod = find_game_module(c.game_id); custom_mod && custom_mod->status != "disabled") {
+            if (!connect_session_key.empty() && connect_session_key.size() == kSessionKeyLength - 1) {
+                std::vector<std::uint8_t> key(kSessionKeyLength);
+                put_str(key, 0, key.size(), connect_session_key);
+                (void)resume_original(c, key, 0);
+            }
+            return true;
+        }
     }
     log("conn " + std::to_string(conn) + ": no original-client protocol handler for " + c.game_id +
         " (application ID " + std::to_string(app_id) + ")");
@@ -9191,6 +9845,10 @@ std::vector<ServerPlayer> OmegaServer::players() const {
         if (c.account_id)
             out.push_back({id, c.account_id, c.name, c.platform(), c.world_id, c.admin, c.moderator, c.kind,
                            c.hello.os, c.game_id.empty() ? game_id_for_app(c.app_id) : c.game_id});
+    for (const auto& ws : worker_sessions_)
+        if (ws.account_id)
+            out.push_back({ws.conn, ws.account_id, ws.name, ws.platform, ws.world_id, ws.admin, ws.moderator,
+                           ws.kind, ws.os, ws.game_id});
     return out;
 }
 
@@ -10917,6 +11575,7 @@ std::string OmegaServer::build_outbreak_discord_game_payload(std::string_view ga
 
 void OmegaServer::poll_outbreak_discord_games(std::uint64_t now) {
     if (!discord_notify_ || !outbreak_snapshot_.running) return;
+    if (worker_infos_.contains("reobf1") || worker_infos_.contains("reobf2")) return;
     if (discord_webhooks_for_module("reobf1").empty() && discord_webhooks_for_module("reobf2").empty()) return;
     if (outbreak_discord_polled_at_ != 0 && now < outbreak_discord_polled_at_ + 2) return;
     outbreak_discord_polled_at_ = now;
@@ -11071,7 +11730,7 @@ void OmegaServer::poll_sfos_discord_runtime(std::uint64_t now) {
     // Update at most one in-progress SFOS card per tick, and at least 30s apart per match, to respect Discord rate limits.
     for (const auto& [wid, g] : games_) {
         (void)wid;
-        if (game_id_for_app(g.app_id) != "sfos" || !g.in_progress || g.mission_started_at == 0) continue;
+        if (g.from_worker || game_id_for_app(g.app_id) != "sfos" || !g.in_progress || g.mission_started_at == 0) continue;
         if (g.discord_runtime_updated_at != 0 && now < g.discord_runtime_updated_at + 30) continue;
         notify_discord_game_updated(g);
         break;
@@ -11213,7 +11872,21 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         out << "unbanned " << target->name;
     } else if (cmd == "kick" && w.size() >= 2) {
         Conn* c = conn_of_name(w[1]);
-        if (!c) return "kick: '" + w[1] + "' is not online";
+        if (!c) {
+            if (module_control_hook_) {
+                for (const auto& ws : worker_sessions_) {
+                    if (lower_name(ws.name) == lower_name(w[1]) ||
+                        (!w[1].empty() && w[1][0] == '#' &&
+                         std::to_string(ws.account_id) == w[1].substr(1))) {
+                        if (auto res = module_control_hook_("command", ws.game_id, line)) {
+                            audit(std::string(line));
+                            return *res;
+                        }
+                    }
+                }
+            }
+            return "kick: '" + w[1] + "' is not online";
+        }
         const std::string kicked_name = c->name;
         const std::string reason = rest_after(line, 2);
         kick_conn(*c, reason.empty() ? "kicked by an admin" : reason);
@@ -11221,7 +11894,15 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         out << "kicked " << kicked_name;
     } else if (cmd == "close" && w.size() >= 2) {
         const auto world = static_cast<std::uint32_t>(std::strtoul(w[1].c_str(), nullptr, 10));
-        if (!games_.count(world)) return "close: no world " + w[1];
+        const auto git = games_.find(world);
+        if (git == games_.end()) return "close: no world " + w[1];
+        if (git->second.from_worker && module_control_hook_) {
+            const std::string gid = game_id_for_app(git->second.app_id);
+            if (auto res = module_control_hook_("command", gid, line)) {
+                audit(std::string(line));
+                return *res;
+            }
+        }
         close_world(world, "closed by an admin");
         broadcast_roster();
         audit(std::string(line));
@@ -11230,7 +11911,22 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         // PORT-ONLY (134web1): a private server line to one player (ext::Notice Info for a port session with
         // cap::Notices, else a private ChatFwd from "omega_server", the original wire NETMESS shows).
         Conn* c = conn_of_name(w[1]);
-        if (!c || !c->account_id) return cmd + ": '" + w[1] + "' is not online";
+        if (!c || !c->account_id) {
+            if (module_control_hook_) {
+                for (const auto& ws : worker_sessions_) {
+                    if (ws.account_id &&
+                        (lower_name(ws.name) == lower_name(w[1]) ||
+                         (!w[1].empty() && w[1][0] == '#' &&
+                          std::to_string(ws.account_id) == w[1].substr(1)))) {
+                        if (auto res = module_control_hook_("command", ws.game_id, line)) {
+                            audit(std::string(line));
+                            return *res;
+                        }
+                    }
+                }
+            }
+            return cmd + ": '" + w[1] + "' is not online";
+        }
         const std::string msg_text = rest_after(line, 2);
         server_message(*c, notice::Info, "Admin: " + msg_text);
         if (c->world_id != 0 && c->kind == ClientKind::Original) {
@@ -11242,12 +11938,19 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         const std::string text = rest_after(line, 1);
         for (const auto& [id, c] : conns_)
             if (c.account_id) server_message(c, notice::Broadcast, text);  // 132on2g: a private ChatFwd to the others
-        for (const auto& [wid, _] : games_)
-            send_match_chat(wid, "Server", text);
+        for (const auto& [wid, g] : games_)
+            if (!g.from_worker) send_match_chat(wid, "Server", text);
+        if (module_control_hook_) (void)module_control_hook_("broadcast_command", {}, line);
         audit(std::string(line));
         out << "broadcast sent";
     } else if (cmd == "gamechat" && w.size() >= 3) {
         const auto world = static_cast<std::uint32_t>(std::strtoul(w[1].c_str(), nullptr, 10));
+        if (const auto git = games_.find(world); git != games_.end() && git->second.from_worker && module_control_hook_) {
+            if (auto res = module_control_hook_("command", game_id_for_app(git->second.app_id), line)) {
+                audit(std::string(line));
+                return *res;
+            }
+        }
         const std::string text = rest_after(line, 2);
         std::string err;
         if (!send_match_chat(world, "Admin", text, &err)) return "gamechat: " + err;
@@ -11345,7 +12048,48 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
                 out << "\n  " << m.id << " (" << m.name << "): status=" << m.status
                     << " pool=" << m.pool_mode << (m.pool_endpoint.empty() ? "" : ":" + m.pool_endpoint)
                     << " separate_users=" << (m.separate_users ? 1 : 0);
+                if (const auto wit = worker_infos_.find(m.id); wit != worker_infos_.end() && wit->second.supervised) {
+                    out << " worker=" << wit->second.state;
+                    if (wit->second.pid != 0) out << "(pid " << wit->second.pid << ")";
+                }
             }
+        } else if ((w[1] == "start" || w[1] == "stop" || w[1] == "shutdown" || w[1] == "restart") && w.size() == 3) {
+            const auto* m = find_game_module(w[2]);
+            if (!m) return "gamemodule: unknown module '" + w[2] + "'";
+            const std::string op = (w[1] == "shutdown") ? "stop" : w[1];
+            if (!module_control_hook_) {
+                if (op == "stop") {
+                    const std::size_t closed_n = close_games_for_module(m->id, "game module stopped by admin");
+                    auto* mm = find_game_module_mutable(m->id);
+                    if (mm) mm->status = "disabled";
+                    save_policy();
+                    broadcast_roster();
+                    audit(std::string(line));
+                    return "stopped game module " + m->id + " (closed " + std::to_string(closed_n) + " room(s))";
+                }
+                if (op == "start") {
+                    auto* mm = find_game_module_mutable(m->id);
+                    if (mm && mm->status == "disabled") mm->status = "online";
+                    save_policy();
+                    audit(std::string(line));
+                    return "started game module " + m->id;
+                }
+                const std::size_t closed_n = close_games_for_module(m->id, "game module restarted by admin");
+                broadcast_roster();
+                audit(std::string(line));
+                return "restarted game module " + m->id + " in-process (closed " + std::to_string(closed_n) + " room(s))";
+            }
+            if (op == "start") {
+                auto* mm = find_game_module_mutable(m->id);
+                if (mm && mm->status == "disabled") {
+                    mm->status = "online";
+                    save_policy();
+                }
+            }
+            const auto res = module_control_hook_(op, m->id, {});
+            audit(std::string(line));
+            if (res) return *res;
+            return "gamemodule: " + op + " unavailable for '" + m->id + "'";
         } else if (w[1] == "status" && w.size() == 4) {
             auto* m = find_game_module_mutable(w[2]);
             if (!m) return "gamemodule: unknown module '" + w[2] + "'";
@@ -11357,11 +12101,18 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
                 broadcast_roster();
             }
             save_policy();
+            if (module_control_hook_) (void)module_control_hook_("status", m->id, m->status);
             audit(std::string(line));
             out << "game module " << m->id << " status set to " << m->status;
         } else if (w[1] == "drain" && w.size() >= 3) {
             const auto* m = find_game_module(w[2]);
             if (!m) return "gamemodule: unknown module '" + w[2] + "'";
+            if (module_control_hook_) {
+                if (const auto res = module_control_hook_("drain", m->id, line)) {
+                    audit(std::string(line));
+                    return *res;
+                }
+            }
             const std::size_t closed_n = close_games_for_module(m->id, "game module maintenance");
             broadcast_roster();
             audit(std::string(line));
@@ -11373,6 +12124,7 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
             m->pool_mode = w[3];
             m->pool_endpoint = (w[3] == "remote" && w.size() >= 5) ? w[4] : "";
             save_policy();
+            if (module_control_hook_) (void)module_control_hook_("sync_module", m->id, {});
             audit(std::string(line));
             out << "game module " << m->id << " pool set to " << m->pool_mode
                 << (m->pool_endpoint.empty() ? "" : " (" + m->pool_endpoint + ")");
@@ -11413,10 +12165,11 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
             m.supported_fields = "status,server_region,max_agents,runtime,agency_cell,roster,mission,game_region,agents_count,host,players_only,room_name,world_id,password,end_reason";
             config_.game_modules.push_back(std::move(m));
             save_policy();
+            if (module_control_hook_) (void)module_control_hook_("add", gid, {});
             audit(std::string(line));
             out << "added game module '" << gid << "'";
         } else {
-            return "gamemodule: list | status <id> <online|maintenance|disabled> | drain <id> | pool <id> <local|remote> [endpoint] | separate_users <id> <0|1> | webhook <id> [url|clear] | add <id> <app_ids_csv> <name>";
+            return "gamemodule: list | start <id> | stop <id> | restart <id> | status <id> <online|maintenance|disabled> | drain <id> | pool <id> <local|remote> [endpoint] | separate_users <id> <0|1> | webhook <id> [url|clear] | add <id> <app_ids_csv> <name>";
         }
     } else if (cmd == "region" && w.size() >= 2) {
         if (w[1] == "list") {
@@ -11440,8 +12193,16 @@ std::string OmegaServer::admin_command(std::string_view line, std::string_view w
         return "region: list | <1..8> <enable|disable|shutdown|restart> | <1..8> fix <tokyo_hazmat|carthage3_swat|ukraine_ivankov|audio_dialogue> <1|0>";
     } else if (cmd == "sfco_missions" || cmd == "sfls_missions") {
         const bool is_sfls = (cmd == "sfls_missions");
-        auto& mstore = is_sfls ? sfls_missions_ : sfco_missions_;
         const std::string label = is_sfls ? "sfls" : "sfco";
+        if (module_control_hook_) {
+            if (const auto res = module_control_hook_("command", label, line)) {
+                auto& local_mstore = is_sfls ? sfls_missions_ : sfco_missions_;
+                local_mstore.load();
+                audit(std::string(line));
+                return *res;
+            }
+        }
+        auto& mstore = is_sfls ? sfls_missions_ : sfco_missions_;
         const std::string sub = w.size() >= 2 ? w[1] : "list";
         if (sub == "list") {
             const auto all = mstore.all_missions();
@@ -12211,7 +12972,7 @@ void OmegaServer::on_create_game_uya(Conn& c, std::span<const std::uint8_t> req)
     }
     leave_world(c);
     ServerGame g;
-    g.world_id = next_world_++;
+    g.world_id = allocate_world_id();
     g.location_id = location_of(c);
     g.app_id = req_app != 0 ? req_app : (c.app_id ? c.app_id : games::kRcuyaNtscAppId);
     g.min_players = get_i32(req, 0x2c);
@@ -12234,7 +12995,9 @@ void OmegaServer::on_create_game_uya(Conn& c, std::span<const std::uint8_t> req)
     g.host_conn = c.id;
     g.host_account = c.account_id;
     g.host_ip = c.peer_ip;
-    g.host_port = config_.uya_dme_port ? config_.uya_dme_port : 10073;
+    g.host_port = config_.advertised_uya_dme_port
+                      ? config_.advertised_uya_dme_port
+                      : (config_.uya_dme_port ? config_.uya_dme_port : 10073);
     g.players.push_back(c.account_id);
     g.player_slots[0] = c.account_id;
     g.created = clock_ ? clock_() : 0;

@@ -1501,6 +1501,8 @@ SfcoSvoServer::SfcoSvoServer(std::string public_ip, std::uint32_t bind_ip, std::
 }
 
 bool SfcoSvoServer::start(std::string* error) {
+    http_tcp_.expect_proxy_line(expect_proxy_line_);
+    sfdm_http_tcp_.expect_proxy_line(expect_proxy_line_);
     if (!http_tcp_.listen(bind_ip_, http_port_, error)) return false;
     http_port_ = http_tcp_.port();
 
@@ -1552,7 +1554,7 @@ bool SfcoSvoServer::start(std::string* error) {
                 reply = SfcoHttpReply::text(err, "text/xml", "<XML/>");
             } else {
                 reply = handle_request(it->second.reader.request(), it->second.peer_ip, false,
-                                       bound_port ? *bound_port : 0);
+                                       expect_proxy_line_ ? 0 : (bound_port ? *bound_port : 0));
             }
             srv.send(id, reply.serialize());
             conns.erase(it);
@@ -1663,6 +1665,8 @@ std::string SfcoSvoServer::effective_host(const SfcoHttpRequest& req) const {
 std::uint16_t SfcoSvoServer::effective_sfdm_port(const SfcoHttpRequest& req, std::uint16_t local_port) const {
     if (local_port != 0) return local_port;
     if (req.host_port != 0) return req.host_port;
+    if (advertised_sfdm_port_ != 0) return advertised_sfdm_port_;
+    if (advertised_http_port_ != 0) return advertised_http_port_;
     if (sfdm_http_open_ && sfdm_http_port_ != 0) return sfdm_http_port_;
     return http_port_ ? http_port_ : 10070;
 }
@@ -1845,9 +1849,12 @@ std::string SfcoSvoServer::build_sfdm_home_svml(std::string_view host, std::uint
 std::string SfcoSvoServer::build_start_svml(std::string_view host, std::string_view game_id) const {
     const bool is_sfls = (game_id == "sfls");
     const char* prefix = is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/";
-    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + prefix;
+    const std::uint16_t pub_http = advertised_http_port_ ? advertised_http_port_ : http_port_;
+    const std::uint16_t pub_https = advertised_https_port_ ? advertised_https_port_ : https_port_;
+    const std::string base = "http://" + std::string(host) + ":" + std::to_string(pub_http) + prefix;
     const bool advertise_https =
-        https_port_ > 0 && (https_open_ || (tls_identity_ && !tls_identity_->cert.empty() && tls_identity_->key.has_private()));
+        pub_https > 0 && (advertised_https_port_ > 0 || https_open_ ||
+                          (tls_identity_ && !tls_identity_->cert.empty() && tls_identity_->key.has_private()));
     std::ostringstream out;
     out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         << "<SVML>"
@@ -1856,7 +1863,7 @@ std::string SfcoSvoServer::build_start_svml(std::string_view host, std::string_v
         << "<DATA dataType=\"URI\" name=\"homeURI\" value=\"" << base << "home\"/>";
     if (advertise_https) {
         const std::string https_login =
-            "https://" + std::string(host) + ":" + std::to_string(https_port_) + prefix + "login";
+            "https://" + std::string(host) + ":" + std::to_string(pub_https) + prefix + "login";
         out << "<DATA dataType=\"URI\" name=\"TicketLoginURI\" value=\"" << https_login << "\"/>"
             << "<DATA dataType=\"URI\" name=\"loginEncryptedURI\" value=\"" << https_login << "\"/>"
             << "<DATA dataType=\"URI\" name=\"loginEncryptedURL\" value=\"" << https_login << "\"/>";
@@ -1888,7 +1895,8 @@ std::string SfcoSvoServer::build_start_svml(std::string_view host, std::string_v
 std::string SfcoSvoServer::build_home_svml(std::string_view host, std::string_view game_id, bool missions_tab) const {
     const bool is_sfls = (game_id == "sfls");
     const char* prefix = is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/";
-    const std::string base = "http://" + std::string(host) + ":" + std::to_string(http_port_) + prefix;
+    const std::uint16_t pub_http = advertised_http_port_ ? advertised_http_port_ : http_port_;
+    const std::string base = "http://" + std::string(host) + ":" + std::to_string(pub_http) + prefix;
     const OmegaServer::SfcoLiveSummary live =
         server_ ? server_->sfco_live_summary(game_id) : OmegaServer::SfcoLiveSummary{};
     const auto& mstore = missions_for(game_id);
@@ -2029,7 +2037,8 @@ std::string SfcoSvoServer::build_leaderboard_svml(std::string_view host, std::st
                                                   std::uint16_t port) const {
     const bool is_sfdm = (game_id == "sfdm");
     const bool is_sfls = (game_id == "sfls");
-    const std::uint16_t use_port = port ? port : http_port_;
+    const std::uint16_t pub_http = advertised_http_port_ ? advertised_http_port_ : http_port_;
+    const std::uint16_t use_port = port ? port : pub_http;
     const char* prefix = is_sfdm ? "/SFO2PSP_SVML/" : (is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/");
     const std::string base = "http://" + std::string(host) + ":" + std::to_string(use_port) + prefix;
     const OmegaServer::SfcoLiveSummary live =
@@ -2127,7 +2136,8 @@ std::string SfcoSvoServer::build_cells_svml(std::string_view host, std::string_v
                                             std::uint16_t port) const {
     const bool is_sfdm = (game_id == "sfdm");
     const bool is_sfls = (game_id == "sfls");
-    const std::uint16_t use_port = port ? port : http_port_;
+    const std::uint16_t pub_http = advertised_http_port_ ? advertised_http_port_ : http_port_;
+    const std::uint16_t use_port = port ? port : pub_http;
     const char* prefix = is_sfdm ? "/SFO2PSP_SVML/" : (is_sfls ? "/SFLS_SVML/" : "/SPYWARSGPS_SVML/");
     const std::string base = "http://" + std::string(host) + ":" + std::to_string(use_port) + prefix;
     const OmegaServer::SfcoLiveSummary live =
@@ -2667,10 +2677,11 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
             q.contains("MissionHash") ? q.at("MissionHash") : "");
         char fname[24];
         std::snprintf(fname, sizeof fname, "m%06d", static_cast<int>(mid));
+        const std::uint16_t pub_http = advertised_http_port_ ? advertised_http_port_ : http_port_;
         const std::string upload_url =
             (gid == "sfls")
-                ? ("http://" + host + ":" + std::to_string(http_port_) + std::string(route_prefix) + "upload_sfls")
-                : ("http://" + host + ":" + std::to_string(http_port_) + "/SPYWARSGPS_SVML/upload?id=" +
+                ? ("http://" + host + ":" + std::to_string(pub_http) + std::string(route_prefix) + "upload_sfls")
+                : ("http://" + host + ":" + std::to_string(pub_http) + "/SPYWARSGPS_SVML/upload?id=" +
                    std::to_string(mid));
         log(std::string(game_label) + ": MissionSubmit id=" + std::to_string(mid) + " acct=" + std::to_string(acct) +
             " host=" + host);
@@ -2738,9 +2749,10 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         }
         char fname[24];
         std::snprintf(fname, sizeof fname, "m%06d", static_cast<int>(m->id));
+        const std::uint16_t pub_http = advertised_http_port_ ? advertised_http_port_ : http_port_;
         const char* dl_route = (gid == "sfls") ? "download_sfls" : "download";
         const std::string dl_url =
-            "http://" + host + ":" + std::to_string(http_port_) + std::string(route_prefix) + dl_route;
+            "http://" + host + ":" + std::to_string(pub_http) + std::string(route_prefix) + dl_route;
         log(std::string(game_label) + ": MissionGetRaw ok id=" + std::to_string(m->id) + " status=200 bytes=" +
             std::to_string(m->raw_data.size()) + " host=" + host);
         return SfcoHttpReply::text(

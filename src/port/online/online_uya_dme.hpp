@@ -31,10 +31,14 @@ public:
 
     UyaDmeServer(std::string public_ip, std::uint32_t bind_ip, std::uint16_t tcp_port, std::uint16_t udp_base_port,
                  std::shared_ptr<const rtcrypto::RsaKey> server_key, LogFn log = {})
-        : public_ip_(std::move(public_ip)), bind_ip_(bind_ip), tcp_port_(tcp_port), udp_base_port_(udp_base_port),
-          server_key_(std::move(server_key)), log_(std::move(log)) {}
+        : public_ip_(std::move(public_ip)), bind_ip_(bind_ip), udp_bind_ip_(bind_ip), tcp_port_(tcp_port),
+          udp_base_port_(udp_base_port), server_key_(std::move(server_key)), log_(std::move(log)) {}
+
+    void expect_proxy_line(bool on) { expect_proxy_line_ = on; }
+    void set_udp_bind_ip(std::uint32_t ip) { udp_bind_ip_ = ip; }
 
     bool start(std::string* error) {
+        tcp_.expect_proxy_line(expect_proxy_line_);
         if (!tcp_.listen(bind_ip_, tcp_port_, error)) return false;
         tcp_port_ = tcp_.port();
         events_.connected = [this](std::uint32_t conn, std::uint32_t peer_ip) { on_tcp_connect(conn, peer_ip); };
@@ -179,7 +183,7 @@ private:
             if (in_use) continue;
             auto sock = std::make_unique<UdpSocket>();
             std::string err;
-            if (sock->open(bind_ip_, candidate, &err)) {
+            if (sock->open(udp_bind_ip_, candidate, &err)) {
                 c.udp_port = sock->port();
                 c.udp = std::move(sock);
                 return true;
@@ -187,7 +191,7 @@ private:
         }
         auto sock = std::make_unique<UdpSocket>();
         std::string err;
-        if (sock->open(bind_ip_, 0, &err)) {
+        if (sock->open(udp_bind_ip_, 0, &err)) {
             c.udp_port = sock->port();
             c.udp = std::move(sock);
             return true;
@@ -478,8 +482,10 @@ private:
 
     std::string public_ip_;
     std::uint32_t bind_ip_ = 0;
+    std::uint32_t udp_bind_ip_ = 0;
     std::uint16_t tcp_port_ = 10073;
     std::uint16_t udp_base_port_ = 50000;
+    bool expect_proxy_line_ = false;
     std::shared_ptr<const rtcrypto::RsaKey> server_key_;
     LogFn log_;
     TcpServer tcp_;
