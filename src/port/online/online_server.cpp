@@ -2719,10 +2719,11 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         return;
     }
     case mid::EndGameReport:
-        if (b.size() != 0x7c || !valid_key(0) || !c.account_id || !c.world_id ||
-            static_cast<std::uint32_t>(get_i32(b, 0x14)) != c.world_id) break;
-        leave_world(c);
-        broadcast_roster();
+        if (b.size() != 0x7c || !c.account_id || !(get_str(b, 0, kSessionKeyLength).empty() || valid_key(0))) break;
+        if (c.world_id != 0 && static_cast<std::uint32_t>(get_i32(b, 0x14)) == c.world_id) {
+            leave_world(c);
+            broadcast_roster();
+        }
         return;
     case mid::GetBuddyList: {
         if (b.size() != 0x26) break;
@@ -2888,10 +2889,12 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
     case mid::AddToBuddyListFwdConfirmationResponse: {
         // MediusBuddyAddConfirmation (4:0x07, 0x38B, no reply):
         // +0x18 StatusCode (2 accepted, -985/-984 declined), +0x1c SessionKey[17], +0x30 OriginatorAccountID, +0x34 AddType.
-        if (b.size() != 0x38 || !valid_key(0x1c) || !c.account_id) break;
+        // Dark Mirror swBuddyList::sendPermissionResponse (0x49d33c) leaves SessionKey[17] at +0x1c zeroed.
+        if (b.size() != 0x38 || !c.account_id || !(get_str(b, 0x1c, kSessionKeyLength).empty() || valid_key(0x1c)))
+            break;
         const std::int32_t answer = get_i32(b, 0x18);
         const auto from = static_cast<std::uint32_t>(get_i32(b, 0x30));
-        if (!social_.take_invitation(from, c.account_id)) break;
+        if (!social_.take_invitation(from, c.account_id)) return;
         const bool accepted = (answer >= 0);
         if (accepted) (void)social_.add_contacts(from, c.account_id);
         save_social();
@@ -7273,8 +7276,10 @@ void OmegaServer::on_game_list(Conn& c, std::span<const std::uint8_t> req) {
     std::size_t skip = 0;
     std::size_t limit = games_.size() + 1;
     if (psp_syphon && req.size() >= msize::GameList) {
-        const std::int32_t req_start = get_i32(req, 0x28);
-        const std::int32_t req_page = get_i32(req, 0x2c);
+        // MediusGameListRequest (0x30B): +0x28 i32 ApplicationID, +0x2c u16 PageStart, +0x2e u16 PageSize.
+        ExtReader page(req.subspan(0x2c));
+        const std::uint16_t req_start = page.u16();
+        const std::uint16_t req_page = page.u16();
         limit = req_page > 0 ? static_cast<std::size_t>(req_page) : 50u;
         if (req_start > 1) skip = static_cast<std::size_t>(req_start - 1) * limit;
     }

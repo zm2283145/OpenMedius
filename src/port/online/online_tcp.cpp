@@ -568,7 +568,9 @@ void TcpServer::poll(int timeout_ms, const Events& events, const UdpSocket* also
             const std::uint32_t from = ntohl(peer.sin_addr.s_addr);
             c->unnamed = proxy_line_;
             if (proxy_line_ && (from >> 24) != 127) c->dead = true;
+            const bool ready = !c->dead && ready_now(s, false);
             conns_[id] = std::move(c);
+            if (ready) readable[id] = true;
             if (events.connected && !proxy_line_) events.connected(id, from);
         }
     }
@@ -578,43 +580,46 @@ void TcpServer::poll(int timeout_ms, const Events& events, const UdpSocket* also
     for (std::uint32_t id : ids) {
         auto it = conns_.find(id);
         if (it == conns_.end()) continue;
-        Conn& c = *it->second;
-        if (c.unnamed) {
-            if (c.dead || !readable.count(id)) continue;
+        Conn* cp = it->second.get();
+        if (cp->unnamed) {
+            if (cp->dead || !readable.count(id)) continue;
             char line[108];  // the longest line of version 1, with its end
-            const auto n = ::recv(as_native(c.sock), line, sizeof line - 1, MSG_PEEK);
+            const auto n = ::recv(as_native(cp->sock), line, sizeof line - 1, MSG_PEEK);
             if (n <= 0) {
-                if (n == 0 || !would_block()) c.dead = true;
+                if (n == 0 || !would_block()) cp->dead = true;
                 continue;
             }
             const std::string_view seen(line, static_cast<std::size_t>(n));
             const auto end = seen.find("\r\n");
             const auto from = end == seen.npos ? std::nullopt : proxy_source(seen.substr(0, end));
             if (!from) {
-                if (end != seen.npos || seen.size() + 1 >= sizeof line || seen.substr(0, 6) != std::string_view("PROXY ").substr(0, seen.size())) c.dead = true;
+                if (end != seen.npos || seen.size() + 1 >= sizeof line || seen.substr(0, 6) != std::string_view("PROXY ").substr(0, seen.size())) cp->dead = true;
                 continue;
             }
-            if (::recv(as_native(c.sock), line, static_cast<int>(end + 2), 0) != static_cast<decltype(n)>(end + 2)) {
-                c.dead = true;
+            if (::recv(as_native(cp->sock), line, static_cast<int>(end + 2), 0) != static_cast<decltype(n)>(end + 2)) {
+                cp->dead = true;
                 continue;
             }
-            c.unnamed = false;
+            cp->unnamed = false;
             if (events.connected) events.connected(id, *from);
-            continue;  // what follows the line waits for the next poll
+            it = conns_.find(id);
+            if (it == conns_.end()) continue;
+            cp = it->second.get();
+            if (cp->dead || (cp->guard && !ready_now(cp->sock, false))) continue;
         }
-        if (!c.dead && readable.count(id) && events.raw) {
+        if (!cp->dead && readable.count(id) && events.raw) {
             std::vector<std::uint8_t> bytes;
-            if (!drain(c.sock, c.reader, &bytes, c.guard)) c.dead = true;
+            if (!drain(cp->sock, cp->reader, &bytes, cp->guard)) cp->dead = true;
             if (!bytes.empty()) events.raw(id, bytes);
             continue;
         }
-        if (!c.dead && readable.count(id)) {
-            if (!drain(c.sock, c.reader, nullptr, c.guard)) c.dead = true;
-            while (auto f = c.reader.next()) {
+        if (!cp->dead && (readable.count(id) || cp->reader.buffered() > 0)) {
+            if (readable.count(id) && !drain(cp->sock, cp->reader, nullptr, cp->guard)) cp->dead = true;
+            while (auto f = cp->reader.next()) {
                 if (events.frame) events.frame(id, *f);
                 if (conns_.find(id) == conns_.end()) break;
             }
-            if (c.reader.bad()) c.dead = true;
+            if (conns_.find(id) != conns_.end() && cp->reader.bad()) cp->dead = true;
         }
     }
     for (std::uint32_t id : ids) {

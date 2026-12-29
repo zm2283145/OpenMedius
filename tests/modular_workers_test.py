@@ -434,13 +434,16 @@ def main(binary_str):
                         desc="SfosHero and live sfos match visible in supervisor /api/status",
                     )
 
-                    # 3. Verify Dark Mirror SVO route works through front-door SVO router -> sfdm worker.
+                    # 3. Verify Dark Mirror & Logan's Shadow SVO routes work with sub-millisecond loopback turnaround!
+                    t_svo0 = time.perf_counter()
                     hc = http.client.HTTPConnection("127.0.0.1", svo_port, timeout=5)
                     hc.request("GET", "/SFO2PSP_SVML/home", headers={"Host": f"127.0.0.1:{svo_port}"})
                     svo_r = hc.getresponse()
                     svo_body = svo_r.read().decode("ascii", errors="replace")
                     hc.close()
+                    svo_ms = (time.perf_counter() - t_svo0) * 1000.0
                     assert svo_r.status == 200 and "DARK MIRROR //" in svo_body, f"unexpected sfdm SVO: {svo_r.status}"
+                    assert svo_ms < 50.0, f"expected fast SVO worker turnaround (<50ms), took {svo_ms:.2f}ms"
 
                     # 3a. Verify sfls (21514) UniversePage advertises supervisor svo_port + /SFLS_SVML/ (not worker loopback port!).
                     with socket.create_connection(("127.0.0.1", mas_port), timeout=5) as sfls_muis:

@@ -3556,9 +3556,10 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                 (sup_sfco_mls_router && sup_sfco_mls_router->has_active_sessions()) ||
                 (sup_uya_dme_router && sup_uya_dme_router->has_active_sessions());
             const int poll_ms =
-                (passwords.outstanding() || server.p2p_relay().active_world_count() > 0 || fast_psp)
+                (passwords.outstanding() || server.p2p_relay().active_world_count() > 0 || fast_psp ||
+                 is_supervisor || worker_is_psp || sfco_svo.has_value())
                     ? 1
-                    : ((any_rt_open || is_worker || is_supervisor) ? 5 : 50);
+                    : ((any_rt_open || is_worker) ? 5 : 50);
             if (worker_ctrl) worker_ctrl->poll();
             if (sup_port_router) sup_port_router->poll(poll_ms);
             else tcp.poll(poll_ms, events, relay ? &udp : nullptr);

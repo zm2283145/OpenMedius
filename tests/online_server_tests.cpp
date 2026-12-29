@@ -4043,6 +4043,30 @@ void test_port_behind_tls() {
     good.disconnect();
     run();
     require(gone == 1, "the named connection's end is reported");
+
+    // Verify a single write containing PROXY TCP4 + HTTP payload fires both connected and raw in a SINGLE poll(0) pass:
+    {
+        TcpServer raw_tcp;
+        raw_tcp.expect_proxy_line(true);
+        require(raw_tcp.listen(0x7f000001u, 0, &error), "raw_tcp listen: " + error);
+        std::vector<std::uint32_t> raw_from;
+        std::string raw_payload;
+        TcpServer::Events raw_ev;
+        raw_ev.connected = [&](std::uint32_t, std::uint32_t ip) { raw_from.push_back(ip); };
+        raw_ev.raw = [&](std::uint32_t, std::span<const std::uint8_t> b) {
+            raw_payload.append(reinterpret_cast<const char*>(b.data()), b.size());
+        };
+        TcpClient one_shot;
+        require(one_shot.connect(0x7f000001u, raw_tcp.port(), 2000, &error), "one_shot connect: " + error);
+        const std::string combined = "PROXY TCP4 90.188.238.237 127.0.0.1 40000 10070\r\nGET /test HTTP/1.0\r\n\r\n";
+        one_shot.send(bytes(combined));
+        // Wait briefly for kernel loopback delivery, then invoke poll(0) ONCE:
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        raw_tcp.poll(0, raw_ev);
+        require(raw_from == std::vector<std::uint32_t>{0x5ABCEEEDu} &&
+                    raw_payload == "GET /test HTTP/1.0\r\n\r\n",
+                "Single TcpServer::poll(0) delivers both PROXY connected IP and post-PROXY raw HTTP payload");
+    }
 }
 
 // Without port_behind_tls (the default) the port listener is what it was: it reports a connection at once, with the
@@ -9936,6 +9960,7 @@ void test_dark_mirror_online() {
 
     // Reconfigure srv with live DME port via a fresh server instance sharing store:
     cfg.sfco_dme_port = dme.tcp_port();
+    std::vector<std::string> srv2_logs;
     OmegaServer srv2(
         store, cfg,
         [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
@@ -9943,7 +9968,7 @@ void test_dark_mirror_online() {
             fr.feed(bytes);
             while (auto f = fr.next()) inbox[c].push_back(std::move(*f));
         },
-        [](std::uint32_t) {}, nullptr, [&] { return now; });
+        [](std::uint32_t) {}, [&](const std::string& l) { srv2_logs.push_back(l); }, [&] { return now; });
     srv2.set_psp_stats_file(psp_base);
     dme.set_on_player_disconnected([&](std::uint32_t wid, const std::string& sk, bool left) {
         srv2.on_psp_dme_disconnect(wid, sk, left);
@@ -10230,8 +10255,11 @@ void test_dark_mirror_online() {
 
         inbox[713].clear();
         auto gl41 = original_request(msize::GameList, "gl41", sk2);
-        put_i32(gl41, 0x28, 1);
-        put_i32(gl41, 0x2c, 20);
+        put_i32(gl41, 0x28, 20214);  // +0x28: ApplicationID (20214 in Dark Mirror!)
+        gl41[0x2c] = 1;              // +0x2c: u16 LE PageStart = 1
+        gl41[0x2d] = 0;
+        gl41[0x2e] = 50;             // +0x2e: u16 LE PageSize = 50
+        gl41[0x2f] = 0;
         send_mls2(mid::GameList, gl41);
         require(inbox[713].size() == 2 &&
                     inbox[713][0].type == mid::GameListResponse &&
@@ -10245,14 +10273,15 @@ void test_dark_mirror_online() {
                     get_i32(inbox[713][1].body, 0x18) == 0 &&
                     get_i32(inbox[713][1].body, 0x68) == 0 &&
                     inbox[713][1].body[0x6c] == 1,
-                "SFDM GameList (1:41 -> 1:42) emits EndOfList=0 game row + trailing PlayerCount=0 EndOfList=1 sentinel");
+                "SFDM GameList (1:41 -> 1:42, AppID=20214 @+0x28, u16 PageStart=1 @+0x2c) emits EndOfList=0 game row + trailing sentinel");
 
         inbox[713].clear();
-        put_i32(gl41, 0x28, 2);
+        gl41[0x2c] = 2;              // +0x2c: u16 LE PageStart = 2
+        gl41[0x2d] = 0;
         send_mls2(mid::GameList, gl41);
         require(inbox[713].size() == 1 && inbox[713][0].type == mid::GameListResponse &&
                     get_i32(inbox[713][0].body, 0x18) == 1 && inbox[713][0].body[0x6c] == 1,
-                "SFDM GameList page 2 (Start=2) returns MediusNoResult (1)");
+                "SFDM GameList page 2 (u16 PageStart=2 @+0x2c) returns MediusNoResult (1)");
 
         auto gi = original_request(msize::GameInfo, "gi", sk2);
         put_i32(gi, 0x28, static_cast<std::int32_t>(dm_world));
@@ -10445,6 +10474,79 @@ void test_dark_mirror_online() {
         require(sender_pid == dm_pid1 && rtcrypto::rt_hash(dec_app, rtcrypto::kCtxClientSession) == uh &&
                     dec_app == game_pkt,
                 "SFDM Aux UDP relayed 0x83 packet decrypts cleanly with plain sender_pid header");
+    }
+    // Pump DME after dme_c1/dme_c2 scope exit so DME disconnect closes dm_world before EndGameReport arrives:
+    {
+        const auto close_dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (srv2.games().contains(dm_world) && std::chrono::steady_clock::now() < close_dl) {
+            dme.poll(1);
+        }
+        require(!srv2.games().contains(dm_world), "SFDM DME disconnect closes dm_world");
+
+        // Send post-DME-disconnect EndGameReport (1:0x02, 0x7cB) with zeroed SessionKey (as sfdm.elf does at match end):
+        std::vector<std::uint8_t> egr(0x7c, 0);
+        put_i32(egr, 0x14, static_cast<std::int32_t>(dm_world));
+        srv2_logs.clear();
+        send_mls1(mid::EndGameReport, egr);
+        require(std::none_of(srv2_logs.begin(), srv2_logs.end(),
+                             [](const std::string& l) { return l.find("unhandled Medius request") != std::string::npos; }),
+                "Post-DME-disconnect SFDM EndGameReport (zero SessionKey) is consumed cleanly without unhandled log");
+
+        // Verify Dark Mirror buddy invite + zero-SessionKey Medius 260 (4:0x07 AddToBuddyListFwdConfirmationResponse):
+        inbox[711].clear();
+        inbox[713].clear();
+        auto binv = original_request(0x30, "binv", sk1);
+        put_i32(binv, 0x28, static_cast<std::int32_t>(uid2));
+        put_i32(binv, 0x2c, 1);
+        send_mls1(mid::AddToBuddyListConfirmation, binv);
+        require(!inbox[711].empty() && inbox[711].back().type == mid::AddToBuddyListConfirmationResponse &&
+                    get_i32(inbox[711].back().body, 0x18) == 0 &&
+                    !inbox[713].empty() && inbox[713].back().type == mid::AddToBuddyListFwdConfirmation &&
+                    static_cast<std::uint32_t>(get_i32(inbox[713].back().body, 0x18)) == uid1,
+                "GabeLogan buddy invite forwards AddToBuddyListFwdConfirmation (259) to LianXing");
+
+        inbox[713].clear();
+        std::vector<std::uint8_t> gbi(msize::GetBuddyInvitations, 0);
+        put_str(gbi, 0x00, 21, "gbi1");
+        send_mls2(mid::GetBuddyInvitations, gbi);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::GetBuddyInvitationsResponse &&
+                    get_i32(inbox[713][0].body, 0x18) == 0 &&
+                    static_cast<std::uint32_t>(get_i32(inbox[713][0].body, 0x1c)) == uid1,
+                "GetBuddyInvitations (261 -> 262) lists pending invitation before acceptance");
+
+        // sfdm.elf swBuddyList::sendPermissionResponse (0x49d33c): 0x38B with StatusCode=2 @+0x18, SessionKey="" @+0x1c,
+        // OriginatorAccountID @+0x30, AddType=1 @+0x34:
+        std::vector<std::uint8_t> bacc(0x38, 0);
+        put_str(bacc, 0x00, 21, "bacc");
+        put_i32(bacc, 0x18, 2);
+        put_i32(bacc, 0x30, static_cast<std::int32_t>(uid1));
+        put_i32(bacc, 0x34, 1);
+        srv2_logs.clear();
+        send_mls2(mid::AddToBuddyListFwdConfirmationResponse, bacc);
+        send_mls2(mid::AddToBuddyListFwdConfirmationResponse, bacc);  // duplicate packet must also be consumed cleanly
+        require(std::none_of(srv2_logs.begin(), srv2_logs.end(),
+                             [](const std::string& l) { return l.find("unhandled Medius request") != std::string::npos; }),
+                "SFDM zero-SessionKey AddToBuddyListFwdConfirmationResponse (260) + duplicate log no unhandled errors");
+
+        inbox[713].clear();
+        send_mls2(mid::GetBuddyInvitations, gbi);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::GetBuddyInvitationsResponse &&
+                    get_i32(inbox[713][0].body, 0x18) == 1 && inbox[713][0].body[0x44] == 1,
+                "GetBuddyInvitations returns MediusNoResult (1) after zero-SessionKey acceptance so popup stops");
+
+        inbox[711].clear();
+        inbox[713].clear();
+        send_mls1(mid::GetBuddyList, original_request(0x26, "gbl1", sk1));
+        send_mls2(mid::GetBuddyListExtraInfo, std::vector<std::uint8_t>(msize::GetBuddyListExtraInfo, 0));
+        require(inbox[711].size() == 1 && inbox[711][0].type == mid::GetBuddyListResponse &&
+                    get_i32(inbox[711][0].body, 0x18) == 0 &&
+                    static_cast<std::uint32_t>(get_i32(inbox[711][0].body, 0x1c)) == uid2 &&
+                    get_str(inbox[711][0].body, 0x20, 32) == "LianXing" &&
+                    inbox[713].size() == 1 && inbox[713][0].type == mid::GetBuddyListExtraInfoResponse &&
+                    get_i32(inbox[713][0].body, 0x18) == 0 &&
+                    static_cast<std::uint32_t>(get_i32(inbox[713][0].body, 0x1c)) == uid1 &&
+                    get_str(inbox[713][0].body, 0x20, 32) == "GabeLogan",
+                "Both GabeLogan and LianXing see each other in GetBuddyList and GetBuddyListExtraInfo");
     }
 
     // 4. Dark Mirror SVO (/SFO2PSP_SVML/*) + dedicated secondary HTTP port listener + 7-bit ASCII Community/Leaderboards:

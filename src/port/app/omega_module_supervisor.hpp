@@ -1200,6 +1200,18 @@ public:
                 }
                 s.raw_req.clear();
                 s.dispatched = true;
+                std::vector<std::uint8_t> rx;
+                for (int step = 0; step < 20; ++step) {
+                    rx.clear();
+                    const bool alive = s.backend.poll(rx);
+                    if (!rx.empty()) srv.send(id, rx);
+                    if (!alive) {
+                        map.erase(it);
+                        return srv.close(id);
+                    }
+                    if (!rx.empty()) continue;
+                    std::this_thread::sleep_for(std::chrono::microseconds(150));
+                }
             };
             ev.disconnected = [&map](std::uint32_t id) { map.erase(id); };
             return ev;
@@ -1252,6 +1264,21 @@ public:
                         }
                         s.plain_req.clear();
                         s.dispatched = true;
+                        std::vector<std::uint8_t> rx;
+                        for (int step = 0; step < 20; ++step) {
+                            rx.clear();
+                            const bool alive = s.backend.poll(rx);
+                            if (!rx.empty()) s.resp_buf.insert(s.resp_buf.end(), rx.begin(), rx.end());
+                            if (!alive) {
+                                if (!s.resp_buf.empty()) {
+                                    https_tcp_.send(id, s.ssl.send_app_and_close(s.resp_buf));
+                                }
+                                https_sessions_.erase(it);
+                                return https_tcp_.close(id);
+                            }
+                            if (!rx.empty()) continue;
+                            std::this_thread::sleep_for(std::chrono::microseconds(150));
+                        }
                     }
                 }
                 if (out.closed && !s.dispatched) {

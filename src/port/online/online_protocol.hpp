@@ -554,6 +554,7 @@ public:
     void feed(std::span<const std::uint8_t> bytes);
     std::optional<Frame> next();
     bool bad() const { return bad_; }
+    std::size_t buffered() const { return buffer_.size(); }
 
 private:
     std::vector<std::uint8_t> buffer_;
