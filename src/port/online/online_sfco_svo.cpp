@@ -2236,6 +2236,11 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
                                                : "Combat Ops SVO";
 
     if (route.rfind("/SFO2PSP_SVML", 0) == 0) {
+        if (route.size() > 18 && route.ends_with(".jsp")) {
+            route.resize(route.size() - 4);
+        } else if (route.size() > 19 && route.ends_with(".svml")) {
+            route.resize(route.size() - 5);
+        }
         const std::uint16_t dm_port = effective_sfdm_port(req, local_port);
         if (route == "/SFO2PSP_SVML/" || route == "/SFO2PSP_SVML") {
             if (req.method != "GET" || !req.body.empty()) return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
@@ -2243,9 +2248,9 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
             return SfcoHttpReply::text(200, "text/svml", build_sfdm_start_svml(host, dm_port));
         }
         if (route == "/SFO2PSP_SVML/home" || route == "/SFO2PSP_SVML/home/maps" ||
-            route == "/SFO2PSP_SVML/home/missions") {
-            if (req.method != "GET" || !req.body.empty()) return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
-            const bool arenas_tab = (route != "/SFO2PSP_SVML/home");
+            route == "/SFO2PSP_SVML/home/missions" || route == "/SFO2PSP_SVML/NONE") {
+            if (req.method != "GET" && req.method != "POST") return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
+            const bool arenas_tab = (route == "/SFO2PSP_SVML/home/maps" || route == "/SFO2PSP_SVML/home/missions");
             log("Dark Mirror SVO: community portal served (" + route + ")");
             return SfcoHttpReply::text(200, "text/svml", build_sfdm_home_svml(host, dm_port, arenas_tab));
         }
@@ -2289,13 +2294,17 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
                 if (data_guard_) data_guard_(auth_fn);
                 else auth_fn();
             }
+            // Verified in sfdm.elf LoginTagModule.cpp (0x004c9df4..0x004ca168):
+            // An `action` attribute on <Login> invokes the login-form submission path (0x004c9e44)!
+            // Login results MUST omit `action` so 0x004ca088 parses <Login><status><message>ACCT_LOGIN_*</message></status></Login>.
             if (st != status::Success || account_id == 0) {
                 log("Dark Mirror SVO: login denied for '" + user_name + "'");
                 return SfcoHttpReply::text(
                     200, "text/svml",
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                    "<SVML><Login name=\"login\" status=\"ACCT_LOGIN_FAILED\" accountID=\"0\" userName=\"\" "
-                    "action=\"NONE\" message=\"Invalid credentials\"/></SVML>");
+                    "<SVML><Login name=\"login\" accountID=\"0\" userName=\"\">"
+                    "<status><id>20601</id><message>ACCT_LOGIN_FAILED</message></status>"
+                    "</Login></SVML>");
             }
             const std::string token = to_hex(random_bytes(16));
             if (web_sessions_.size() >= 1024) {
@@ -2308,12 +2317,13 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
             return SfcoHttpReply::text(
                 200, "text/svml",
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                "<SVML><Login name=\"login\" status=\"ACCT_LOGIN_SUCCESS\" accountID=\"" +
+                "<SVML><Login name=\"login\" accountID=\"" +
                     std::to_string(account_id) + "\" userName=\"" + xml_escape(account_name) + "\" IPAddress=\"" +
-                    ipv4_text(peer_ip) + "\" action=\"NONE\" message=\"OK\"/></SVML>",
+                    ipv4_text(peer_ip) + "\"><status><id>20600</id><message>ACCT_LOGIN_SUCCESS</message></status>"
+                    "<accountID>" + std::to_string(account_id) + "</accountID></Login></SVML>",
                 "sfco_sid=" + token + "; path=/");
         }
-        if (route == "/SFO2PSP_SVML/createGame") {
+        if (route == "/SFO2PSP_SVML/createGame" || route == "/SFO2PSP_SVML/createGameSubmit") {
             if (req.method != "GET" && req.method != "POST") return SfcoHttpReply::text(405, "text/svml", "<SVML/>");
             const auto q = split_simple_params(req.query, true);
             const std::string_view body_view(reinterpret_cast<const char*>(req.body.data()), req.body.size());
@@ -2326,6 +2336,24 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
                 if (const auto it = q.find(k); it != q.end() && !it->second.empty()) return it->second;
                 return std::string(def);
             };
+            // Verified in sfdm.elf SVBrowser::createGame (0x004be230..0x004be4c0) & CreateGameTagModule (0x004c7f60..0x004c8450):
+            // Step 1 (GET /SFO2PSP_SVML/createGame with no params): returns <Create_Game action="..."> param list template (no <status>).
+            // Step 2 (GET /SFO2PSP_SVML/createGameSubmit?... or createGame with params): returns <Create_Game> with nested
+            // <status><message>GAME_CREATE_SUCCESS</message></status>, <gameID>, and <GamePlayer><status>...<id>...</GamePlayer> (no `action`).
+            const bool has_game_params = !pick_str("scertGameID").empty() || !pick_str("hostPlayerList").empty() ||
+                                         !pick_str("remotePlayerList").empty() || !pick_str("gameName").empty();
+            if (route == "/SFO2PSP_SVML/createGame" && !has_game_params) {
+                const std::string submit_url = "http://" + host + ":" + std::to_string(dm_port) +
+                                               "/SFO2PSP_SVML/createGameSubmit";
+                log("Dark Mirror SVO: createGame form template served");
+                return SfcoHttpReply::text(
+                    200, "text/svml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    "<SVML><Create_Game name=\"createGame\" action=\"" + submit_url + "\">"
+                    "<param name=\"scertGameID\"/><param name=\"gameName\"/><param name=\"gameMode\"/>"
+                    "<param name=\"hostPlayerList\"/><param name=\"remotePlayerList\"/>"
+                    "</Create_Game></SVML>");
+            }
             std::int32_t game_id_num = 1;
             const std::string raw_gid = pick_str("scertGameID", "1");
             (void)std::from_chars(raw_gid.data(), raw_gid.data() + raw_gid.size(), game_id_num);
@@ -2355,10 +2383,12 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
 
             std::ostringstream out;
             out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                << "<SVML><Create_Game name=\"createGame\" status=\"GAME_CREATE_SUCCESS\" gameID=\""
-                << game_id_num << "\" action=\"NONE\" message=\"OK\">";
+                << "<SVML><Create_Game name=\"createGame\">"
+                << "<status><message>GAME_CREATE_SUCCESS</message></status>"
+                << "<gameID>" << game_id_num << "</gameID>";
             for (const std::uint32_t pid : player_ids) {
-                out << "<GamePlayer status=\"GAME_CREATE_SUCCESS\" id=\"" << pid << "\"/>";
+                out << "<GamePlayer><status><message>GAME_CREATE_SUCCESS</message></status><id>" << pid
+                    << "</id></GamePlayer>";
             }
             out << "</Create_Game></SVML>";
             log("Dark Mirror SVO: createGame scertGameID=" + std::to_string(game_id_num) + " players=" +

@@ -10399,31 +10399,50 @@ void test_dark_mirror_online() {
         };
 
         const auto wrong_ls = dm_post("/SFO2PSP_SVML/login", "", "userName=GabeLogan&passWord=pw-sfls");
-        require(std::string(wrong_ls.body.begin(), wrong_ls.body.end()).find("status=\"ACCT_LOGIN_FAILED\"") !=
-                    std::string::npos,
-                "Dark Mirror SVO login rejects Logan's Shadow password for same username");
+        const std::string wrong_ls_svml(wrong_ls.body.begin(), wrong_ls.body.end());
+        require(wrong_ls_svml.find("action=") == std::string::npos &&
+                    wrong_ls_svml.find("<status><id>20601</id><message>ACCT_LOGIN_FAILED</message></status>") !=
+                        std::string::npos,
+                "Dark Mirror SVO login rejects Logan's Shadow password with action-free <status><message>ACCT_LOGIN_FAILED</message></status>");
 
-        const auto ok_login = dm_post("/SFO2PSP_SVML/login", "", "userName=GabeLogan&passWord=pw-sfdm");
+        const auto ok_login = dm_post("/SFO2PSP_SVML/login.jsp", "", "userName=GabeLogan&passWord=pw-sfdm");
         const std::string ok_login_svml(ok_login.body.begin(), ok_login.body.end());
         require(ok_login.status == 200 && ok_login.content_type == "text/svml" && !ok_login.set_cookie.empty() &&
-                    ok_login_svml.find("<Login name=\"login\" status=\"ACCT_LOGIN_SUCCESS\" accountID=\"" +
-                                       std::to_string(uid1) + "\" userName=\"GabeLogan\"") != std::string::npos,
-                "Dark Mirror SVO login returns Svo3 <Login status=ACCT_LOGIN_SUCCESS> and session cookie");
+                    ok_login_svml.find("action=") == std::string::npos &&
+                    ok_login_svml.find("<Login name=\"login\" accountID=\"" + std::to_string(uid1) +
+                                       "\" userName=\"GabeLogan\"") != std::string::npos &&
+                    ok_login_svml.find("<status><id>20600</id><message>ACCT_LOGIN_SUCCESS</message></status>") !=
+                        std::string::npos,
+                "Dark Mirror SVO login returns Svo3 action-free <Login><status><message>ACCT_LOGIN_SUCCESS</message></status></Login>");
         const std::string dm_cookie = ok_login.set_cookie.substr(0, ok_login.set_cookie.find(';'));
 
-        const auto cg_svo = dm_get("/SFO2PSP_SVML/createGame",
+        // Two-step Svo3 CreateGameTagModule flow (sfdm.elf 0x004be230 + 0x004c7f60):
+        const auto cg_tpl = dm_get("/SFO2PSP_SVML/createGame", "", dm_cookie);
+        const std::string cg_tpl_svml(cg_tpl.body.begin(), cg_tpl.body.end());
+        require(cg_tpl.status == 200 &&
+                    cg_tpl_svml.find("<status>") == std::string::npos &&
+                    cg_tpl_svml.find("action=\"" + expected_base + "createGameSubmit\"") != std::string::npos &&
+                    cg_tpl_svml.find("<param name=\"scertGameID\"/>") != std::string::npos &&
+                    cg_tpl_svml.find("<param name=\"hostPlayerList\"/>") != std::string::npos,
+                "Dark Mirror SVO createGame step 1 serves <Create_Game action=.../createGameSubmit> parameter template");
+
+        const auto cg_svo = dm_get("/SFO2PSP_SVML/createGameSubmit",
                                    "scertGameID=" + std::to_string(dm_world) + "&hostPlayerList=" +
                                        std::to_string(uid1) + "&remotePlayerList=" + std::to_string(uid2),
                                    dm_cookie);
         const std::string cg_svml(cg_svo.body.begin(), cg_svo.body.end());
         require(cg_svo.status == 200 &&
-                    cg_svml.find("<Create_Game name=\"createGame\" status=\"GAME_CREATE_SUCCESS\" gameID=\"" +
-                                 std::to_string(dm_world) + "\"") != std::string::npos &&
-                    cg_svml.find("<GamePlayer status=\"GAME_CREATE_SUCCESS\" id=\"" + std::to_string(uid1) + "\"/>") !=
-                        std::string::npos &&
-                    cg_svml.find("<GamePlayer status=\"GAME_CREATE_SUCCESS\" id=\"" + std::to_string(uid2) + "\"/>") !=
-                        std::string::npos,
-                "Dark Mirror SVO createGame returns Svo3 <Create_Game> + <GamePlayer> entries");
+                    cg_svml.find("action=") == std::string::npos &&
+                    cg_svml.find("<status><message>GAME_CREATE_SUCCESS</message></status>") != std::string::npos &&
+                    cg_svml.find("<gameID>" + std::to_string(dm_world) + "</gameID>") != std::string::npos &&
+                    cg_svml.find("<GamePlayer><status><message>GAME_CREATE_SUCCESS</message></status><id>" +
+                                 std::to_string(uid1) + "</id></GamePlayer>") != std::string::npos &&
+                    cg_svml.find("<GamePlayer><status><message>GAME_CREATE_SUCCESS</message></status><id>" +
+                                 std::to_string(uid2) + "</id></GamePlayer>") != std::string::npos,
+                "Dark Mirror SVO createGame step 2 returns action-free <Create_Game><status><message>GAME_CREATE_SUCCESS</message></status>");
+
+        require(dm_get("/SFO2PSP_SVML/NONE", "", dm_cookie).status == 200,
+                "Dark Mirror SVO /SFO2PSP_SVML/NONE fallback returns 200 OK instead of 404");
 
         const auto fg_svo = dm_post(
             "/SFO2PSP_SVML/finishGame", "",
@@ -10454,6 +10473,63 @@ void test_dark_mirror_online() {
                         "Dark Mirror Top Cells SVML renders IPCA Strike 1-0 record");
             }
         }
+    }
+
+    // 5. Regression test for live 01:54:39..01:54:56 UTC bug:
+    //    With policy_version == 5, MAS login -> MAS disconnect -> MLS resume (via resumable_) ->
+    //    Medius 21 AccountLogout -> Medius 7 AccountLogin on the SAME MLS connection must succeed (status 0, not -989!),
+    //    and a subsequent MLS reconnect using that SessionKey must also resume cleanly.
+    {
+        cfg.policy_version = 5;
+        cfg.usage_policy = "Dark Mirror EULA v5";
+        OmegaServer srv_pol(
+            store, cfg,
+            [&](std::uint32_t c, std::vector<std::uint8_t> bytes) {
+                FrameReader fr;
+                fr.feed(bytes);
+                while (auto f = fr.next()) inbox[c].push_back(std::move(*f));
+            },
+            [](std::uint32_t) {}, nullptr, [&] { return now; });
+
+        srv_pol.on_connect(750, 0x6279e897u, ClientKind::Original);
+        srv_pol.set_conn_sfco_rsa_public_key(750, key_sfdm.n);
+        require(srv_pol.accept_original_client(750, 20214, "RT 1.11, software id 20214"), "accept SFDM MAS pol=5");
+        auto sb = original_request(msize::MediusSessionBegin, "sb5", "");
+        put_i32(sb, 0x18, 1);
+        srv_pol.on_frame(750, Frame{mid::MediusSessionBegin, sb});
+        const std::string sk5 = get_str(inbox[750].back().body, 0x1c, 17);
+        srv_pol.on_frame(750, Frame{mid::GetPolicy, request::policy(sk5, false)});
+        srv_pol.on_frame(750, Frame{mid::AccountLogin, request::login(sk5, "GabeLogan", "pw-sfdm")});
+        require(inbox[750].back().type == mid::AccountLoginResponse &&
+                    get_i32(inbox[750].back().body, 0x18) == status::Success,
+                "Initial MAS login with policy_version=5 succeeds");
+        srv_pol.on_disconnect(750);  // MAS disconnects -> saved into resumable_
+
+        srv_pol.on_connect(751, 0x6279e897u, ClientKind::Original);
+        srv_pol.set_conn_sfco_rsa_public_key(751, key_sfdm.n);
+        require(srv_pol.accept_original_client(751, 20214, "RT 1.11, software id 20214", sk5),
+                "MLS connection 751 resumes GabeLogan from resumable_");
+
+        // Explicit AccountLogout (Medius 21 -> 22) on MLS 751:
+        auto lo = original_request(msize::AccountLogout, "lo5", sk5);
+        srv_pol.on_frame(751, Frame{mid::AccountLogout, lo});
+        require(inbox[751].back().type == mid::AccountLogoutResponse &&
+                    get_i32(inbox[751].back().body, 0x18) == status::Success,
+                "AccountLogout (Medius 21) succeeds on MLS 751");
+
+        // Re-login (Medius 7 -> 8) on the SAME MLS 751 without re-fetching GetPolicy:
+        srv_pol.on_frame(751, Frame{mid::AccountLogin, request::login(sk5, "GabeLogan", "pw-sfdm")});
+        require(inbox[751].back().type == mid::AccountLoginResponse &&
+                    get_i32(inbox[751].back().body, 0x18) == status::Success,
+                "Re-login (Medius 7) on same MLS connection after AccountLogout succeeds without -989");
+        srv_pol.on_disconnect(751);
+
+        // And a fresh MLS reconnect carrying sk5 also resumes cleanly:
+        srv_pol.on_connect(752, 0x6279e897u, ClientKind::Original);
+        srv_pol.set_conn_sfco_rsa_public_key(752, key_sfdm.n);
+        require(srv_pol.accept_original_client(752, 20214, "RT 1.11, software id 20214", sk5),
+                "Second MLS reconnect carrying reused SessionKey resumes cleanly");
+        srv_pol.on_disconnect(752);
     }
 
     std::filesystem::remove(acct_path);

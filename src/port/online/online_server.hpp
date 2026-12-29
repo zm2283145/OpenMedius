@@ -1178,6 +1178,7 @@ private:
         std::int32_t app_id = 0;
         ClientKind kind = ClientKind::Original;
         std::uint32_t peer_ip = 0;
+        std::uint32_t policy_seen = 0;
     };
     std::map<std::string, Resumable> resumable_;
     struct HandoffLogin {

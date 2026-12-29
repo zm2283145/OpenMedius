@@ -1768,7 +1768,7 @@ void OmegaServer::on_disconnect(std::uint32_t conn) {
         std::erase_if(resumable_, [&](const auto& kv) { return kv.second.until <= now; });
         resumable_[it->second.session_key] = {it->second.account_id, now + 120, it->second.banned_login,
                                               it->second.ban_until, it->second.ban_reason, it->second.app_id,
-                                              it->second.kind, it->second.peer_ip};
+                                              it->second.kind, it->second.peer_ip, it->second.policy_seen};
     }
     if (!it->second.mgcl_key.empty()) {
         // 134on4 batch 3: the host's MGCL connection is the game's server side; without it the game cannot be joined.
@@ -4532,6 +4532,7 @@ bool OmegaServer::resume_original(Conn& c, std::span<const std::uint8_t> body, s
     c.session_key = key;
     c.medius_session = true;
     c.in_channel = true;
+    c.policy_seen = res.policy_seen ? res.policy_seen : a->accepted_policy;
     if (!c.app_id && res.app_id) c.app_id = res.app_id;
     if (games::is_sfco(c.app_id)) c.game_id = "sfco";
     else if (games::is_sfls(c.app_id)) c.game_id = "sfls";
@@ -6054,6 +6055,13 @@ void OmegaServer::run_password_work(Conn& c, PasswordWork work, std::function<vo
 }
 
 void OmegaServer::on_login(Conn& c, std::span<const std::uint8_t> req) {
+    if (c.session_key.empty() && req.size() >= kSessionKeyOffset + kSessionKeyLength) {
+        const std::string req_sk = get_str(req, kSessionKeyOffset, kSessionKeyLength);
+        if (!req_sk.empty()) {
+            c.session_key = req_sk;
+            c.medius_session = true;
+        }
+    }
     const std::string name = get_str(req, 0x26, 32);      // 0x00445420: AccountName from lobby+0x243d
     const std::string password = get_str(req, 0x46, 32);  // Password from lobby+0x245d
     auto r = response(req, msize::AccountLoginResponse);
@@ -6117,6 +6125,10 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
             check = CheckResult::Ok;
             log("account auto-created on UYA PS2 login: " + name + " (id " + std::to_string(new_id) + ", game rcuya)");
         }
+    }
+    if (c.policy_seen != config_.policy_version && account &&
+        account->accepted_policy == config_.policy_version && games::is_psp_syphon_game(conn_gid)) {
+        c.policy_seen = config_.policy_version;
     }
     std::int32_t code = status::Success;
     if (check == CheckResult::NotFound) {
@@ -6243,6 +6255,11 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
             save_handoff_login(c);
         }
     }
+    if (c.session_key.empty()) {
+        c.session_key = to_hex(random_bytes(8));
+        c.medius_session = true;
+    }
+    consumed_handoffs_.erase(c.session_key);
     put_connect_info(r, 0x28, config_.public_ip, mls_port,
                      login_world, c.session_key, conn_gid == "rcuya" ? c.session_key : to_hex(random_bytes(8)));
     if (conn_gid == "rcuya") {
@@ -6281,6 +6298,11 @@ void OmegaServer::finish_login(Conn& c, const std::string& name, const std::stri
 }
 
 void OmegaServer::on_logout(Conn& c, std::span<const std::uint8_t> req) {
+    if (c.session_key.empty() && req.size() >= kSessionKeyOffset + kSessionKeyLength) {
+        const std::string req_sk = get_str(req, kSessionKeyOffset, kSessionKeyLength);
+        if (!req_sk.empty()) c.session_key = req_sk;
+    }
+    if (!c.session_key.empty()) c.medius_session = true;
     if (c.account_id) account_channel_.erase(c.account_id);  // 134on4: the account leaves its lobby channel
     log_out(c, "logout");
     auto r = response(req, msize::AccountLogoutResponse);
