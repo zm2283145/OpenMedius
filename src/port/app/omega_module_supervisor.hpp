@@ -27,6 +27,7 @@
 #include "umbrellanet/crypto.hpp"
 #include "umbrellanet/openmedius_adapter.hpp"
 #include "umbrellanet/snap_service.hpp"
+#include "umbrellanet/world_state.hpp"
 #endif
 
 #include <algorithm>
@@ -1386,14 +1387,20 @@ private:
 class OutbreakFrontRouter {
 public:
     using WorkerPortsFn = std::function<std::pair<std::uint16_t, std::uint16_t>(std::string_view mod_id)>;
+    using OnlineCountFn =
+        std::function<std::optional<std::uint32_t>(umbrellanet::GameTitle game, std::uint16_t plaza_id)>;
+    using AdminTokenFn = std::function<std::string()>;
 
     bool start(std::uint32_t bind_ip, const std::string& public_ip, std::uint16_t http_port,
                std::uint16_t https_port, std::string_view tls_cert, std::string_view tls_key,
                std::uint16_t app01_port, std::uint16_t snap_port, const ServerConfig& cfg,
-               WorkerPortsFn ports_fn, std::function<void(const std::string&)> log_fn, std::string* error) {
+               WorkerPortsFn ports_fn, std::function<void(const std::string&)> log_fn, std::string* error,
+               OnlineCountFn count_fn = {}, AdminTokenFn token_fn = {}) {
         bind_ip_ = bind_ip;
         worker_ip_ = bind_ip ? bind_ip : 0x7f000001u;
         ports_fn_ = std::move(ports_fn);
+        count_fn_ = std::move(count_fn);
+        token_fn_ = std::move(token_fn);
         log_fn_ = std::move(log_fn);
         umbrellanet::ServerOptions opts;
         opts.bind_ip = ipv4_text(bind_ip);
@@ -1401,6 +1408,70 @@ public:
         opts.f1_top_infor = cfg.outbreak_f1_motd;
         opts.f2_top_infor = cfg.outbreak_f2_motd;
         gate_opts_ = opts;
+        gate_opts_.online_count_override_callback =
+            [this](umbrellanet::GameTitle game, std::uint16_t plaza_id) -> std::optional<std::uint32_t> {
+                if (!count_fn_) return std::nullopt;
+                return count_fn_(game, plaza_id);
+            };
+        gate_opts_.app01_match_result_callback = [this](const umbrellanet::MatchClearRecord& rec) {
+            const std::string_view mod_id =
+                (rec.game == umbrellanet::GameTitle::File2) ? "reobf2" : "reobf1";
+            const auto [w_http, w_snap] =
+                ports_fn_ ? ports_fn_(mod_id) : std::pair<std::uint16_t, std::uint16_t>{0, 0};
+            (void)w_snap;
+            if (w_http == 0) return;
+            const std::string json = umbrellanet::WorldState::match_record_to_json(rec);
+            const std::string tok = token_fn_ ? token_fn_() : std::string{};
+            std::ostringstream req;
+            req << "POST /api/admin/match-result HTTP/1.0\r\n"
+                << "Host: " << ipv4_text(worker_ip_) << ":" << w_http << "\r\n"
+                << "Content-Type: application/json\r\n";
+            if (!tok.empty()) req << "X-Admin-Token: " << tok << "\r\n";
+            req << "Content-Length: " << json.size() << "\r\n"
+                << "Connection: close\r\n\r\n"
+                << json;
+            (void)tcp_exchange(worker_ip_, w_http, req.str(), 150);
+        };
+        gate_opts_.app01_file_override_callback =
+            [this](umbrellanet::GameTitle game, std::string_view raw_path) -> std::optional<std::string> {
+                std::string_view p = raw_path;
+                if (p.starts_with("lbs://lbs/")) p.remove_prefix(10u);
+                else if (p.starts_with("lbs://")) p.remove_prefix(6u);
+                while (!p.empty() && p.front() == '/') p.remove_prefix(1u);
+                if (p.starts_with("lbs/")) p.remove_prefix(4u);
+
+                if (p.find("TOP_INFOR") != std::string_view::npos) return std::nullopt;
+                if (p.find("DATABASE") == std::string_view::npos && p.find("RANK_") == std::string_view::npos) {
+                    return std::nullopt;
+                }
+                if (!(p.starts_with("01/") || p.starts_with("04/") || p.starts_with("06/"))) {
+                    return std::nullopt;
+                }
+                for (char ch : p) {
+                    const auto u = static_cast<unsigned char>(ch);
+                    if (u <= 0x20u || u >= 0x7fu) return std::nullopt;
+                }
+                const std::string_view mod_id =
+                    (game == umbrellanet::GameTitle::File2 || p.starts_with("04/") || p.starts_with("06/"))
+                        ? "reobf2"
+                        : "reobf1";
+                const auto [w_http, w_snap] =
+                    ports_fn_ ? ports_fn_(mod_id) : std::pair<std::uint16_t, std::uint16_t>{0, 0};
+                (void)w_snap;
+                if (w_http == 0) return std::nullopt;
+
+                std::ostringstream req;
+                req << "GET /lbs/" << p << " HTTP/1.0\r\n"
+                    << "Host: " << ipv4_text(worker_ip_) << ":" << w_http << "\r\n"
+                    << "Connection: close\r\n\r\n";
+                const auto raw = tcp_exchange(worker_ip_, w_http, req.str(), 200);
+                if (!raw) return std::nullopt;
+                const auto hdr_end = raw->find("\r\n\r\n");
+                if (hdr_end == std::string::npos) return std::nullopt;
+                const std::string_view status_line(raw->data(), raw->find("\r\n"));
+                if (status_line.find(" 200 ") == std::string_view::npos) return std::nullopt;
+                return raw->substr(hdr_end + 4);
+            };
         app01_ = std::make_unique<umbrellanet::App01Gate>(gate_opts_, gate_world_, log_fn_);
         if (app01_port > 0 && !app01_->start(bind_ip, app01_port, error)) {
             app01_.reset();
@@ -1684,6 +1755,15 @@ private:
         if (modified) dgram = umbrellanet::SnapService::serialize_datagram(*pkts);
     }
 
+    static bool has_snap_auth_request(std::span<const std::uint8_t> dgram) {
+        const auto pkts = umbrellanet::SnapService::parse_datagram(dgram);
+        if (!pkts) return false;
+        for (const auto& pkt : *pkts) {
+            if (pkt.cmd == 0x2Cu) return true;
+        }
+        return false;
+    }
+
     void poll_snap() {
         const auto now = Clock::now();
         for (int n = 0; n < 256; ++n) {
@@ -1705,6 +1785,8 @@ private:
                 std::string ign;
                 if (!peer->proxy_sock.open(bind_ip_, 0, &ign)) continue;
                 it = snap_peers_.emplace(key, std::move(peer)).first;
+            } else if (has_snap_auth_request(d->bytes)) {
+                it->second->module_id = classify_snap_game(d->bytes);
             }
             it->second->last_seen = now;
             const auto [ob_http, ob_snap] =
@@ -1732,6 +1814,8 @@ private:
     std::uint32_t bind_ip_ = 0;
     std::uint32_t worker_ip_ = 0x7f000001u;
     WorkerPortsFn ports_fn_;
+    OnlineCountFn count_fn_;
+    AdminTokenFn token_fn_;
     std::function<void(const std::string&)> log_fn_;
     umbrellanet::ServerOptions gate_opts_;
     umbrellanet::WorldState gate_world_;
@@ -1894,6 +1978,14 @@ public:
         return &*it->second.ready;
     }
 
+    const OmegaServer::OutbreakModuleView* outbreak_view_for(std::string_view game_id) const {
+        const auto it = workers_.find(std::string(game_id));
+        if (it == workers_.end() || it->second.stopping || !it->second.last_outbreak) return nullptr;
+        return &*it->second.last_outbreak;
+    }
+
+    std::string_view secret() const { return secret_; }
+
     void tick(OmegaServer& server) {
         const auto now_tp = std::chrono::steady_clock::now();
         bool state_changed = false;
@@ -1908,6 +2000,7 @@ public:
                     w.stopping = false;
                     w.was_alive = false;
                     w.ready.reset();
+                    w.last_outbreak.reset();
                     std::error_code ec;
                     std::filesystem::remove(WorkerReadyInfo::file_path(data_dir_, id), ec);
                     state_changed = true;
@@ -1929,6 +2022,7 @@ public:
             } else if (!alive && w.was_alive) {
                 w.was_alive = false;
                 w.ready.reset();
+                w.last_outbreak.reset();
                 state_changed = true;
                 std::error_code ec;
                 std::filesystem::remove(WorkerReadyInfo::file_path(data_dir_, id), ec);
@@ -1969,6 +2063,7 @@ public:
             info.restarts = w.restarts;
             info.binary_path = w.binary_path.empty() ? self_exe_.filename().string() : w.binary_path.string();
             if (w.stopping) {
+                w.last_outbreak.reset();
                 info.pid = w.proc.pid();
                 info.started_at = w.started_at;
                 info.state = w.pending_restart ? "restarting" : "stopping";
@@ -1984,11 +2079,13 @@ public:
                             decoded->info.restarts = w.restarts;
                             if (decoded->info.binary_path.empty()) decoded->info.binary_path = info.binary_path;
                             info = decoded->info;
+                            w.last_outbreak = decoded->outbreak;
                             snaps.emplace(id, std::move(*decoded));
                         }
                     }
                 }
             } else {
+                w.last_outbreak.reset();
                 info.state = w.manually_stopped ? "stopped" : (w.crash_backoff_until != std::chrono::steady_clock::time_point{} ? "crashed" : "stopped");
             }
             infos.emplace(id, std::move(info));
@@ -2028,6 +2125,7 @@ private:
         std::uint32_t dynamic_idx = 0;
         ChildWorkerProcess proc;
         std::optional<WorkerReadyInfo> ready;
+        std::optional<OmegaServer::OutbreakModuleView> last_outbreak;
         std::filesystem::path binary_path;
         std::uint64_t started_at = 0;
         std::uint32_t restarts = 0;
@@ -2073,6 +2171,7 @@ private:
         w.was_alive = true;
         w.started_at = clock_ ? clock_() : 0;
         w.ready.reset();
+        w.last_outbreak.reset();
         log("supervisor: spawned module '" + w.module_id + "' worker pid " + std::to_string(w.proc.pid()) +
             " (" + w.binary_path.string() + ")");
         return true;
@@ -2081,6 +2180,7 @@ private:
     void initiate_stop(WorkerEntry& w) {
         const std::uint16_t ctrl = w.ready ? w.ready->ctrl_port : 0;
         w.ready.reset();
+        w.last_outbreak.reset();
         std::error_code ec;
         std::filesystem::remove(WorkerReadyInfo::file_path(data_dir_, w.module_id), ec);
         if (!w.proc.alive()) {

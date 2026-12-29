@@ -491,6 +491,14 @@ def main(binary_str):
                             c.close()
                             return r.status
 
+                        def ob_get_body(path):
+                            c = http.client.HTTPConnection("127.0.0.1", ob_http_port, timeout=5)
+                            c.request("GET", path, headers={"Host": f"127.0.0.1:{ob_http_port}"})
+                            r = c.getresponse()
+                            b = r.read().decode("utf-8", errors="replace")
+                            c.close()
+                            return r.status, b
+
                         assert ob_get("/reweb/index.jsp") == 200, "Outbreak /reweb/index.jsp failed"
                         admin.module_op("stop", "reobf2")
                         wait_until(
@@ -505,6 +513,97 @@ def main(binary_str):
                             lambda: modules_map(admin.status())["reobf2"]["worker_state"] == "running",
                             timeout_s=10.0,
                             desc="reobf2 worker started again",
+                        )
+
+                        # Verify OutbreakFrontRouter App01Gate (:ob_app01_port) 0x6504 "obf2", 0x6301 match-result
+                        # delegation to reobf2 worker, 0x6101/0x6102 live lbs://lbs/04/DATABASE.HTM, and 0x6510 count!
+                        def minamioh_enc(txt, salt16, seq8):
+                            raw_b = txt.encode("ascii") if isinstance(txt, str) else txt
+                            key = b"MINAMIOH"
+                            csum = (sum(raw_b) + seq8 * 0x101) & 0x7FFF
+                            enc = bytes(b ^ key[i & 7] ^ ((salt16 + seq8 + i) & 0xFF) for i, b in enumerate(raw_b))
+                            return struct.pack(">HH", len(raw_b) + 2, csum) + enc
+
+                        def minamioh_dec(buf, off, salt16, seq8):
+                            lp2, _ = struct.unpack_from(">HH", buf, off)
+                            n = lp2 - 2
+                            key = b"MINAMIOH"
+                            out_b = bytes(
+                                buf[off + 4 + i] ^ key[i & 7] ^ ((salt16 + seq8 + i) & 0xFF) for i in range(n)
+                            )
+                            return out_b.decode("utf-8", errors="replace"), off + 4 + n
+
+                        def recv_exact(s, n):
+                            b = bytearray()
+                            while len(b) < n:
+                                ch = s.recv(n - len(b))
+                                assert ch, f"EOF waiting for {n} bytes on app01"
+                                b.extend(ch)
+                            return bytes(b)
+
+                        with socket.create_connection(("127.0.0.1", ob_app01_port), timeout=5) as a01:
+                            h0 = recv_exact(a01, 8)
+                            assert h0[2:5] == b"\x01\x10\x01", f"unexpected app01 hello: {h0!r}"
+                            a01.sendall(bytes([0, 0, 0x02, 0x10, 0x01, h0[5], 0, 0xFF]))
+                            hs = recv_exact(a01, 8)
+                            ps = recv_exact(a01, struct.unpack_from(">H", hs, 0)[0])
+                            gsalt = struct.unpack_from(">H", ps, 0)[0]
+                            bs = minamioh_enc("SLUS-20984", gsalt, hs[5]) + b"\x04\x00" + minamioh_enc("1.00", gsalt, hs[5])
+                            a01.sendall(struct.pack(">H", len(bs)) + bytes([0x02, 0x10, 0x02, hs[5], 0, 0xFF]) + bs)
+                            hn = recv_exact(a01, 8)
+                            recv_exact(a01, struct.unpack_from(">H", hn, 0)[0])
+
+                            # 0x6504 must advertise "obf2" with max_players=1000
+                            b6504 = b"\x00\x00\x00\x08" + minamioh_enc("UMBRELLANET", gsalt, 31)
+                            a01.sendall(struct.pack(">H", len(b6504)) + b"\x01\x65\x04\x1f\x00\xff" + b6504)
+                            h6504 = recv_exact(a01, 8)
+                            p6504 = recv_exact(a01, struct.unpack_from(">H", h6504, 0)[0])
+                            assert h6504[6] == 0 and p6504[4] == 1
+                            plaza_id_str, off64 = minamioh_dec(p6504, 5, gsalt, h6504[5])
+                            _, off64 = minamioh_dec(p6504, off64, gsalt, h6504[5])
+                            off64 += 8
+                            _, off64 = minamioh_dec(p6504, off64, gsalt, h6504[5])
+                            _, max_cap = struct.unpack_from(">HH", p6504, off64)
+                            assert plaza_id_str == "obf2" and max_cap == 1000, f"bad 0x6504: {plaza_id_str!r}, cap={max_cap}"
+
+                            # 0x6301 score upload through supervisor App01Gate -> persisted on reobf2 worker!
+                            rec_b = (
+                                b"\x01\x01\x03"
+                                + minamioh_enc("sup_f2_hero", gsalt, 40)
+                                + b"\x01\x02"
+                                + struct.pack(">II", 18000, 8888)
+                                + (minamioh_enc("", gsalt, 40) + b"\x00\x00") * 3
+                                + b"\x00" * 32
+                            )
+                            a01.sendall(struct.pack(">H", len(rec_b)) + b"\x01\x63\x01\x28\x00\xff" + rec_b)
+                            h63 = recv_exact(a01, 8)
+                            assert h63[6] == 0, f"0x6301 failed: {h63!r}"
+
+                            # 0x6101 + 0x6102 lbs://lbs/04/DATABASE.HTM must include "sup_f2_hero" from reobf2 worker!
+                            b6101 = b"\x00\x00\x00\x00" + minamioh_enc("lbs://lbs/04/DATABASE.HTM", gsalt, 41)
+                            a01.sendall(struct.pack(">H", len(b6101)) + b"\x01\x61\x01\x29\x00\xff" + b6101)
+                            h6101 = recv_exact(a01, 8)
+                            p6101 = recv_exact(a01, struct.unpack_from(">H", h6101, 0)[0])
+                            assert struct.unpack_from(">I", p6101, len(p6101) - 4)[0] > 100
+
+                            b6102 = minamioh_enc("lbs://lbs/04/DATABASE.HTM", gsalt, 42) + struct.pack(">IH", 0, 4096)
+                            a01.sendall(struct.pack(">H", len(b6102)) + b"\x01\x61\x02\x2a\x00\xff" + b6102)
+                            h6102 = recv_exact(a01, 8)
+                            p6102 = recv_exact(a01, struct.unpack_from(">H", h6102, 0)[0])
+                            _, off62 = minamioh_dec(p6102, 0, gsalt, h6102[5])
+                            db_html, _ = minamioh_dec(p6102, off62 + 4, gsalt, h6102[5])
+                            assert "sup_f2_hero" in db_html, f"supervisor app01 DATABASE.HTM missing sup_f2_hero: {db_html!r}"
+
+                            # 0x6510 live count query for "obf2"
+                            b6510 = b"\x01" + minamioh_enc("obf2", gsalt, 43) + minamioh_enc("UMBRELLANET", gsalt, 43)
+                            a01.sendall(struct.pack(">H", len(b6510)) + b"\x01\x65\x10\x2b\x00\xff" + b6510)
+                            h6510 = recv_exact(a01, 8)
+                            p6510 = recv_exact(a01, struct.unpack_from(">H", h6510, 0)[0])
+                            assert h6510[6] == 0 and p6510[0] == 1 and struct.unpack_from(">H", p6510, 1)[0] == 0
+
+                        rk_code, rk_body = ob_get_body("/reweb/rankings/f2/RANK_PTS.HTM")
+                        assert rk_code == 200 and "sup_f2_hero" in rk_body and "8888" in rk_body, (
+                            f"reobf2 /reweb/rankings/f2/RANK_PTS.HTM missing sup_f2_hero: ({rk_code}) {rk_body!r}"
                         )
 
                     # 4. Stage a per-module binary override for sfls (`bin/modules/sfls/<exe>`) and restart sfls!

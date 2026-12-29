@@ -174,7 +174,7 @@ std::string extract_discord_message_id(std::string_view json) {
     return {};
 }
 
-std::string extract_discord_cdn_url(std::string_view json) {
+[[maybe_unused]] std::string extract_discord_cdn_url(std::string_view json) {
     const std::string_view prefix = "https://cdn.discordapp.com/attachments/";
     const auto pos = json.find(prefix);
     if (pos == std::string_view::npos) return {};
@@ -183,7 +183,7 @@ std::string extract_discord_cdn_url(std::string_view json) {
     return std::string(json.substr(pos, end - pos));
 }
 
-std::vector<std::uint8_t> decode_data_uri_bytes(std::string_view uri) {
+[[maybe_unused]] std::vector<std::uint8_t> decode_data_uri_bytes(std::string_view uri) {
     const auto comma = uri.find(";base64,");
     if (uri.rfind("data:image/", 0) != 0 || comma == std::string_view::npos) return {};
     std::string_view b64 = uri.substr(comma + 8);
@@ -2446,7 +2446,33 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                         return r ? std::make_pair(r->ob_http_port, r->ob_snap_port)
                                  : std::make_pair<std::uint16_t, std::uint16_t>(0, 0);
                     },
-                    [&](const std::string& line) { log("[umbrellanet-front] " + line); }, &ob_err)) {
+                    [&](const std::string& line) { log("[umbrellanet-front] " + line); }, &ob_err,
+                    [&](umbrellanet::GameTitle game, std::uint16_t plaza_id) -> std::optional<std::uint32_t> {
+                        const std::string_view mod_id =
+                            (game == umbrellanet::GameTitle::File2) ? "reobf2" : "reobf1";
+                        const auto* ov = supervisor ? supervisor->outbreak_view_for(mod_id) : nullptr;
+                        if (!ov) return std::uint32_t{0};
+                        if (plaza_id == 0u) return static_cast<std::uint32_t>(ov->online_players);
+                        std::set<std::uint32_t> uids;
+                        for (const auto& rm : ov->rooms) {
+                            if (rm.plaza_id == plaza_id) {
+                                for (const auto& m : rm.members) {
+                                    if (!m.disconnected) uids.insert(m.user_id);
+                                }
+                            }
+                        }
+                        char pfx[8]{};
+                        std::snprintf(pfx, sizeof(pfx), "ob2p%02u", static_cast<unsigned>(plaza_id));
+                        for (const auto& p : ov->players) {
+                            if (p.channel_name.starts_with(pfx)) uids.insert(p.user_id);
+                        }
+                        return static_cast<std::uint32_t>(uids.size());
+                    },
+                    [&]() -> std::string {
+                        if (!s.cfg.umbrellanet_admin_token.empty()) return s.cfg.umbrellanet_admin_token;
+                        if (!s.cfg.admin_token.empty()) return s.cfg.admin_token;
+                        return supervisor ? std::string(supervisor->secret()) : std::string{};
+                    })) {
                 log("supervisor: Outbreak front router failed: " + ob_err);
                 sup_outbreak_router.reset();
             }
@@ -2954,9 +2980,12 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
             unet_opts.snap_use_challenge = true;
             unet_opts.auto_register_on_login = true;
             unet_opts.verbose_wire_log = server.config().umbrellanet_verbose_wire_log;
+            const char* worker_sec_env = is_worker ? std::getenv("OMEGA_WORKER_SECRET") : nullptr;
             unet_opts.admin_token = !server.config().umbrellanet_admin_token.empty()
                 ? server.config().umbrellanet_admin_token
-                : (!server.config().admin_token.empty() ? server.config().admin_token : to_hex(random_bytes(32)));
+                : (!server.config().admin_token.empty()
+                       ? server.config().admin_token
+                       : ((worker_sec_env && *worker_sec_env) ? std::string(worker_sec_env) : to_hex(random_bytes(32))));
             // EmbeddedHost::start() + poll(0) runs synchronously on this main loop thread.
             unet_opts.account_db_callback = [&](std::string_view user, std::string_view pass, bool is_reg) {
                 bool ok = false;
