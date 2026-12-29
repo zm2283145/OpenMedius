@@ -2461,10 +2461,12 @@ int run_server(int argc, char** argv, bool service, ServerMode mode = ServerMode
                                 }
                             }
                         }
-                        char pfx[8]{};
-                        std::snprintf(pfx, sizeof(pfx), "ob2p%02u", static_cast<unsigned>(plaza_id));
-                        for (const auto& p : ov->players) {
-                            if (p.channel_name.starts_with(pfx)) uids.insert(p.user_id);
+                        if (plaza_id <= 99u) {
+                            char pfx[16]{};
+                            std::snprintf(pfx, sizeof(pfx), "ob2p%02u", static_cast<unsigned>(plaza_id));
+                            for (const auto& p : ov->players) {
+                                if (p.channel_name.starts_with(pfx)) uids.insert(p.user_id);
+                            }
                         }
                         return static_cast<std::uint32_t>(uids.size());
                     },
