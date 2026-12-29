@@ -1367,11 +1367,12 @@ private:
         std::string filename;
         std::vector<std::uint8_t> data;
     };
-    std::map<std::tuple<std::string, std::uint32_t, std::string>, SfcoCloudFile> sfco_files_;
-    std::uint32_t next_sfco_file_id_ = 1;
-    bool sfco_files_loaded_ = false;
+    mutable std::map<std::tuple<std::string, std::uint32_t, std::string>, SfcoCloudFile> sfco_files_;
+    mutable std::uint32_t next_sfco_file_id_ = 1;
+    mutable bool sfco_files_loaded_ = false;
     void ensure_sfco_files_loaded();
-    void save_sfco_files() const;
+    void save_sfco_files(std::string_view writer_game_id = {}) const;
+    void sync_sfdm_stats_file(std::uint32_t account_id, std::span<const std::uint8_t> data);
 
     struct PspPlayerStatsRecord {
         std::string game_id;

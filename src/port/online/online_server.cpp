@@ -3486,6 +3486,12 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             put_u16_le(dst, 0xa8, f.global_perm);
             put_u16_le(dst, 0xaa, 0);
         };
+        auto is_corrupt_sfdm_stats_blob = [](std::string_view gid, std::string_view fname,
+                                             std::span<const std::uint8_t> data) {
+            if (gid != "sfdm" || !fname.starts_with("stats_")) return false;
+            if (data.size() < 0xa0) return true;
+            return std::all_of(data.begin(), data.end(), [](std::uint8_t b) { return b == 0; });
+        };
         auto commit_file = [&](const std::string& fname, std::uint32_t owner_id, std::uint32_t group_id,
                                std::uint16_t ow_perm, std::uint16_t gr_perm, std::uint16_t gl_perm,
                                std::vector<std::uint8_t> payload) -> const SfcoCloudFile& {
@@ -3501,7 +3507,11 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             entry.global_perm = gl_perm;
             entry.data = std::move(payload);
             entry.checksum = rtcrypto::md5(entry.data);
-            save_sfco_files();
+            save_sfco_files(c.game_id);
+            if (c.game_id == "sfdm" && fname == ("stats_" + std::to_string(owner_id)) &&
+                !is_corrupt_sfdm_stats_blob(c.game_id, fname, entry.data)) {
+                sync_sfdm_stats_file(owner_id, entry.data);
+            }
             return entry;
         };
         auto count_account_files = [&](std::uint32_t owner_id) {
@@ -3555,10 +3565,14 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         }
         if (frame.type == 0xa7) {
             if (b.size() != 0xc9 && b.size() != 0xcc) break;
+            const bool is_med211_upload = (b.size() == 0xcc);
             const auto mid_span = b.subspan(0xb4, kMessageIdLength);
             const std::string fname = get_str(b, 0, 128);
-            const std::int32_t total_sz = get_i32(b, 0x94);
-            const std::int32_t req_start = std::max<std::int32_t>(0, get_i32(b, 0xb0));
+            std::int32_t total_sz = get_i32(b, 0x94);
+            // In Medius 2.11 (sfdm.elf 0x49af30..0x49affc & 0x467588), 0xcc-byte MediusFileUploadRequest stores
+            // void* PUploadData at +0xac and u32 uiDataSize at +0xb0 (not iReqStartByteIndex, which is always 0).
+            if (is_med211_upload && total_sz == 0) total_sz = get_i32(b, 0xb0);
+            const std::int32_t req_start = is_med211_upload ? 0 : std::max<std::int32_t>(0, get_i32(b, 0xb0));
             if (!c.account_id) {
                 send_upload_req(0, 0, 0, status::RequestDenied, mid_span);
                 return;
@@ -3596,23 +3610,34 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
         if (frame.type == 0xa8) {
             if (b.size() != 0x1fc) break;
             const auto mid_span = b.subspan(0x1e4, kMessageIdLength);
+            const std::int32_t start_off = get_i32(b, 0x1d0);
+            const std::int32_t dsize = get_i32(b, 0x1d4);
+            const std::int32_t pkt_num = get_i32(b, 0x1d8);
+            const std::int32_t cli_xfer = get_i32(b, 0x1dc);
+            const std::int32_t cli_status = get_i32(b, 0x1e0);
             if (!c.account_id) {
-                send_upload_req(0, 0, 0, status::RequestDenied, mid_span);
+                if (cli_xfer == 1 && dsize > 0 && cli_status >= 0) {
+                    send_upload_req(0, 0, 0, status::RequestDenied, mid_span);
+                }
                 return;
             }
             const std::string mid_key = get_str(mid_span, 0, kMessageIdLength);
             auto it = c.sfco_uploads.find(mid_key);
             if (it == c.sfco_uploads.end() && c.sfco_uploads.size() == 1) it = c.sfco_uploads.begin();
             if (it == c.sfco_uploads.end()) {
-                send_upload_req(0, 0, 0, kFileDoesNotExist, mid_span);
+                // Medius 2.11 SDK Callback_FileUploadServerReq (sfdm.elf 0x4653fc..0x4654d4) echoes one final 0xa8
+                // (cli_xfer == 3, dsize == 0) after receiving XFER_COMPLETED (3). Never answer terminal/empty/error
+                // 0xa8 frames so an 0xa8 <-> 0xa9 loop cannot occur.
+                if (cli_xfer == 1 && start_off == 0 && dsize > 0 && cli_status >= 0) {
+                    send_upload_req(0, 0, 0, kFileDoesNotExist, mid_span);
+                }
                 return;
             }
-            const std::int32_t start_off = get_i32(b, 0x1d0);
-            const std::int32_t dsize = get_i32(b, 0x1d4);
-            const std::int32_t pkt_num = get_i32(b, 0x1d8);
-            const std::int32_t cli_xfer = get_i32(b, 0x1dc);
-            const std::int32_t cli_status = get_i32(b, 0x1e0);
-            if (cli_status < 0 || start_off < 0 || dsize < 0 || dsize > 464 ||
+            if (cli_status < 0 || cli_xfer == 0) {
+                c.sfco_uploads.erase(it);
+                return;
+            }
+            if (start_off < 0 || dsize < 0 || dsize > 464 ||
                 static_cast<std::size_t>(start_off + dsize) > kMaxFileBytes) {
                 c.sfco_uploads.erase(it);
                 send_upload_req(0, pkt_num + 1, 0, kFileQuotaExceeded, mid_span);
@@ -3672,6 +3697,11 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
             if (it == sfco_files_.end() && owner_id != c.account_id) {
                 it = sfco_files_.find({c.game_id, c.account_id, fname});
             }
+            if (it != sfco_files_.end() && is_corrupt_sfdm_stats_blob(c.game_id, fname, it->second.data)) {
+                sfco_files_.erase(it);
+                save_sfco_files(c.game_id);
+                it = sfco_files_.end();
+            }
             if (it == sfco_files_.end()) {
                 std::vector<std::uint8_t> r(0x1fc, 0);
                 put_i32(r, 0x1dc, 0);  // XFER_ERROR
@@ -3721,7 +3751,7 @@ void OmegaServer::on_sfco_frame(Conn& c, const Frame& frame) {
                 if (owner_id != c.account_id) {
                     put_i32(r, 0x00, kFileNoPermissions);
                 } else if (sfco_files_.erase({c.game_id, c.account_id, fname}) > 0) {
-                    save_sfco_files();
+                    save_sfco_files(c.game_id);
                     put_i32(r, 0x00, status::Success);
                 } else {
                     put_i32(r, 0x00, kFileDoesNotExist);
@@ -3836,19 +3866,90 @@ void OmegaServer::ensure_sfco_files_loaded() {
         f.data.assign(buf.begin() + static_cast<std::ptrdiff_t>(off),
                       buf.begin() + static_cast<std::ptrdiff_t>(off + dlen));
         off += dlen;
+        if (gid == "sfdm" && f.filename.starts_with("stats_") &&
+            (f.data.size() < 0xa0 || std::all_of(f.data.begin(), f.data.end(), [](std::uint8_t b) { return b == 0; }))) {
+            continue;
+        }
         f.checksum = rtcrypto::md5(f.data);
         if (f.file_id >= next_sfco_file_id_) next_sfco_file_id_ = f.file_id + 1;
-        sfco_files_[{std::move(gid), f.owner_id, f.filename}] = std::move(f);
+        const bool is_dm_stats = (gid == "sfdm" && f.filename == ("stats_" + std::to_string(f.owner_id)));
+        const std::uint32_t owner_id = f.owner_id;
+        auto& stored = sfco_files_[{std::move(gid), owner_id, f.filename}];
+        stored = std::move(f);
+        if (is_dm_stats) sync_sfdm_stats_file(owner_id, stored.data);
     }
 }
 
-void OmegaServer::save_sfco_files() const {
+void OmegaServer::save_sfco_files(std::string_view writer_game_id) const {
     const auto& base = !sfco_missions_.file().empty()   ? sfco_missions_.file()
                      : !sfls_missions_.file().empty()   ? sfls_missions_.file()
                                                         : psp_stats_file_;
     if (base.empty()) return;
+    std::filesystem::path lock_p = base;
+    lock_p += ".files.lock";
+    CrossProcessFileLock files_lock(lock_p);
     std::filesystem::path p = base;
     p += ".files";
+    if (!writer_game_id.empty()) {
+        std::ifstream in(p, std::ios::binary);
+        if (in) {
+            std::vector<std::uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (buf.size() >= 12 && buf[0] == 'S' && buf[1] == 'F' && buf[2] == 'C' && buf[3] == 'F') {
+                auto rd_u32 = [&](std::size_t& off, std::uint32_t& v) {
+                    if (off + 4 > buf.size()) return false;
+                    v = static_cast<std::uint32_t>(buf[off]) | (static_cast<std::uint32_t>(buf[off + 1]) << 8) |
+                        (static_cast<std::uint32_t>(buf[off + 2]) << 16) |
+                        (static_cast<std::uint32_t>(buf[off + 3]) << 24);
+                    off += 4;
+                    return true;
+                };
+                auto rd_u16 = [&](std::size_t& off, std::uint16_t& v) {
+                    if (off + 2 > buf.size()) return false;
+                    v = static_cast<std::uint16_t>(buf[off] | (buf[off + 1] << 8));
+                    off += 2;
+                    return true;
+                };
+                auto rd_str = [&](std::size_t& off, std::string& s) {
+                    std::uint16_t len = 0;
+                    if (!rd_u16(off, len) || off + len > buf.size()) return false;
+                    s.assign(reinterpret_cast<const char*>(buf.data() + off), len);
+                    off += len;
+                    return true;
+                };
+                std::size_t off = 4;
+                std::uint32_t ver = 0, count = 0;
+                if (rd_u32(off, ver) && ver == 1 && rd_u32(off, count) && count <= 100000) {
+                    for (auto it = sfco_files_.begin(); it != sfco_files_.end();) {
+                        if (std::get<0>(it->first) != writer_game_id) it = sfco_files_.erase(it);
+                        else ++it;
+                    }
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        std::string gid;
+                        SfcoCloudFile f;
+                        std::uint32_t dlen = 0;
+                        if (!rd_str(off, gid) || !rd_str(off, f.filename) || !rd_u32(off, f.file_id) ||
+                            !rd_u32(off, f.owner_id) || !rd_u32(off, f.group_id) || !rd_u32(off, f.created_at) ||
+                            !rd_u16(off, f.owner_perm) || !rd_u16(off, f.group_perm) || !rd_u16(off, f.global_perm) ||
+                            !rd_u32(off, dlen) || dlen > 65536 || off + dlen > buf.size()) {
+                            break;
+                        }
+                        f.data.assign(buf.begin() + static_cast<std::ptrdiff_t>(off),
+                                      buf.begin() + static_cast<std::ptrdiff_t>(off + dlen));
+                        off += dlen;
+                        if (gid == writer_game_id) continue;
+                        if (gid == "sfdm" && f.filename.starts_with("stats_") &&
+                            (f.data.size() < 0xa0 ||
+                             std::all_of(f.data.begin(), f.data.end(), [](std::uint8_t b) { return b == 0; }))) {
+                            continue;
+                        }
+                        f.checksum = rtcrypto::md5(f.data);
+                        if (f.file_id >= next_sfco_file_id_) next_sfco_file_id_ = f.file_id + 1;
+                        sfco_files_[{std::move(gid), f.owner_id, f.filename}] = std::move(f);
+                    }
+                }
+            }
+        }
+    }
     std::filesystem::path tmp = p;
     tmp += ".tmp";
     std::vector<std::uint8_t> out = {'S', 'F', 'C', 'F'};
@@ -3892,6 +3993,53 @@ void OmegaServer::save_sfco_files() const {
             std::filesystem::rename(tmp, p, ec);
         }
     }
+}
+
+// Parses Dark Mirror's 256-byte `stats_<AccountID>` file (sfdm.elf cFileStore 0x001c89ac..0x001c8ee8 &
+// cBonusSystemPvP 0x0001bc08..0x0001e498) into psp_player_stats_[{"sfdm", account_id}] for SVO & web leaderboards.
+void OmegaServer::sync_sfdm_stats_file(std::uint32_t account_id, std::span<const std::uint8_t> data) {
+    if (!account_id || data.size() < 0xa0) return;
+    const unsigned char rk0 = data[0x64];
+    if (rk0 != 'R' && rk0 != 'O' && rk0 != 'T' && rk0 != 'S') return;
+    ensure_psp_stats_loaded();
+
+    std::int64_t total_xp = 0;
+    for (std::size_t i = 0; i < 7; ++i) {
+        total_xp += std::max<std::int32_t>(0, get_i32(data, i * 4));
+    }
+    static constexpr std::int32_t kSfdmRankXp[11] = {0, 116, 348, 580, 928, 1392, 1856, 2320, 2900, 3480, 4640};
+    std::uint32_t rank_idx = 0;
+    for (std::uint32_t i = 0; i < 11; ++i) {
+        if (total_xp >= kSfdmRankXp[i]) rank_idx = i;
+    }
+
+    auto clamp_u64 = [&](std::size_t off) -> std::uint64_t {
+        return static_cast<std::uint64_t>(std::max<std::int32_t>(0, get_i32(data, off)));
+    };
+    const std::uint64_t played =
+        clamp_u64(0x3c) + clamp_u64(0x40) + clamp_u64(0x44) + clamp_u64(0x48);  // OBJ + RA + TDM + DM
+    const std::uint64_t won =
+        clamp_u64(0x4c) + clamp_u64(0x50) + clamp_u64(0x54) + clamp_u64(0x58);  // OBJ + RA + TDM + DM wins
+    const std::uint64_t losses = played > won ? (played - won) : 0;
+    const std::uint64_t kills = clamp_u64(0x88);
+    const std::uint64_t deaths = clamp_u64(0x8c);
+    const std::uint64_t suicides = clamp_u64(0x90);
+    const std::uint64_t revives = clamp_u64(0x94);
+    const std::uint64_t headshots = clamp_u64(0x9c);
+
+    auto& rec = psp_player_stats_[{"sfdm", account_id}];
+    rec.game_id = "sfdm";
+    rec.account_id = account_id;
+    rec.svo_level = std::max<std::uint32_t>(rec.svo_level, rank_idx + 1u);
+    rec.svo_wins = std::max(rec.svo_wins, won);
+    rec.svo_losses = std::max(rec.svo_losses, losses);
+    rec.svo_kills = std::max(rec.svo_kills, kills);
+    rec.svo_deaths = std::max(rec.svo_deaths, deaths);
+    rec.svo_suicides = std::max(rec.svo_suicides, suicides);
+    rec.svo_revives = std::max(rec.svo_revives, revives);
+    rec.svo_headshots = std::max(rec.svo_headshots, headshots);
+    rec.updated = clock_ ? clock_() : std::max<std::uint64_t>(1, rec.updated + 1);
+    save_psp_stats();
 }
 
 void OmegaServer::ensure_psp_stats_loaded() const {

@@ -10133,6 +10133,123 @@ void test_dark_mirror_online() {
         send_mls1(0xb2, fls);
         require(inbox[711].back().type == 0xb3 && get_str(inbox[711].back().body, 0x00, 16) == "DMConfig.cfg",
                 "Medius 2.11 FileList (0xB0) lists DMConfig.cfg");
+
+        // Exact Dark Mirror Ranked cFileStore / cBonusSystemPvP flow (`stats_<uid2>`, 256B):
+        // 1) Initial login FileDownload on missing stats_<uid2> returns -963 (FILE_DOES_NOT_EXIST, xfer=0):
+        const std::string stats_fname = "stats_" + std::to_string(uid2);
+        std::vector<std::uint8_t> s_dl(0xc4, 0);
+        put_str(s_dl, 0x00, 128, stats_fname);
+        put_i32(s_dl, 0x9c, static_cast<std::int32_t>(uid2));
+        put_str(s_dl, 0xac, 21, "sfdl0");
+        inbox[713].clear();
+        send_mls2(mid::FileDownload, s_dl);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::FileDownloadResponse &&
+                    get_i32(inbox[713][0].body, 0x1dc) == 0 && get_i32(inbox[713][0].body, 0x1e0) == -963,
+                "Missing Dark Mirror stats_<id> returns -963 (kFileDoesNotExist) so cFileStore initializes fresh stats");
+
+        // 2) Interrupted FileCreate (0B/all-zero stats_<uid2> with no completed upload) still returns -963 on download:
+        std::vector<std::uint8_t> s_fc(0x1d8, 0);
+        put_str(s_fc, 0x00, 128, stats_fname);
+        put_i32(s_fc, 0x94, 256);
+        put_i32(s_fc, 0x9c, static_cast<std::int32_t>(uid2));
+        put_str(s_fc, 0x1c0, 21, "sffc0");
+        inbox[713].clear();
+        send_mls2(mid::FileCreate, s_fc);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::FileCreateResponse &&
+                    get_i32(inbox[713][0].body, 0xac) == 0,
+                "Dark Mirror stats_<id> FileCreate (256B) succeeds");
+        inbox[713].clear();
+        send_mls2(mid::FileDownload, s_dl);
+        require(inbox[713].size() == 1 && get_i32(inbox[713][0].body, 0x1dc) == 0 &&
+                    get_i32(inbox[713][0].body, 0x1e0) == -963,
+                "Incomplete/zeroed Dark Mirror stats_<id> is cleaned and returns -963 instead of corrupt zeroes");
+
+        // 3) Full post-match Ranked save: FileCreate (0x1d8) -> FileUpload (0xcc with PUploadData@+0xac & uiDataSize=256@+0xb0)
+        //    -> FileUploadResponse (256B, cli_xfer=1) -> XFER_COMPLETED (0xa9 xfer=3) -> SDK trailing 0xa8 (dsize=0, cli_xfer=3)
+        //    -> FileClose (0xc4):
+        send_mls2(mid::FileCreate, s_fc);
+        std::vector<std::uint8_t> s_fu(0xcc, 0);
+        put_str(s_fu, 0x00, 128, stats_fname);
+        put_i32(s_fu, 0x94, 256);
+        put_i32(s_fu, 0x9c, static_cast<std::int32_t>(uid2));
+        put_i32(s_fu, 0xac, 0x08951234);  // Medius 2.11 client PUploadData pointer
+        put_i32(s_fu, 0xb0, 256);         // Medius 2.11 uiDataSize = 256 (NOT iReqStartByteIndex!)
+        put_str(s_fu, 0xb4, 21, "sffu1");
+        inbox[713].clear();
+        send_mls2(mid::FileUpload, s_fu);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::FileUploadServerReq &&
+                    get_i32(inbox[713][0].body, 0x00) == 0 &&   // req_start MUST be 0, not 256!
+                    get_i32(inbox[713][0].body, 0x08) == 1 &&   // XFER_START
+                    get_i32(inbox[713][0].body, 0x0c) == 0,
+                "Medius 2.11 0xCC FileUpload with uiDataSize=256 @+0xB0 requests offset 0");
+
+        std::vector<std::uint8_t> stats_blob(256, 0);
+        put_i32(stats_blob, 0x00, 400);  // XP category 0 = 400 (>= 348 -> R2, rank_idx=2, level=3)
+        put_i32(stats_blob, 0x44, 4);    // PVP_TDM_PLAYED = 4
+        put_i32(stats_blob, 0x54, 3);    // PVP_TDM_WON = 3 (losses = 1)
+        stats_blob[0x64] = 'R';
+        stats_blob[0x65] = '2';
+        stats_blob[0x66] = '\0';
+        put_i32(stats_blob, 0x88, 42);   // PVP_KILLS_L = 42
+        put_i32(stats_blob, 0x8c, 11);   // PVP_DEATHS_L = 11
+        put_i32(stats_blob, 0x90, 1);    // PVP_SUICIDES_L = 1
+        put_i32(stats_blob, 0x94, 5);    // PVP_REVIVES_L = 5
+        put_i32(stats_blob, 0x9c, 13);   // PVP_HEADSHOTS_L = 13
+
+        std::vector<std::uint8_t> s_chunk(0x1fc, 0);
+        std::copy(stats_blob.begin(), stats_blob.end(), s_chunk.begin());
+        put_i32(s_chunk, 0x1d0, 0);    // start_off = 0
+        put_i32(s_chunk, 0x1d4, 256);  // dsize = 256
+        put_i32(s_chunk, 0x1d8, 0);    // pkt_num = 0
+        put_i32(s_chunk, 0x1dc, 1);    // cli_xfer = 1 (sfdm.elf echoes XFER_START on first chunk!)
+        put_i32(s_chunk, 0x1e0, 0);    // cli_status = 0
+        put_str(s_chunk, 0x1e4, 21, "sffu1");
+        inbox[713].clear();
+        send_mls2(mid::FileUploadResponse, s_chunk);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::FileUploadServerReq &&
+                    get_i32(inbox[713][0].body, 0x00) == 256 &&
+                    get_i32(inbox[713][0].body, 0x04) == 1 &&
+                    get_i32(inbox[713][0].body, 0x08) == 3 &&
+                    get_i32(inbox[713][0].body, 0x0c) == 0,
+                "256B Dark Mirror stats upload completes with XFER_COMPLETED (3)");
+
+        // Medius 2.11 SDK Callback_FileUploadServerReq (0x4653fc..0x4654d4) unconditionally sends a trailing 0xa8
+        // (start_off=256, dsize=0, pkt_num=1, cli_xfer=3) alongside swFile::close (0xaa):
+        std::vector<std::uint8_t> s_ack(0x1fc, 0);
+        put_i32(s_ack, 0x1d0, 256);
+        put_i32(s_ack, 0x1d4, 0);
+        put_i32(s_ack, 0x1d8, 1);
+        put_i32(s_ack, 0x1dc, 3);
+        put_i32(s_ack, 0x1e0, 0);
+        put_str(s_ack, 0x1e4, 21, "sffu1");
+        std::vector<std::uint8_t> s_cl(0xc4, 0);
+        put_str(s_cl, 0x00, 128, stats_fname);
+        put_i32(s_cl, 0x9c, static_cast<std::int32_t>(uid2));
+        put_str(s_cl, 0xac, 21, "sfcl1");
+        inbox[713].clear();
+        send_mls2(mid::FileUploadResponse, s_ack);
+        send_mls2(mid::FileClose, s_cl);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::FileCloseResponse &&
+                    get_i32(inbox[713][0].body, 0x94) == 256 && get_i32(inbox[713][0].body, 0xac) == 0,
+                "Trailing Medius 2.11 0xa8 completion ACK triggers ZERO extra 0xa9 frames and FileClose echoes 256B");
+
+        // 4) Subsequent FileDownload returns the exact 256-byte stats_<uid2> record, and leaderboard reflects it:
+        inbox[713].clear();
+        send_mls2(mid::FileDownload, s_dl);
+        require(inbox[713].size() == 1 && inbox[713][0].type == mid::FileDownloadResponse &&
+                    get_i32(inbox[713][0].body, 0x1d0) == 0 &&
+                    get_i32(inbox[713][0].body, 0x1d4) == 256 &&
+                    get_i32(inbox[713][0].body, 0x1dc) == 3 &&
+                    get_i32(inbox[713][0].body, 0x1e0) == 0 &&
+                    std::equal(stats_blob.begin(), stats_blob.end(), inbox[713][0].body.begin()),
+                "Dark Mirror stats_<id> FileDownload round-trips all 256 bytes cleanly");
+
+        const auto dm_st2 = srv2.psp_player_stats(uid2, "sfdm");
+        const auto dm_lb = srv2.psp_player_leaderboard("sfdm", 10);
+        require(dm_st2.has_value() && dm_st2->level == 3 && dm_st2->wins == 3 && dm_st2->losses == 1 &&
+                    dm_st2->kills == 42 && dm_st2->deaths == 11 && dm_st2->revives == 5 && dm_st2->headshots == 13 &&
+                    !dm_lb.empty() && dm_lb.front().account_id == uid2 && dm_lb.front().kills == 42,
+                "Uploading Dark Mirror stats_<id> automatically syncs rank/W-L/K-D/HS into sfdm leaderboard");
     }
 
     // GenericChatMessage (4:0x23 -> 4:0x24, 108B) & BinaryMessage (4:0x16 -> 4:0x17, 432B):
