@@ -1468,7 +1468,8 @@ public:
                 if (p.starts_with("lbs/")) p.remove_prefix(4u);
 
                 if (p.find("TOP_INFOR") != std::string_view::npos) return std::nullopt;
-                if (p.find("DATABASE") == std::string_view::npos && p.find("RANK_") == std::string_view::npos) {
+                if (p.find("DATABASE") == std::string_view::npos && p.find("RANK_") == std::string_view::npos &&
+                    p.find("NETBIO") == std::string_view::npos) {
                     return std::nullopt;
                 }
                 if (!(p.starts_with("01/") || p.starts_with("04/") || p.starts_with("06/"))) {
@@ -1495,9 +1496,35 @@ public:
                 if (!raw) return std::nullopt;
                 const auto hdr_end = raw->find("\r\n\r\n");
                 if (hdr_end == std::string::npos) return std::nullopt;
-                const std::string_view status_line(raw->data(), raw->find("\r\n"));
+                const std::string_view hdr(raw->data(), hdr_end);
+                const std::string_view status_line = hdr.substr(0, hdr.find("\r\n"));
                 if (status_line.find(" 200 ") == std::string_view::npos) return std::nullopt;
-                return raw->substr(hdr_end + 4);
+                std::size_t expected_len = 0;
+                bool has_cl = false;
+                std::size_t lp = hdr.find("\r\n");
+                while (lp != std::string_view::npos) {
+                    const std::size_t nxt = hdr.find("\r\n", lp + 2);
+                    const std::string_view hl =
+                        hdr.substr(lp + 2, nxt == std::string_view::npos ? std::string_view::npos : nxt - (lp + 2));
+                    if (const auto col = hl.find(':'); col != std::string_view::npos) {
+                        std::string k(hl.substr(0, col));
+                        for (char& ch : k) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (k == "content-length") {
+                            std::string_view v = hl.substr(col + 1);
+                            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+                            expected_len = static_cast<std::size_t>(std::strtoull(std::string(v).c_str(), nullptr, 10));
+                            has_cl = true;
+                        }
+                    }
+                    lp = nxt;
+                }
+                const std::size_t body_off = hdr_end + 4;
+                const std::size_t avail = raw->size() - body_off;
+                if (has_cl) {
+                    if (avail < expected_len) return std::nullopt;
+                    return std::string(raw->data() + body_off, expected_len);
+                }
+                return std::string(raw->data() + body_off, avail);
             };
         app01_ = std::make_unique<umbrellanet::App01Gate>(gate_opts_, gate_world_, log_fn_);
         if (app01_port > 0 && !app01_->start(bind_ip, app01_port, error)) {

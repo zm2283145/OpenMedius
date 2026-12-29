@@ -443,7 +443,8 @@ def main(binary_str):
                     hc.close()
                     svo_ms = (time.perf_counter() - t_svo0) * 1000.0
                     assert svo_r.status == 200 and "DARK MIRROR //" in svo_body, f"unexpected sfdm SVO: {svo_r.status}"
-                    assert svo_ms < 50.0, f"expected fast SVO worker turnaround (<50ms), took {svo_ms:.2f}ms"
+                    svo_limit_ms = 100.0 if os.name == "nt" else 50.0  # Windows default 15.625ms select() quantum * 4 hops
+                    assert svo_ms < svo_limit_ms, f"expected fast SVO worker turnaround (<{svo_limit_ms:.0f}ms), took {svo_ms:.2f}ms"
 
                     # 3a. Verify sfls (21514) UniversePage advertises supervisor svo_port + /SFLS_SVML/ (not worker loopback port!).
                     with socket.create_connection(("127.0.0.1", mas_port), timeout=5) as sfls_muis:
@@ -527,14 +528,18 @@ def main(binary_str):
                             enc = bytes(b ^ key[i & 7] ^ ((salt16 + seq8 + i) & 0xFF) for i, b in enumerate(raw_b))
                             return struct.pack(">HH", len(raw_b) + 2, csum) + enc
 
-                        def minamioh_dec(buf, off, salt16, seq8):
+                        def minamioh_dec_bytes(buf, off, salt16, seq8):
                             lp2, _ = struct.unpack_from(">HH", buf, off)
                             n = lp2 - 2
                             key = b"MINAMIOH"
                             out_b = bytes(
                                 buf[off + 4 + i] ^ key[i & 7] ^ ((salt16 + seq8 + i) & 0xFF) for i in range(n)
                             )
-                            return out_b.decode("utf-8", errors="replace"), off + 4 + n
+                            return out_b, off + 4 + n
+
+                        def minamioh_dec(buf, off, salt16, seq8):
+                            out_b, nxt = minamioh_dec_bytes(buf, off, salt16, seq8)
+                            return out_b.decode("utf-8", errors="replace"), nxt
 
                         def recv_exact(s, n):
                             b = bytearray()
@@ -603,6 +608,65 @@ def main(binary_str):
                             h6510 = recv_exact(a01, 8)
                             p6510 = recv_exact(a01, struct.unpack_from(">H", h6510, 0)[0])
                             assert h6510[6] == 0 and p6510[0] == 1 and struct.unpack_from(">H", p6510, 1)[0] == 0
+
+                            # 0x6201 + 0x6202 File 1 NETBIO00/NETBIO01 binary worker delegation (preserving embedded \0!)
+                            b6201 = minamioh_enc("01/NETBIO", gsalt, 44)
+                            a01.sendall(struct.pack(">H", len(b6201)) + b"\x01\x62\x01\x2c\x00\xff" + b6201)
+                            h6201 = recv_exact(a01, 8)
+                            p6201 = recv_exact(a01, struct.unpack_from(">H", h6201, 0)[0])
+                            assert h6201[6] == 0 and p6201[0] == 1
+                            _, off6201 = minamioh_dec(p6201, 1, gsalt, h6201[5])
+                            nb_cnt, nb0_sz, nb1_sz = struct.unpack_from(">HII", p6201, off6201)
+                            assert nb_cnt == 2 and nb0_sz > 0x0E08 and nb1_sz == 64
+
+                            def read_netbio_blob(minor_cmd, file_idx, total_sz, seq_base):
+                                out_blob = bytearray()
+                                sq = seq_base
+                                while len(out_blob) < total_sz:
+                                    req_nb = struct.pack(">HIH", file_idx, len(out_blob), 754)
+                                    a01.sendall(struct.pack(">H", len(req_nb)) + bytes([0x01, 0x62, minor_cmd, sq, 0, 0xFF]) + req_nb)
+                                    h_nb = recv_exact(a01, 8)
+                                    p_nb = recv_exact(a01, struct.unpack_from(">H", h_nb, 0)[0])
+                                    assert h_nb[6] == 0
+                                    chunk_b, _ = minamioh_dec_bytes(p_nb, 6, gsalt, h_nb[5])
+                                    assert chunk_b, "empty NETBIO chunk"
+                                    out_blob.extend(chunk_b)
+                                    sq = (sq + 1) & 0xFF
+                                return bytes(out_blob)
+
+                            nb0 = read_netbio_blob(0x02, 0, nb0_sz, 50)
+                            nb1 = read_netbio_blob(0x02, 1, nb1_sz, 70)
+                            assert nb0[0:3] == b"\x01\x00\x01" and nb0[3:12] == b"Outbreak\x00"
+                            for s_idx in range(5):
+                                assert struct.unpack_from("<i", nb0, s_idx * 72 + 0x44)[0] >= 0
+                            assert struct.unpack_from("<i", nb0, 5 * 72 + 0x44)[0] == -1
+                            assert len(nb1) == 64 and nb1[4:8] == b"\x01\x01\x01\x01"
+                            assert struct.unpack_from("<h", nb1, 0x12)[0] == 180
+
+                            # 0x6203 + 0x6204 File 2 NETBIO00 (6,012 = 0x177C bytes with embedded \0s!)
+                            b6203 = minamioh_enc("", gsalt, 80)
+                            a01.sendall(struct.pack(">H", len(b6203)) + b"\x01\x62\x03\x50\x00\xff" + b6203)
+                            h6203 = recv_exact(a01, 8)
+                            p6203 = recv_exact(a01, struct.unpack_from(">H", h6203, 0)[0])
+                            assert h6203[6] == 0 and p6203[0] == 1
+                            _, off6203 = minamioh_dec(p6203, 1, gsalt, h6203[5])
+                            f2_cnt, f2_nb_sz = struct.unpack_from(">HI", p6203, off6203)
+                            assert f2_cnt == 1 and f2_nb_sz == 0x177C, f"expected 0x177C (6012B), got {f2_nb_sz}"
+                            f2_nb0 = read_netbio_blob(0x04, 0, f2_nb_sz, 85)
+                            assert len(f2_nb0) == 0x177C and b"\x00" in f2_nb0
+
+                        # Unknown SNAP session_id cmd 0x07 must immediately fast-fail with cmd 0x27!
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stale_udp:
+                            stale_udp.settimeout(2.0)
+                            stale_pkt = struct.pack(">HBBIII", 0x8000 | 16, 0x42, 0x07, 0x13572468, 1, 0) + b"\xba\x47\x66\x11"
+                            stale_udp.sendto(stale_pkt, ("127.0.0.1", ob_snap_port))
+                            stale_rx, _ = stale_udp.recvfrom(512)
+                            assert len(stale_rx) >= 28 and stale_rx[-4:] == b"\xba\x47\x66\x11"
+                            _, rx_corr, rx_cmd, rx_sid, _, rx_ack, fail_sub, fail_err = struct.unpack_from(
+                                ">HBBIIIII", stale_rx, 0
+                            )
+                            assert rx_cmd == 0x27 and rx_corr == 0x42 and rx_sid == 0x13572468 and rx_ack == 1
+                            assert fail_sub == 0x07 and fail_err == 0x13
 
                         rk_code, rk_body = ob_get_body("/reweb/rankings/f2/RANK_PTS.HTM")
                         assert rk_code == 200 and "sup_f2_hero" in rk_body and "8888" in rk_body, (
