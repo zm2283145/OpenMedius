@@ -53,7 +53,7 @@ struct Account {
     std::string sfco_psid_hash;         // SHA-256 hex digest of bound 16-byte OpenPSID for Combat Ops (empty: unbound)
 
     static std::string_view effective_game_id(std::string_view gid) {
-        return gid.empty() ? std::string_view("sfos") : gid;
+        return (gid.empty() || gid == "all") ? std::string_view("sfos") : gid;
     }
     std::string_view effective_game() const { return effective_game_id(game_id); }
 
@@ -64,7 +64,7 @@ struct Account {
         return mod_games.contains(std::string(gid));
     }
     bool can_access_game(std::string_view gid, bool separate_users) const {
-        if (!separate_users || gid.empty() || game_id == "all") return true;
+        if (!separate_users || gid.empty()) return true;
         return effective_game() == gid;
     }
 };

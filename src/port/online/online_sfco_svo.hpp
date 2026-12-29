@@ -96,8 +96,8 @@ struct SfcoHttpRequest {
     std::string cookie{};
     std::vector<std::uint8_t> body{};
     std::string host{};
-    std::uint16_t host_port = 0;
     std::int32_t svo_title_id = 0;
+    std::uint16_t host_port = 0;
 };
 
 class SfcoHttpReader {

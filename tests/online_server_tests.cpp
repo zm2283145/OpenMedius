@@ -9036,10 +9036,18 @@ void test_psp_svo_latency_and_dme_staging_cleanup() {
 void test_psp_live_hardware_bugfixes() {
     AccountStore accounts({}, 1000);
 
-    // Pre-isolation global account ('game_id = "all"', like live account 61 'zm1231'):
-    std::uint32_t legacy_id = 0;
-    require(accounts.create("zm1231", "pw1234", 100, &legacy_id, "all") == CreateResult::Created,
-            "create legacy global account");
+    // Verify legacy 'game_id == "all"' accounts are NEVER shared across separate_users games
+    // and never block registering the same username in sfco, sfls, or sfdm:
+    std::uint32_t legacy_all_id = 0;
+    require(accounts.create("zm1231", "pw-all-only", 100, &legacy_all_id, "all") == CreateResult::Created,
+            "create legacy 'all' account (maps to sfos only)");
+    require(!accounts.find(legacy_all_id)->can_access_game("sfco", true) &&
+                !accounts.find(legacy_all_id)->can_access_game("sfls", true) &&
+                !accounts.find(legacy_all_id)->can_access_game("sfdm", true) &&
+                accounts.find("zm1231", "sfco") == nullptr &&
+                accounts.find("zm1231", "sfls") == nullptr &&
+                accounts.find("zm1231", "sfdm") == nullptr,
+            "game_id == 'all' cannot access sfco/sfls/sfdm and is invisible in those scopes");
     std::uint32_t co_peer_id = 0;
     require(accounts.create("SFCOTEST", "pw1234", 100, &co_peer_id, "sfco") == CreateResult::Created,
             "create sfco account");
@@ -9094,6 +9102,38 @@ void test_psp_live_hardware_bugfixes() {
     srv.sfls_missions().set_file(ls_mpath);
     srv.sfls_missions().load();
 
+    // Verify 'game_id == "all"' cannot log into sfco (21064), sfls (21514), or sfdm (20214),
+    // and that registering 'zm1231' independently in each of those 3 games succeeds:
+    std::uint32_t co_zm_id = 0, ls_zm_id = 0, dm_zm_id = 0;
+    {
+        for (const auto [cid, app] : {std::pair{690u, 21064}, std::pair{691u, 21514}, std::pair{692u, 20214}}) {
+            srv.on_connect(cid, 0x6279e880u + cid, ClientKind::Original);
+            require(srv.accept_original_client(cid, app, "RT 1.13"), "accept PSP probe client");
+            if (app == 20214) {
+                auto sb = original_request(msize::MediusSessionBegin, "sb", "");
+                put_i32(sb, 0x18, 1);
+                srv.on_frame(cid, Frame{mid::MediusSessionBegin, sb});
+            } else {
+                srv.on_frame(cid, Frame{mid::sfco::SessionBegin, original_request(0x28, "sb", "")});
+            }
+            const std::string sk = get_str(inbox[cid].back().body, 0x1c, 17);
+            srv.on_frame(cid, Frame{mid::GetPolicy, request::policy(sk, false)});
+            srv.on_frame(cid, Frame{mid::AccountLogin, request::login(sk, "zm1231", "pw-all-only")});
+            require(get_i32(inbox[cid].back().body, 0x18) == status::AccountNotFound,
+                    "game_id == 'all' rejected on PSP login with AccountNotFound");
+            srv.on_frame(cid, Frame{mid::AccountRegistration, request::registration(sk, "zm1231", "pw1234")});
+            require(get_i32(inbox[cid].back().body, 0x18) == status::Success,
+                    "game_id == 'all' does not block registering zm1231 in sfco/sfls/sfdm");
+            const auto new_id = static_cast<std::uint32_t>(get_i32(inbox[cid].back().body, 0x1c));
+            if (app == 21064) co_zm_id = new_id;
+            else if (app == 21514) ls_zm_id = new_id;
+            else dm_zm_id = new_id;
+            srv.on_disconnect(cid);
+        }
+        require(co_zm_id != legacy_all_id && ls_zm_id != co_zm_id && dm_zm_id != ls_zm_id && dm_zm_id != co_zm_id,
+                "Distinct per-game account IDs allocated for zm1231 across all/sfco/sfls/sfdm");
+    }
+
     auto login_psp = [&](std::uint32_t cid, std::uint32_t ip, std::int32_t app_id, const std::string& user) {
         srv.on_connect(cid, ip, ClientKind::Original);
         require(srv.accept_original_client(cid, app_id, "RT 1.13"), "accept PSP client");
@@ -9105,7 +9145,7 @@ void test_psp_live_hardware_bugfixes() {
         return sk;
     };
 
-    // 1. Bug 2 + Bug 5: SFCOTEST logs in first and joins channel; zm1231 logs in second (not yet in channel) ->
+    // 1. Bug 2 + Bug 5: SFCOTEST logs in first and joins channel; zm1231 (sfco) logs in second (not yet in channel) ->
     // SFCOTEST's ChannelListExtraInfo & LobbyWorldPlayerList immediately reflect 2 online players!
     const std::string sfco_p1_sk = login_psp(701, 0x6279e897u, 21064, "SFCOTEST");
     auto page = original_request(0x1a, "pg", "");
@@ -9179,21 +9219,30 @@ void test_psp_live_hardware_bugfixes() {
                 get_i32(inbox[701].back().body, 0x18) == status::Success,
             "ClearGameListFilter0 (4:0x31 -> 4:0x32) clears filter cleanly");
 
-    // 3. Bug 3: SFCOTEST invites legacy global account zm1231 (id=legacy_id) via BuddyGetPermission (4:0x63 -> 4:0x64):
+    // 3. Bug 3: SFCOTEST invites sfco account zm1231 (id=co_zm_id) via BuddyGetPermission (4:0x63 -> 4:0x64),
+    //    while inviting cross-game legacy_all_id is rejected:
+    {
+        auto bp_bad = original_request(0x30, "bpbad", sfco_p1_sk);
+        put_i32(bp_bad, 0x28, static_cast<std::int32_t>(legacy_all_id));
+        put_i32(bp_bad, 0x2c, 1);
+        srv.on_frame(701, Frame{mid::sfco::BuddyGetPermission, bp_bad});
+        require(get_i32(inbox[701].back().body, 0x18) == status::AccountNotFound,
+                "BuddyGetPermission rejects cross-game 'all' account");
+    }
     inbox[702].clear();
     auto bp = original_request(0x30, "bp61", sfco_p1_sk);
-    put_i32(bp, 0x28, static_cast<std::int32_t>(legacy_id));
+    put_i32(bp, 0x28, static_cast<std::int32_t>(co_zm_id));
     put_i32(bp, 0x2c, 1);
     srv.on_frame(701, Frame{mid::sfco::BuddyGetPermission, bp});
     require(inbox[701].back().type == mid::sfco::BuddyGetPermissionResponse &&
                 get_i32(inbox[701].back().body, 0x18) == status::Success &&
-                static_cast<std::uint32_t>(get_i32(inbox[701].back().body, 0x1c)) == legacy_id &&
+                static_cast<std::uint32_t>(get_i32(inbox[701].back().body, 0x1c)) == co_zm_id &&
                 get_str(inbox[701].back().body, 0x20, 32) == "zm1231",
-            "BuddyGetPermission succeeds for legacy 'all'-scoped account with StatusCode=0 at +0x18 and AccountID at +0x1c");
+            "BuddyGetPermission succeeds for sfco-scoped account with StatusCode=0 at +0x18 and AccountID at +0x1c");
     require(!inbox[702].empty() && inbox[702].back().type == mid::AddToBuddyListFwdConfirmation,
-            "Online legacy account receives live 4:0x06 AddToBuddyListFwdConfirmation");
+            "Online sfco account receives live 4:0x06 AddToBuddyListFwdConfirmation");
 
-    // Disconnect zm1231 from Combat Ops and connect zm1231 on Logan's Shadow from Vita IP 0x6279e899:
+    // Disconnect zm1231 from Combat Ops and connect zm1231 (sfls account ls_zm_id) on Logan's Shadow from Vita IP 0x6279e899:
     srv.on_disconnect(702);
     server_logs.clear();
     const std::string sfls_sk = login_psp(703, 0x6279e899u, 21514, "zm1231");
@@ -9220,7 +9269,7 @@ void test_psp_live_hardware_bugfixes() {
                 start_svml.find("/SFLS_SVML/MissionListGetPopular\"") != std::string::npos,
             "SFLS start page resolves game=sfls from active Medius peer_ip and emits /SFLS_SVML/ URIs");
 
-    // loginEncryptedURI with legacy 'all' account zm1231 records sfls session game:
+    // loginEncryptedURI with sfls account zm1231 records sfls session game:
     SfcoHttpRequest enc_login;
     enc_login.method = "POST";
     enc_login.path = "/SFLS_SVML/login";
@@ -9229,7 +9278,7 @@ void test_psp_live_hardware_bugfixes() {
     enc_login.body.assign(form_body.begin(), form_body.end());
     const auto login_rep = svo.handle_request(enc_login, 0x6279e899u, true);
     require(login_rep.status == 200 && !login_rep.set_cookie.empty(),
-            "SFLS loginEncryptedURI authenticates legacy account on /SFLS_SVML/login");
+            "SFLS loginEncryptedURI authenticates sfls account on /SFLS_SVML/login");
     const std::string sid_cookie = login_rep.set_cookie.substr(0, login_rep.set_cookie.find(';'));
 
     // Community home page (both via /SFLS_SVML/home and legacy /SPYWARSGPS_SVML/home + cookie) renders pure ASCII SFLS portal!
@@ -9254,7 +9303,7 @@ void test_psp_live_hardware_bugfixes() {
     SfcoHttpRequest mlist_req;
     mlist_req.method = "GET";
     mlist_req.path = "/SFLS_SVML/MissionListGet";
-    mlist_req.query = "TransactionID=1&AccountID=" + std::to_string(legacy_id) + "&MissionListType=3";
+    mlist_req.query = "TransactionID=1&AccountID=" + std::to_string(ls_zm_id) + "&MissionListType=3";
     mlist_req.host = "40.117.248.140";
     const auto mlist_rep = svo.handle_request(mlist_req, 0x6279e899u, false);
     const std::string mlist_xml(mlist_rep.body.begin(), mlist_rep.body.end());
@@ -9266,7 +9315,7 @@ void test_psp_live_hardware_bugfixes() {
     SfcoHttpRequest mpop_req;
     mpop_req.method = "GET";
     mpop_req.path = "/SPYWARSGPS_SVML/MissionListGetPopular";
-    mpop_req.query = "TransactionID=2&AccountID=" + std::to_string(legacy_id);
+    mpop_req.query = "TransactionID=2&AccountID=" + std::to_string(ls_zm_id);
     mpop_req.host = "40.117.248.140";
     const auto mpop_rep = svo.handle_request(mpop_req, 0x6279e899u, false);
     const std::string mpop_xml(mpop_rep.body.begin(), mpop_rep.body.end());
@@ -10257,6 +10306,23 @@ void test_dark_mirror_online() {
         svo.set_sfdm_http_port(want_dm_http);
         require(svo.start(&perr) && svo.sfdm_http_port() == want_dm_http && svo.http_port() != svo.sfdm_http_port(),
                 "SfcoSvoServer opens dedicated secondary sfdm_http_port alongside primary http_port");
+
+        // Also verify shared-port mode (production 40.117.248.140 where http_port == sfdm_http_port == 10070) never double-binds:
+        {
+            std::string serr;
+            std::uint16_t shared_p = 0;
+            {
+                TcpServer probe_shared;
+                require(probe_shared.listen(0x7f000001u, 0, &serr), "probe shared_p");
+                shared_p = probe_shared.port();
+            }
+            SfcoSvoServer shared_svo("127.0.0.1", 0x7f000001u, shared_p, 0, std::nullopt);
+            shared_svo.attach(&srv2);
+            shared_svo.set_sfdm_http_port(shared_p);
+            require(shared_svo.start(&serr) && shared_svo.http_port() == shared_p &&
+                        shared_svo.sfdm_http_port() == shared_p,
+                    "SfcoSvoServer shares primary listener cleanly when sfdm_http_port == http_port");
+        }
 
         // Test live TCP connection directly to sfdm_http_port:
         TcpRawClient hc;

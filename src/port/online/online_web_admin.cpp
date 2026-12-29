@@ -1492,10 +1492,14 @@ std::string WebAdmin::accounts_json(std::string_view search, std::string_view ga
                                    const std::set<std::string>& scope) const {
     const std::string needle = lower(search);
     std::vector<const Account*> matches;
-    for (const auto& a : server_->accounts_view().accounts())
-        if ((scope.empty() || a.game_id == "all" || scope.contains(a.game_id.empty() ? "sfos" : a.game_id)) &&
-            (game.empty() || a.game_id == "all" || game == (a.game_id.empty() ? "sfos" : a.game_id)) &&
-            (needle.empty() || lower(a.name).find(needle) != std::string::npos)) matches.push_back(&a);
+    for (const auto& a : server_->accounts_view().accounts()) {
+        const std::string_view eff_game = a.effective_game();
+        if ((scope.empty() || scope.contains(std::string(eff_game))) &&
+            (game.empty() || (game == "all" ? a.game_id == "all" : game == eff_game)) &&
+            (needle.empty() || lower(a.name).find(needle) != std::string::npos)) {
+            matches.push_back(&a);
+        }
+    }
     std::sort(matches.begin(), matches.end(), [](const Account* a, const Account* b) {
         return a->id < b->id || (a->id == b->id && a->name < b->name);
     });

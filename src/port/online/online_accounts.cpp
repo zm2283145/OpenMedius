@@ -346,23 +346,22 @@ bool AccountStore::upgrade_hash(std::uint32_t id, std::string_view password) {
 
 const Account* AccountStore::find_exact_game(std::string_view name, std::string_view game_scope) const {
     if (game_scope.empty()) return find(name);
-    const std::string_view eff = (game_scope == "all") ? std::string_view("all") : Account::effective_game_id(game_scope);
+    if (game_scope == "all") {
+        for (const auto& a : accounts_) {
+            if (a.game_id == "all" && same_ci(a.name, name)) return &a;
+        }
+        return nullptr;
+    }
+    const std::string_view eff = Account::effective_game_id(game_scope);
     for (const auto& a : accounts_) {
-        const std::string_view acct_eff = (a.game_id == "all") ? std::string_view("all") : a.effective_game();
-        if (acct_eff == eff && same_ci(a.name, name)) return &a;
+        if (a.effective_game() == eff && same_ci(a.name, name)) return &a;
     }
     return nullptr;
 }
 
 const Account* AccountStore::find(std::string_view name, std::string_view game_scope) const {
     if (!game_scope.empty()) {
-        if (const Account* exact = find_exact_game(name, game_scope)) return exact;
-        if (game_scope != "all") {
-            for (const auto& a : accounts_) {
-                if (a.game_id == "all" && same_ci(a.name, name)) return &a;
-            }
-        }
-        return nullptr;
+        return find_exact_game(name, game_scope);
     }
     for (const auto& a : accounts_)
         if (same_ci(a.name, name)) return &a;
