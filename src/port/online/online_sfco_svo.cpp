@@ -1030,12 +1030,17 @@ void SfcoMissionStore::load() {
         }
         if (r.ok()) lists_[{acct, ltype}] = std::move(items);
     }
-    // Ensure all visible official (owner_account == 10) missions appear in Featured (10, 3) and Newest (12, 2),
-    // recovering any missions truncated by an earlier 25-entry list cap.
+    // Ensure all visible official (owner_account == 10) missions appear in Official (10, 0),
+    // Featured (10, 3), and Newest (12, 2), recovering any missions missing from or truncated by
+    // an earlier list cap (Logan's Shadow Host Game / Missions / IsEntitledToMission query (10, 0)).
+    auto& official = lists_[{10, 0}];
     auto& featured = lists_[{10, 3}];
     auto& newest = lists_[{12, 2}];
     for (const auto& [mid, m] : missions_) {
         if (m.owner_account != 10 || m.hidden || m.raw_data.empty()) continue;
+        if (official.size() < 100 && std::find(official.begin(), official.end(), mid) == official.end()) {
+            official.push_back(mid);
+        }
         if (featured.size() < 100 && std::find(featured.begin(), featured.end(), mid) == featured.end()) {
             featured.push_back(mid);
         }
@@ -1132,7 +1137,12 @@ bool SfcoMissionStore::store_upload_bytes(std::int32_t id, std::span<const std::
     const auto it = missions_.find(id);
     if (it == missions_.end() || bytes.size() < 12 || bytes.size() > kMaxMissionBytes) return false;
     it->second.raw_data.assign(bytes.begin(), bytes.end());
-    save();
+    if (it->second.owner_account == 10) {
+        list_add(10, 0, id);
+        list_add(10, 3, id);
+    } else {
+        save();
+    }
     return true;
 }
 
@@ -1168,7 +1178,7 @@ void SfcoMissionStore::list_add(std::uint32_t account_id, std::int32_t list_type
     auto& vec = lists_[{account_id, list_type}];
     std::erase(vec, mission_id);
     vec.insert(vec.begin(), mission_id);
-    const std::size_t cap = (list_type == 0) ? 50 : 100;
+    const std::size_t cap = (list_type == 0 && account_id != 10) ? 50 : 100;
     if (vec.size() > cap) vec.resize(cap);
     save();
 }
@@ -1188,6 +1198,15 @@ std::vector<const SfcoMissionStore::Mission*> SfcoMissionStore::get_list(std::ui
     if (it == lists_.end()) return out;
     for (std::int32_t mid : it->second) {
         if (const Mission* m = find_visible_by_id(mid)) out.push_back(m);
+    }
+    return out;
+}
+
+std::vector<const SfcoMissionStore::Mission*> SfcoMissionStore::all_official() const {
+    std::vector<const Mission*> out;
+    for (const auto& [id, m] : missions_) {
+        (void)id;
+        if (m.owner_account == 10 && !m.hidden && !m.raw_data.empty()) out.push_back(&m);
     }
     return out;
 }
@@ -1373,6 +1392,7 @@ std::int32_t SfcoMissionStore::import_mission(ImportSpec spec, std::string* erro
     m.raw_data = std::move(spec.raw_data);
 
     if (m.owner_account != 0) list_add(m.owner_account, 2, id);
+    if (m.owner_account == 10) list_add(10, 0, id);
     if (spec.newest) list_add(12, 2, id);
     if (spec.featured || m.owner_account == 10) list_add(10, 3, id);
     save();
@@ -1695,6 +1715,7 @@ std::string SfcoSvoServer::resolve_game_id(const SfcoHttpRequest& req, std::uint
             query_account = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(form, "AccountID", 0)));
         }
     }
+    if (query_account == 10 || query_account == 12) query_account = 0;
     for (const std::uint32_t aid : {query_account, cookie_account}) {
         if (aid == 0 || !server_) continue;
         if (const std::string active_gid = server_->active_psp_game_for_account(aid); !active_gid.empty()) {
@@ -2509,9 +2530,18 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
         const auto acct = static_cast<std::uint32_t>(std::max<std::int32_t>(0, to_i32_or(q, "AccountID", 0)));
         const std::int32_t ltype = to_i32_or(q, "MissionListType", 0);
-        const std::uint32_t list_acct = (ltype == 3) ? 10u : acct;
+        const std::uint32_t list_acct = (ltype == 3 || acct == 10) ? 10u : acct;
         auto list = mstore.get_list(list_acct, ltype);
-        if (ltype == 3 && list.empty()) list = mstore.get_popular(100);
+        if (acct == 10 && (ltype == 0 || ltype == 3)) {
+            for (const auto* m : mstore.all_official()) {
+                if (std::find(list.begin(), list.end(), m) == list.end()) list.push_back(m);
+            }
+        }
+        if ((acct == 10 || ltype == 3) && list.empty()) {
+            if (ltype != 3) list = mstore.get_list(10, 3);
+            if (list.empty()) list = mstore.all_official();
+            if (list.empty()) list = mstore.get_popular(100);
+        }
         log(std::string(game_label) + ": MissionListGet ok type=" + std::to_string(ltype) +
             " acct=" + std::to_string(acct) + " count=" + std::to_string(list.size()) +
             " peer=" + ipv4_text(peer_ip));
@@ -2527,8 +2557,9 @@ SfcoHttpReply SfcoSvoServer::handle_request(const SfcoHttpRequest& req, std::uin
         const auto q = split_simple_params(req.query, false);
         const std::int32_t tx = to_i32_or(q, "TransactionID", 0);
         const std::int32_t def_sz = (gid == "sfls") ? 50 : 25;
-        const std::size_t sz =
+        std::size_t sz =
             static_cast<std::size_t>(std::clamp<std::int32_t>(to_i32_or(q, "Size", def_sz), 1, 100));
+        if (gid == "sfls") sz = std::max<std::size_t>(sz, 50);
         const auto pop = mstore.get_popular(sz);
         log(std::string(game_label) + ": MissionListGetPopular ok count=" + std::to_string(pop.size()) +
             " peer=" + ipv4_text(peer_ip));

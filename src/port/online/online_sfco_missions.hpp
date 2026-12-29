@@ -91,6 +91,7 @@ public:
     void list_add(std::uint32_t account_id, std::int32_t list_type, std::int32_t mission_id);
     void list_remove(std::uint32_t account_id, std::int32_t list_type, std::int32_t mission_id);
     std::vector<const Mission*> get_list(std::uint32_t account_id, std::int32_t list_type) const;
+    std::vector<const Mission*> all_official() const;
     std::vector<const Mission*> get_popular(std::size_t max_count) const;
     std::int32_t get_vote(std::uint32_t account_id, std::int32_t mission_id) const;
     void cast_vote(std::uint32_t account_id, std::int32_t mission_id, std::int32_t rating);

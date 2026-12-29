@@ -9075,8 +9075,12 @@ void test_psp_live_hardware_bugfixes() {
             sp.raw_data.assign(64, static_cast<std::uint8_t>(0x30 + i));
             require(seed.import_mission(std::move(sp)) > 0, "seed 35 official SFLS missions");
         }
-        require(seed.get_list(10, 3).size() == 35 && seed.get_list(12, 2).size() == 35,
-                "SfcoMissionStore list_add retains all 35 official SFLS missions without 25-entry truncation");
+        require(seed.get_list(10, 0).size() == 35 && seed.get_list(10, 3).size() == 35 &&
+                    seed.get_list(12, 2).size() == 35,
+                "SfcoMissionStore list_add retains all 35 official SFLS missions in (10, 0), (10, 3), and (12, 2)");
+        // Simulate a legacy .bin saved before (10, 0) was populated to verify load() backfills (10, 0):
+        for (std::int32_t mid = 1; mid <= 35; ++mid) seed.list_remove(10, 0, mid);
+        require(seed.get_list(10, 0).empty(), "cleared (10, 0) to simulate pre-fix mission store");
     }
 
     ServerConfig cfg;
@@ -9299,7 +9303,23 @@ void test_psp_live_hardware_bugfixes() {
                 "SFLS Community SVML serves Logan's Shadow portal in pure 7-bit ASCII");
     }
 
-    // Cookie-less cMissionServer MissionListGet(type=3) and MissionListGetPopular with Host: 40.117.248.140 return all 35 missions!
+    // Exact LS_PVP.PRX (0x1774ec / 0x729e8 IsEntitledToMission) official list request:
+    // GET /SFLS_SVML/MissionListGet?TransactionID=0&AccountID=10&MissionListType=0 -> all 35 missions!
+    {
+        SfcoHttpRequest off_req;
+        off_req.method = "GET";
+        off_req.path = "/SFLS_SVML/MissionListGet";
+        off_req.query = "TransactionID=0&AccountID=10&MissionListType=0";
+        off_req.host = "40.117.248.140";
+        const auto off_rep = svo.handle_request(off_req, 0x6279e899u, false);
+        const std::string off_xml(off_rep.body.begin(), off_rep.body.end());
+        std::size_t off_count = 0;
+        for (std::size_t pos = 0; (pos = off_xml.find("<Mission>", pos)) != std::string::npos; pos += 9) ++off_count;
+        require(off_rep.status == 200 && off_count == 35,
+                "SFLS MissionListGet(AccountID=10, MissionListType=0) returns all 35 official missions for Host Game & IsEntitledToMission");
+    }
+
+    // Cookie-less cMissionServer MissionListGet(type=3) and MissionListGetPopular(Size=25) with Host: 40.117.248.140 return all 35 missions!
     SfcoHttpRequest mlist_req;
     mlist_req.method = "GET";
     mlist_req.path = "/SFLS_SVML/MissionListGet";
@@ -9315,14 +9335,14 @@ void test_psp_live_hardware_bugfixes() {
     SfcoHttpRequest mpop_req;
     mpop_req.method = "GET";
     mpop_req.path = "/SPYWARSGPS_SVML/MissionListGetPopular";
-    mpop_req.query = "TransactionID=2&AccountID=" + std::to_string(ls_zm_id);
+    mpop_req.query = "TransactionID=2&Size=25&AccountID=" + std::to_string(ls_zm_id);
     mpop_req.host = "40.117.248.140";
     const auto mpop_rep = svo.handle_request(mpop_req, 0x6279e899u, false);
     const std::string mpop_xml(mpop_rep.body.begin(), mpop_rep.body.end());
     std::size_t pop_count = 0;
     for (std::size_t pos = 0; (pos = mpop_xml.find("<Mission>", pos)) != std::string::npos; pos += 9) ++pop_count;
     require(mpop_rep.status == 200 && pop_count == 35,
-            "Cookie-less SFLS MissionListGetPopular resolves game=sfls from AccountID/peer_ip and returns all 35 missions");
+            "Cookie-less SFLS MissionListGetPopular(Size=25) resolves game=sfls and returns all 35 missions");
 
     std::filesystem::remove(ls_mpath);
 }
